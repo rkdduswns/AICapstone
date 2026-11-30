@@ -68,14 +68,11 @@ class ApplicationWindow(QWidget):
             (self.management.semantic, "의미 검색"),
             (self.management.sessions, "작업 세션"),
             (self.management.recent, "최근 기록"),
-            (self.management.documents, "문서 가져오기"),
             (self.management.privacy, "개인정보 설정"),
             (self.management.tabs.widget(0), "현재 작업·연결"),
         ):
             index = self.management.tabs.indexOf(tab)
-            menu = (self.search.main_menu.addMenu("출처 관리") if tab is self.management.documents
-                    else self.search.main_menu)
-            action = menu.addAction(label)
+            action = self.search.main_menu.addAction(label)
             action.setData(index)
             action.triggered.connect(
                 lambda _checked=False, tab_index=index: self.show_management(tab_index),

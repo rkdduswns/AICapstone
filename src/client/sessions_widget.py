@@ -65,6 +65,8 @@ class SessionsWidget(QWidget):
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.materials = QPlainTextEdit()
         self.materials.setReadOnly(True)
+        self.session_materials = {}
+        self.activities.currentRowChanged.connect(self._show_materials)
         layout.addWidget(self.sessions, 1)
         layout.addWidget(self.activities, 2)
         layout.addWidget(self.materials, 1)
@@ -155,13 +157,13 @@ class SessionsWidget(QWidget):
                 parse_timestamp(row["started_at"])
                 parse_timestamp(row["ended_at"])
             materials = data["materials"]
-            lines = []
+            self.session_materials = {}
             for row in materials["documents"]:
                 original = row.get("original_file_path")
                 location = f"원본 · {original}" if original else f"Backend 파일 · {row['file_path']} (원본 경로 미확인)"
-                lines.append(f"문서 · {row['file_name']}\n{location}")
+                self.session_materials.setdefault(row["context_id"], []).append(f"문서 · {row['file_name']}\n{location}")
             for row in materials["web_pages"]:
-                lines.append(f"웹 · {row['page_title']}\n{row['url']}")
+                self.session_materials.setdefault(row.get("context_id"), []).append(f"웹 · {row['page_title']}\n{row['url']}")
         except (ValueError, KeyError, TypeError):
             self._error("세션 상세를 확인할 수 없습니다.")
             return
@@ -169,12 +171,27 @@ class SessionsWidget(QWidget):
             self.activities.clear()
         for row in rows:
             self.activities.addItem(f"{format_timestamp(row['started_at'])} · {row['application']} · {row['window_title']}")
-            self.activities.item(self.activities.count()-1).setData(Qt.ItemDataRole.UserRole, row["id"])
-        self.materials.setPlainText("\n\n".join(lines) if lines else "연결된 자료가 없습니다.")
+            item = self.activities.item(self.activities.count() - 1)
+            item.setData(Qt.ItemDataRole.UserRole, row["id"])
+            item.setData(Qt.ItemDataRole.UserRole + 1, row.get("original_file_path"))
+        if self.activities.currentRow() < 0 and self.activities.count():
+            self.activities.setCurrentRow(0)
+        self._show_materials(self.activities.currentRow())
         self.has_more = page["has_more"]
         self.next_button.setEnabled(self.has_more)
         self.delete_button.setEnabled(self.activities.count() > 0)
         self.status.setText(f"작업 {self.activities.count()}/{page['total']}건")
+
+    def _show_materials(self, index):
+        """선택한 작업의 원본 경로와 같은 ID에 속한 자료만 순서대로 표시한다."""
+        item = self.activities.item(index)
+        if item is None:
+            self.materials.clear()
+            return
+        path = item.data(Qt.ItemDataRole.UserRole + 1)
+        lines = [f"원본 파일 · {path}"] if path else []
+        lines.extend(self.session_materials.get(item.data(Qt.ItemDataRole.UserRole), []))
+        self.materials.setPlainText("\n\n".join(lines) or "연결된 자료가 없습니다.")
 
     def _next_page(self):
         """서버의 has_more가 참일 때만 다음 페이지를 요청한다."""

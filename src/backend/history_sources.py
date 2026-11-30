@@ -36,6 +36,7 @@ def context_record(store: ActivityStore, record) -> ContextRecord:
         BrowserPage(page.browser, page.page_title, page.url) if page else None,
         read_document({"file_path": document.file_path, "file_type": document.file_type[1:]})
         if document else None,
+        record.original_file_path or (document.original_file_path if document else None),
     )
 
 

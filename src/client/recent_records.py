@@ -1,8 +1,12 @@
 """최근 저장 기록 목록과 새로고침 화면. DB를 직접 읽거나 쓰지 않는다."""
 
-from PySide6.QtCore import QDateTime, Qt, Signal
+import json
+from pathlib import Path
+
+from PySide6.QtCore import QDateTime, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QFileDialog,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
@@ -16,6 +20,8 @@ from PySide6.QtWidgets import (
 
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_widget import DocumentContentWidget
+from client.documents_client import DocumentsClient
+from client.json_request import JsonRequest
 from client.records_client import RecordsClient
 from client.time_values import format_duration, format_timestamp, parse_timestamp
 from client.web_content_widget import WebContentWidget
@@ -25,8 +31,6 @@ from shared.records import RECENT_RECORDS_LIMIT, ContextRecord
 class RecentRecordsWidget(QWidget):
     """목록은 응답 단위로 교체하고 조회 실패 시 이전 기록을 비운다."""
 
-    document_requested = Signal(object)
-
     def __init__(self, port: int, parent: QWidget | None = None) -> None:
         """독립적인 기록 요청과 읽기 전용 목록/상세 화면을 준비한다."""
         super().__init__(parent)
@@ -34,6 +38,12 @@ class RecentRecordsWidget(QWidget):
         self.loaded = False
         self.records: list[ContextRecord] = []
         self.preferred_id: str | None = None
+        self.documents = DocumentsClient(port, self)
+        self.paths = JsonRequest(port, self)
+        self.paths.received.connect(lambda _: self.refresh())
+        self.paths.failed.connect(lambda *_: self.status.setText("원본 파일 경로를 연결하지 못했습니다."))
+        self.documents.document_uploaded.connect(lambda _: self.refresh())
+        self.documents.documents_failed.connect(lambda message: self.status.setText(message))
         self.client = RecordsClient(port, self)
         self.client.records_received.connect(self._show_records)
         self.client.records_failed.connect(self._show_error)
@@ -47,7 +57,7 @@ class RecentRecordsWidget(QWidget):
         self.button.setEnabled(False)
         self.button.clicked.connect(self.refresh)
         layout.addWidget(self.button)
-        self.attach_button = QPushButton("선택한 작업에 문서 연결")
+        self.attach_button = QPushButton("원본 파일 지정")
         self.attach_button.setEnabled(False)
         self.attach_button.clicked.connect(self._attach_document)
         self.manual_button = QPushButton("출처 연결 옵션")
@@ -91,6 +101,8 @@ class RecentRecordsWidget(QWidget):
 
     def set_connected(self, connected: bool) -> None:
         """연결 재확인 시 요청을 취소하고 그 전 서버에서 받은 기록을 지운다."""
+        self.documents.close()
+        self.paths.close()
         self.client.close()
         self.connected = connected
         self.loaded = False
@@ -127,13 +139,13 @@ class RecentRecordsWidget(QWidget):
             values = (record.application, record.window_title or "(제목 없음)",
                       parse_timestamp(record.last_active_at).astimezone().strftime("%m-%d %H:%M:%S"),
                       format_duration(record.active_duration_ms),
-                      record.document.file_path if record.document else "—")
+                      record.original_file_path or (record.document.file_path if record.document else "—"))
             for column, value in enumerate(values):
                 # 기본 표 항목은 문자열을 HTML로 해석하지 않는다. 원문은 아래 상세란에 보존한다.
                 item = QTableWidgetItem(value)
                 # 긴 경로는 가로 스크롤·툴팁과 작업 상세에서 원문 전체를 확인한다.
-                if column == 4 and record.document:
-                    item.setToolTip(record.document.file_path)
+                if column == 4:
+                    item.setToolTip(value)
                 self.table.setItem(row, column, item)
         self.loaded = True
         self.status.setText(f"최근 기록 {len(records)}건" if records else "저장된 작업 기록이 없습니다.")
@@ -172,7 +184,10 @@ class RecentRecordsWidget(QWidget):
         if record.document is not None:
             document_text = (f"\n문서 유형: {record.document.file_type.upper()}"
                              f"\n파일 경로: {record.document.file_path}")
+        # 작업의 실제 원본 위치를 다른 연결 자료보다 먼저 보여준다.
+        original = record.original_file_path or (record.document.file_path if record.document else None)
         self.detail.setPlainText(
+            (f"연결 자료\n원본 파일 · {original}\n\n" if original else "") +
             f"프로그램: {record.application} · 프로세스: {record.process_name}\n"
             f"시작: {format_timestamp(record.started_at)}\n"
             f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
@@ -184,7 +199,17 @@ class RecentRecordsWidget(QWidget):
         """선택된 실제 저장 기록을 연결 대상으로 전달하고 파일 내용을 직접 추출하지 않는다."""
         row = self.table.currentRow()
         if self.connected and 0 <= row < len(self.records):
-            self.document_requested.emit(self.records[row])
+            if self.documents.reply is not None or self.paths.reply is not None:
+                return
+            record_id = self.records[row].id
+            path, _ = QFileDialog.getOpenFileName(self, "원본 파일 지정")
+            if not path:
+                return
+            if Path(path).suffix.lower() in (".pdf", ".docx"):
+                self.documents.upload(path, record_id)
+            else:
+                self.paths.put(f"/records/{record_id}/original-file",
+                               json.dumps({"file_path": path}).encode())
 
     def _detail_tab_changed(self, index: int) -> None:
         """복사 텍스트·웹/문서 본문은 사용자가 해당 상세 탭을 열 때만 별도로 조회한다."""

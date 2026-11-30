@@ -200,6 +200,10 @@ def create_app(
         blocked_processes=sorted(policy.blocked_applications - application_blocks),
         clipboard_enabled=False,
     )
+    policy_generation = 0
+    last_document_record = None
+    extraction_tasks = set()
+    extraction_slot = asyncio.Semaphore(1)
     settings_loaded = False
 
     def stop_for_settings_failure() -> None:
@@ -216,7 +220,9 @@ def create_app(
             collector.reset_baseline()
         policy_changed = (settings.paused != policy.collection_paused
                           or set(settings.blocked_processes) != policy.blocked_applications - application_blocks)
+        nonlocal policy_generation
         if policy_changed:
+            policy_generation += 1
             tracker.finish()
             if settings.clipboard_enabled == app.state.clipboard_enabled:
                 collector.reset_baseline()
@@ -267,10 +273,43 @@ def create_app(
             stop_for_settings_failure()
             raise HTTPException(503) from None
 
+    async def collect_document(record_id, path, generation):
+        """추출은 별도 스레드에서 하고 저장 직전 정책·작업·원본을 다시 대조한다."""
+        store = get_store()
+
+        def allowed():
+            record = store.get_record(record_id)
+            return (record and record.original_file_path == path and generation == policy_generation
+                    and not policy.collection_paused
+                    and not policy.is_blocked(record.application, record.process_name))
+
+        try:
+            async with extraction_slot:
+                if not allowed():
+                    return
+                text = await asyncio.to_thread(extract_document_text, path)
+                if not allowed() or policy.contains_sensitive_data(text):
+                    return
+                # 명시적인 연결이 먼저 완료됐으면 사용자가 지정한 출처를 유지한다.
+                if store.get_record_document(record_id) is None:
+                    store.save_document_record(path, text, datetime.now(timezone.utc).isoformat(),
+                                               context_id=record_id, original_file_path=path)
+                    # 의미 검색·답변 시 prepare_search_index가 이 원문과 작업 ID로 색인한다.
+        except Exception as exc:
+            logger.warning("Document capture skipped (%s)", type(exc).__name__)
+
     def sample_activity():
         """한 스냅샷을 공유하고 클립보드 실패가 현재 창 조회를 중단하지 않게 한다."""
         ensure_settings()
+        nonlocal last_document_record
         activity = tracker.get_current_activity()
+        if activity.collection_status == "collecting" and activity.record_id != last_document_record:
+            last_document_record = activity.record_id
+            path = activity.window.original_file_path
+            if path and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
+                task = asyncio.create_task(collect_document(int(activity.record_id), path, policy_generation))
+                extraction_tasks.add(task)
+                task.add_done_callback(extraction_tasks.discard)
         try:
             collector.collect_once(activity)
         except Exception as exc:
@@ -305,6 +344,9 @@ def create_app(
                     await task
                 except asyncio.CancelledError:
                     pass  # 정상 종료 시 취소한 수집 루프의 완료를 기다린 결과다.
+            for pending in list(extraction_tasks):
+                pending.cancel()
+            await asyncio.gather(*extraction_tasks, return_exceptions=True)
             tracker.finish()
 
     app = FastAPI(
@@ -862,6 +904,13 @@ def create_app(
         activity_record = store.get_record(record_id) if record_id is not None else None
         if record_id is not None and activity_record is None:
             raise HTTPException(404)
+        def check_target():
+            """업로드 중 바뀐 일시정지·앱 차단과 원본 경로 정책도 저장 전에 적용한다."""
+            check_collection(file_path)
+            if activity_record and policy.is_blocked(activity_record.application, activity_record.process_name):
+                raise HTTPException(403)
+
+        check_target()
         original_filename = PureWindowsPath(file.filename or "").name
 
         if not original_filename or original_filename in {".", ".."}:
@@ -935,6 +984,7 @@ def create_app(
 
             extracted_text = extract_document_text(temporary_path)
             check_collection(extracted_text)
+            check_target()
             if canonical_upload:
                 storage_dir = app.state.document_storage_dir
                 storage_dir.mkdir(parents=True, exist_ok=True)

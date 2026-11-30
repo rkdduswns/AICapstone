@@ -34,7 +34,7 @@ class ActivityTracker:
         self._clock = clock
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._store = store
-        self._identity: tuple[str, str, int, str] | None = None
+        self._identity: tuple[str, str, int, str, str | None] | None = None
         self._window: ActiveWindow | None = None
         self._started_at: str | None = None
         self._start_tick: float | None = None
@@ -175,6 +175,13 @@ class ActivityTracker:
             if not title or not title.strip():
                 return self._empty_activity("no_active_window")
 
+            # 차단 앱과 민감 제목은 원본 경로 조회에서도 제외한다.
+            path = None
+            resolver = getattr(detector, "get_original_path", None)
+            if resolver and not self._privacy_policy.contains_sensitive_data(title):
+                path = resolver(handle, process_name, title, self._privacy_policy)
+                if path and self._privacy_policy.contains_sensitive_data(path):
+                    path = None
             title = self._privacy_policy.sanitize_title(title)
 
             window = ActiveWindow(
@@ -182,12 +189,14 @@ class ActivityTracker:
                 process_name=process_name,
                 process_id=process_id,
                 window_title=title,
+                original_file_path=path,
             )
             identity = (
                 window.application,
                 window.process_name,
                 window.process_id,
                 window.window_title,
+                path,
             )
 
             if identity != self._identity:

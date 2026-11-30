@@ -103,6 +103,8 @@ class ActivityStore(ActivityDeletionMixin):
                         "PRAGMA table_info(activity_records)"
                     ).fetchall()
                 }
+                if "original_file_path" not in activity_columns:
+                    connection.execute("ALTER TABLE activity_records ADD COLUMN original_file_path TEXT")
                 if "session_id" not in activity_columns:
                     connection.execute(
                         """
@@ -437,6 +439,16 @@ class ActivityStore(ActivityDeletionMixin):
                 "SELECT payload FROM privacy_settings WHERE singleton = 1"
             ).fetchone()
             return StoredPrivacySettings.model_validate_json(row["payload"]) if row else None
+        finally:
+            connection.close()
+
+    def set_original_file(self, record_id: int, path: str) -> None:
+        """사용자가 선택한 작업 한 행에만 원본 위치를 지정한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=?",
+                                   (path, record_id))
         finally:
             connection.close()
 
@@ -893,9 +905,9 @@ class ActivityStore(ActivityDeletionMixin):
                         started_at,
                         ended_at,
                         active_duration_ms,
-                        session_id
+                        session_id, original_file_path
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         window.application,
@@ -905,7 +917,7 @@ class ActivityStore(ActivityDeletionMixin):
                         started_at,
                         ended_at,
                         active_duration_ms,
-                        session_id,
+                        session_id, window.original_file_path,
                     ),
                 )
                 return int(cursor.lastrowid)
@@ -1017,7 +1029,7 @@ class ActivityStore(ActivityDeletionMixin):
                     window_title,
                     started_at,
                     ended_at,
-                    active_duration_ms
+                    active_duration_ms, original_file_path
                 FROM activity_records
                 WHERE session_id = ?
                 ORDER BY started_at ASC, id ASC
@@ -1038,6 +1050,7 @@ class ActivityStore(ActivityDeletionMixin):
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 active_duration_ms=row["active_duration_ms"],
+                original_file_path=row["original_file_path"],
             )
             for row in rows
         ]
@@ -1078,7 +1091,7 @@ class ActivityStore(ActivityDeletionMixin):
 
             # 같은 시각에 수집됐다는 이유로 다른 세션의 웹 출처를 연결하지 않는다.
             browser_rows = connection.execute(
-                "SELECT DISTINCT b.id,b.browser,b.url,b.page_title,b.captured_at,"
+                "SELECT DISTINCT b.id,b.browser,b.url,b.page_title,b.captured_at,link.record_id AS context_id,"
                 "CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS has_content "
                 "FROM browser_source_records b "
                 "JOIN record_browser_sources link ON link.source_id=b.id "
@@ -1110,6 +1123,7 @@ class ActivityStore(ActivityDeletionMixin):
                     "page_title": str(row["page_title"]),
                     "captured_at": str(row["captured_at"]),
                     "has_content": bool(row["has_content"]),
+                    "context_id": int(row["context_id"]),
                 }
                 for row in browser_rows
             ],
@@ -1126,7 +1140,7 @@ class ActivityStore(ActivityDeletionMixin):
             ).fetchone()
         finally:
             connection.close()
-        return str(row["file_path"]) if row is not None else None
+        return row["file_path"] if row is not None else None
 
     def get_activity_document_paths(self, activity_id: int) -> list[str]:
         """Return document-copy paths linked to an activity record."""
@@ -1172,7 +1186,7 @@ class ActivityStore(ActivityDeletionMixin):
                     window_title,
                     started_at,
                     ended_at,
-                    active_duration_ms
+                    active_duration_ms, original_file_path
                 FROM activity_records
                 ORDER BY activity_time_key(ended_at) DESC, CAST(id AS TEXT) ASC
                 LIMIT ?
@@ -1192,6 +1206,7 @@ class ActivityStore(ActivityDeletionMixin):
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 active_duration_ms=row["active_duration_ms"],
+                original_file_path=row["original_file_path"],
             )
             for row in rows
         ]
@@ -1604,6 +1619,9 @@ class ActivityStore(ActivityDeletionMixin):
                 connection.execute("UPDATE document_records SET stored_file_path=?, original_file_path=? WHERE id=?",
                                    (stored_file_path, original_file_path, source_id))
                 if activity_record_id is not None:
+                    if original_file_path:
+                        connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=?",
+                                           (original_file_path, activity_record_id))
                     connection.execute("INSERT INTO record_document_sources VALUES (?, ?)",
                                        (activity_record_id, source_id))
                 return source_id

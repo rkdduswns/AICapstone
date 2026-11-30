@@ -182,3 +182,47 @@ def is_gangsearch_window(handle: int) -> bool:
     user32.GetPropW.restype = wintypes.HANDLE
     owner = user32.GetAncestor(handle, 3) or handle  # GA_ROOTOWNER
     return bool(user32.GetPropW(owner, "GangSearch.Desktop.Window"))
+
+
+def get_original_path(handle: int, process_name: str, title: str, policy) -> str | None:
+    """지원 뷰어의 현재 창에서 직접 얻은 로컬 파일 하나만 확인한다."""
+    from pathlib import Path
+
+    process = process_name.casefold()
+    viewers = {
+        "winword.exe": "Word", "excel.exe": "Excel", "powerpnt.exe": "PowerPoint",
+        "acrord32.exe": "Adobe Acrobat Reader", "acrobat.exe": "Adobe Acrobat",
+        "sumatrapdf.exe": "SumatraPDF", "notepad.exe": "Notepad",
+    }
+    if process not in viewers:
+        return None
+    candidate = title.removesuffix(" - " + viewers[process])
+    if process == "winword.exe":
+        # 실행 중인 Word 인스턴스만 조회한다. HWND가 다르면 그 문서는 사용하지 않는다.
+        try:
+            from win32com.client import GetActiveObject
+
+            window = GetActiveObject("Word.Application").ActiveWindow
+            document = window.Document
+            if window.Hwnd == handle and document.Path and window.Hwnd == handle:
+                candidate = str(document.FullName)
+        except Exception:
+            pass  # 자동화 미지원 창은 전체 경로 제목만 허용한다.
+    if policy.contains_sensitive_data(candidate):
+        return None
+    path = Path(candidate)
+    if (not path.is_absolute() or len(path.drive) != 2 or ".." in path.parts
+            or any(part.endswith((".", " ")) or any(c in '<>:"|?*' for c in part)
+                   for part in path.parts[1:]) or path.is_reserved()):
+        return None
+    try:
+        # 이동식·네트워크 드라이브 및 파일 시스템 재분석 지점은 자동으로 열지 않는다.
+        if kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor)) != 3:
+            return None
+        if any(p.lstat().st_file_attributes & 0x400 for p in (*reversed(path.parents), path)):
+            return None
+        if path.is_file() and get_active_window_handle() == handle and get_window_title(handle) == title:
+            return str(path)
+    except OSError:
+        pass
+    return None
