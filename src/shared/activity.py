@@ -12,6 +12,7 @@ BROWSER_CONTENT_PATH = "/browser/content"
 
 CollectionStatus = Literal[
     "collecting",
+    "self_excluded",
     "no_active_window",
     "unsupported",
     "error",

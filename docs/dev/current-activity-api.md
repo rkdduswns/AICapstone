@@ -46,8 +46,8 @@
 | `error` | 필수, 정상 envelope에서 null |
 | `data.service` | 정확히 `contexttrace-backend` |
 | `data.api_version` | 정수 1; boolean/문자열은 거부 |
-| `data.collection_status` | 아래 6개 상태 중 하나 |
-| `data.window` | 필수; `collecting`일 때 창 객체, 나머지 상태에서는 null |
+| `data.collection_status` | 아래 7개 상태 중 하나 |
+| `data.window` | 필수; `collecting`이면 현재 창, `self_excluded`이면 직전 허용 창 또는 null, 나머지는 null |
 | `window.application` | Backend에서 정규화한 프로그램명. 공백만 있는 문자열은 거부 |
 | `window.process_name` | 실행 프로세스 이름. 공백만 있는 문자열은 거부 |
 | `window.process_id` | 양의 정수; boolean/문자열은 거부 |
@@ -56,6 +56,7 @@
 | 수집 상태 | 의미 / Client 표시 |
 |---|---|
 | `collecting` | 현재 창 감지 성공 / 프로그램·프로세스·제목 표시 |
+| `self_excluded` | 강써치 사용 중 / 직전 외부 창과 마지막 샘플 시간을 표시만 한다. 직전 작업이 없으면 둘 다 null이며, 현재 작업 ID는 항상 null이다. |
 | `no_active_window` | 활성 창이 없는 정상 상황 / `대기 — 활성 창 없음`, 창 정보 비움 |
 | `unsupported` | 지원하지 않는 창/환경 / `수집 불가`, 창 정보 비움 |
 | `error` | 감지기가 현재 정보를 얻지 못함 / `감지 오류`, 창 정보 비움 |

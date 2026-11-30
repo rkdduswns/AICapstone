@@ -63,7 +63,7 @@ def read_privacy(payload: bytes) -> PrivacyState:
     allowed, reason = recording.get("allowed"), recording.get("reason")
     if type(allowed) is not bool or reason not in (
         "allowed", "paused", "blocked_program", "sensitive_content",
-        "no_active_window", "unsupported", "error", "blocked_url",
+        "no_active_window", "unsupported", "error", "blocked_url", "self_excluded",
     ):
         raise ValueError("Invalid recording status")
     if allowed != (reason == "allowed") or paused != (reason == "paused"):

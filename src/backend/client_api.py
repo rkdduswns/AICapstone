@@ -60,7 +60,7 @@ def install_client_routes(app: FastAPI) -> None:
         policy = app.state.browser_privacy_policy
         activity = app.state.activity_tracker.get_current_activity()
         reason = {
-            "collecting": "allowed", "paused": "paused", "blocked": "blocked_program",
+            "self_excluded": "self_excluded", "collecting": "allowed", "paused": "paused", "blocked": "blocked_program",
             "no_active_window": "no_active_window", "unsupported": "unsupported", "error": "error",
         }[activity.collection_status]
         return asdict(PrivacyResponse(PrivacyState(

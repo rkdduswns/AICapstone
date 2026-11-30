@@ -171,6 +171,7 @@ class PrivacyWidget(QWidget):
         self.dirty = self.editor.toPlainText() != self.applied_text
         messages = {
             "allowed": "기록 가능", "paused": "기록 일시정지됨",
+            "self_excluded": "기록 제외 · 강써치 사용 중",
             "blocked_program": "기록 차단 · 차단 프로그램",
             "blocked_url": "기록 차단 · 차단 URL",
             "sensitive_content": "기록 차단 · 민감 문자열",

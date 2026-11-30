@@ -20,8 +20,6 @@ from client.compact_search_window import CompactAnswer, CompactSearchWindow
 from client.theme import apply_client_style, set_role
 from client.window import MainWindow
 from client.window_geometry import fit_window
-from shared.activity import CurrentActivity
-from shared.privacy import PrivacyState
 from shared.protocol import DEFAULT_PORT
 
 
@@ -38,9 +36,6 @@ class ApplicationWindow(QWidget):
         self.setWindowTitle("강써치 — 검색")
         self._management_open = False
         self._search_size = QSize(440, 112)
-        self._connection_state = "unknown"
-        self._activity_state = "unknown"
-        self._privacy_state = "unknown"
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.search = CompactSearchWindow()
@@ -90,12 +85,10 @@ class ApplicationWindow(QWidget):
         self.search.connection_button.clicked.connect(lambda: self.show_management(0))
         self.management.check_started.connect(self._connection_check_started)
         self.management.backend.connection_changed.connect(self._connection_changed)
-        self.management.activity.activity_received.connect(self._activity_received)
-        self.management.activity.activity_failed.connect(self._activity_failed)
-        self.management.privacy.client.state_received.connect(self._privacy_received)
-        self.management.privacy.client.state_failed.connect(self._privacy_failed)
-        self.management.privacy.client.changing.connect(self._privacy_changing)
-        self._show_connection_status()
+        self.management.search_invalidated.connect(self.rag.close)
+        self.management.search_invalidated.connect(self.search.reset_request)
+        self.search.connection_button.setText("연결 미확인")
+        self.search.connection_button.setToolTip("마지막 서버 연결 확인 결과입니다. 현재 작업과 연결 설정을 엽니다.")
         self.search.query.setPlaceholderText("기록에서 찾거나 질문할 내용 입력")
         self.search.preferred_size_changed.connect(self._resize_search)
         self.search.search_requested.connect(self.rag.ask)
@@ -103,82 +96,12 @@ class ApplicationWindow(QWidget):
         fit_window(self, self._search_size)
 
     def _connection_check_started(self) -> None:
-        """같은 관리 화면에서 재확인할 때 이전 채널의 확인값을 함께 비운다."""
-        self._connection_state = "checking"
-        self._activity_state = self._privacy_state = "unknown"
-        self._show_connection_status()
-        self.rag.close()
-        self.search.reset_request()
+        """실제 건강 확인 요청을 시작할 때만 대기 상태를 표시한다."""
+        self.search.connection_button.setText("연결 확인 중")
 
     def _connection_changed(self, connected: bool) -> None:
-        """건강 확인과 실제 작업·보호 상태의 수신 여부를 구분한다."""
-        self._connection_state = "connected" if connected else "failed"
-        self._activity_state = self._privacy_state = "unknown"
-        self._show_connection_status()
-
-    def _activity_received(self, activity: CurrentActivity) -> None:
-        """현재 작업 채널의 성공만 갱신하여 다른 채널의 실패를 보존한다."""
-        self._activity_state = activity.collection_status
-        self._show_connection_status()
-
-    def _activity_failed(self, _message: str) -> None:
-        """마지막 건강 확인이 성공했어도 작업 수신 실패를 현재 상태에 반영한다."""
-        self._activity_state = "failed"
-        self._show_connection_status()
-
-    def _privacy_received(self, state: PrivacyState, _operation: str) -> None:
-        """Backend가 확인한 기록 사유만 사용하고 창 감지에서 저장 여부를 추정하지 않는다."""
-        self._privacy_state = state.recording.reason
-        self._show_connection_status()
-
-    def _privacy_failed(self, _message: str) -> None:
-        """보호 상태 수신 실패가 현재 작업의 성공 응답으로 지워지지 않게 한다."""
-        self._privacy_state = "failed"
-        self._show_connection_status()
-
-    def _privacy_changing(self) -> None:
-        """설정 적용을 기다리는 동안 이전 기록 가능 판정을 사용하지 않는다."""
-        self._privacy_state = "changing"
-        self._show_connection_status()
-
-    def _show_connection_status(self) -> None:
-        """독립적으로 수신하는 상태를 보수적으로 조합해 짧은 버튼과 안전한 설명을 표시한다."""
-        connection = {
-            "unknown": ("연결 미확인", "Backend 연결을 확인해 주세요."),
-            "checking": ("연결 확인 중", "현재 작업과 보호 상태를 새로 확인하고 있습니다."),
-            "failed": ("연결 확인 실패", "Backend 실행과 연결 설정을 확인해 주세요."),
-        }
-        restricted = {
-            "paused": "기록 일시정지", "blocked_program": "프로그램 차단",
-            "blocked_url": "URL 차단", "sensitive_content": "민감정보 차단",
-            "no_active_window": "활성 창 없음", "unsupported": "미지원 환경",
-            "error": "보호 상태 오류",
-        }
-        activity = {
-            "no_active_window": "활성 창 없음", "unsupported": "감지 미지원", "error": "감지 오류",
-            "paused": "기록 일시정지", "blocked": "수집 차단",
-        }
-        if self._connection_state in connection:
-            label, description = connection[self._connection_state]
-        elif "failed" in (self._activity_state, self._privacy_state):
-            label = "상태 수신 실패"
-            description = "마지막 연결 확인 후 현재 작업 또는 보호 상태를 받지 못했습니다."
-        elif self._privacy_state == "changing":
-            label, description = "연결됨 · 설정 확인 중", "서버의 개인정보 설정 적용 결과를 기다립니다."
-        elif self._privacy_state in restricted:
-            label = "연결됨 · " + restricted[self._privacy_state]
-            description = "Backend가 마지막으로 확인한 기록 상태입니다."
-        elif self._activity_state in activity:
-            label = "연결됨 · " + activity[self._activity_state]
-            description = "현재 작업의 감지 상태를 확인해 주세요."
-        elif "unknown" in (self._activity_state, self._privacy_state):
-            label, description = "연결됨 · 상태 확인 중", "현재 작업과 보호 상태를 기다리고 있습니다."
-        elif self._activity_state == "collecting" and self._privacy_state == "allowed":
-            label, description = "연결됨 · 기록 가능", "현재 작업과 보호 상태를 모두 확인했습니다."
-        else:
-            label, description = "연결됨 · 상태 확인 중", "현재 작업과 보호 상태를 다시 확인해 주세요."
-        self.search.connection_button.setText(label)
-        self.search.connection_button.setToolTip(description + " 현재 작업과 연결 설정을 엽니다.")
+        """작업·보호 상태 폴링과 별개로 마지막 서버 연결 확인 결과만 표시한다."""
+        self.search.connection_button.setText("연결됨" if connected else "연결 확인 실패")
 
     def enable_background(self) -> None:
         """일반 실행에만 트레이와 종료 메뉴를 추가하고 Windows 원본 창에 감지 제외 표식을 단다."""

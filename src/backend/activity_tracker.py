@@ -40,6 +40,7 @@ class ActivityTracker:
         self._start_tick: float | None = None
         self._record_id: int | None = None
         self._privacy_policy = privacy_policy or PrivacyPolicy()
+        self._last_sample: CurrentActivity | None = None
 
     def configure(self, store=None, privacy_policy: PrivacyPolicy | None = None) -> None:
         """API·수집기가 동일한 저장소와 정책을 사용하도록 앱 시작 시 의존성을 연결한다."""
@@ -60,10 +61,13 @@ class ActivityTracker:
 
     def finish(self) -> None:
         """종료 또는 설정 변경 경계까지 허용된 작업을 저장하고 다음 세션과 분리한다."""
+        self._last_sample = None
         self._finish_current()
 
     def discard_deleted_record(self, record_id: int | None = None) -> None:
         """삭제된 행을 다음 폴링에서 갱신하거나 종료 시 다시 저장하지 않게 한다."""
+        if record_id is None or (self._last_sample and self._last_sample.record_id == str(record_id)):
+            self._last_sample = None
         if record_id is None or self._record_id == record_id:
             self._reset()
 
@@ -125,7 +129,7 @@ class ActivityTracker:
             store.update_record(self._record_id, ended_at, duration_ms)
 
     def _empty_activity(self, status: CollectionStatus) -> CurrentActivity:
-        self._finish_current()
+        self.finish()
         return CurrentActivity(collection_status=status, window=None, timing=None)
 
     def get_current_activity(self) -> CurrentActivity:
@@ -156,7 +160,11 @@ class ActivityTracker:
             if process_name.casefold() in {"강써치.exe", "강써치-client.exe", "강써치-backend.exe"} or (
                 getattr(detector, "is_gangsearch_window", lambda _: False)(handle)
             ):
-                return self._empty_activity("blocked")
+                # 직전 샘플은 표시만 허용하며, 지난 작업의 ID나 수집 권한은 넘기지 않는다.
+                self._finish_current()
+                previous = self._last_sample
+                return CurrentActivity("self_excluded", previous.window if previous else None,
+                                       timing=previous.timing if previous else None)
             application = detector.normalize_app_name(process_name)
 
             # Never read the title of a blocked application.
@@ -197,7 +205,7 @@ class ActivityTracker:
                 int((self._clock() - self._start_tick) * 1000),
             )
             self._persist(window, self._started_at, self._now().isoformat(), elapsed_ms)
-            return CurrentActivity(
+            self._last_sample = CurrentActivity(
                 collection_status="collecting",
                 window=window,
                 timing=ActivityTiming(
@@ -206,6 +214,7 @@ class ActivityTracker:
                 ),
                 record_id=str(self._record_id),
             )
+            return self._last_sample
         except Exception:
             logger.exception("Failed to collect current activity")
             return self._empty_activity("error")

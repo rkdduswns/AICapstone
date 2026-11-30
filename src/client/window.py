@@ -42,6 +42,7 @@ class MainWindow(QWidget):
     """감지 로직 없이 검증된 현재 상태만 표시하고 실패 시 이전 창 정보를 비운다."""
 
     check_started = Signal()
+    search_invalidated = Signal()
 
     def __init__(self, port: int = DEFAULT_PORT) -> None:
         super().__init__()
@@ -117,6 +118,7 @@ class MainWindow(QWidget):
         if self.backend.reply is not None:
             return
         self.check_started.emit()
+        self.search_invalidated.emit()
         self.activity.stop()
         self.recent.set_connected(False)
         self.privacy.set_connected(False)
@@ -165,7 +167,7 @@ class MainWindow(QWidget):
         self.documents.refresh()
         self.search.client.close()
         self.semantic.set_connected(self.recent.connected)
-        self.check_started.emit()
+        self.search_invalidated.emit()
 
     def _select_document_target(self, record) -> None:
         """최근 기록에서 선택한 작업을 문서 탭의 명시적인 연결 대상으로 옮긴다."""
@@ -173,9 +175,11 @@ class MainWindow(QWidget):
             self.tabs.setCurrentWidget(self.documents)
 
     def _show_activity(self, activity: CurrentActivity) -> None:
-        """새 스냅샷으로 교체하며 비수집 상태에서는 이전 프로그램/제목을 지운다."""
+        """자기 창이면 표시용 직전 샘플을 보여주고, 그 밖의 비수집 상태에서는 정보를 비운다."""
         messages = {
             "collecting": "감지 중 — 현재 창 정보 자동 갱신",
+            "self_excluded": ("강써치 사용 중 — 직전 작업 표시" if activity.window
+                              else "강써치 사용 중 — 표시할 직전 작업 없음"),
             "no_active_window": "대기 — 활성 창 없음",
             "unsupported": "수집 불가 — 지원하지 않는 창 또는 환경",
             "error": "감지 오류 — 다음 조회에서 다시 확인합니다.",

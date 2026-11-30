@@ -83,6 +83,7 @@ Client는 이 경우에도 PUT을 자동 재전송하지 않고 GET으로 상태
 | `paused` | false | 기록 일시정지됨 |
 | `blocked_program` | false | 기록 차단 · 차단 프로그램 |
 | `sensitive_content` | false | 기록 차단 · 민감 문자열 |
+| `self_excluded` | false | 강써치 자체 창 제외. 사용자 차단 목록과 무관하다. |
 | `no_active_window` | false | 기록 대기 · 활성 창 없음 |
 | `unsupported` | false | 기록 불가 · 미지원 환경 |
 | `error` | false | 기록 불가 · 보호 검사 오류 |
