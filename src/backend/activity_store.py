@@ -105,6 +105,11 @@ class ActivityStore(ActivityDeletionMixin):
                 }
                 if "original_file_path" not in activity_columns:
                     connection.execute("ALTER TABLE activity_records ADD COLUMN original_file_path TEXT")
+                # NULL은 추천 허용, 빈 문자열은 수동 해제, 나머지는 사용자가 만든 묶음 ID다.
+                if "work_group" not in activity_columns:
+                    connection.execute("ALTER TABLE activity_records ADD COLUMN work_group TEXT")
+                    connection.execute("CREATE INDEX idx_activity_group ON activity_records(work_group) "
+                                       "WHERE work_group IS NOT NULL AND work_group != ''")
                 if "session_id" not in activity_columns:
                     connection.execute(
                         """
@@ -246,6 +251,16 @@ class ActivityStore(ActivityDeletionMixin):
                     connection.execute("ALTER TABLE document_records ADD COLUMN original_file_path TEXT")
                 if "stored_file_path" not in columns:
                     connection.execute("ALTER TABLE document_records ADD COLUMN stored_file_path TEXT")
+                if "work_group" not in activity_columns:
+                    # 이전 버전에서 실제 연결해 둔 문서 중 가장 먼저 지정된 원본만 복원한다.
+                    connection.execute("""
+                        UPDATE activity_records SET original_file_path=(
+                            SELECT d.original_file_path FROM record_document_sources l
+                            JOIN document_records d ON d.id=l.source_id
+                            WHERE l.record_id=activity_records.id AND d.original_file_path IS NOT NULL
+                            ORDER BY d.id LIMIT 1
+                        ) WHERE original_file_path IS NULL
+                    """)
                 body_columns = {row["name"] for row in connection.execute("PRAGMA table_info(browser_content_records)")}
                 if "truncated" not in body_columns:
                     connection.execute("ALTER TABLE browser_content_records ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0")
@@ -442,13 +457,53 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
-    def set_original_file(self, record_id: int, path: str) -> None:
+    def set_original_file(self, record_id: int, previous: str, path: str) -> bool:
         """사용자가 선택한 작업 한 행에만 원본 위치를 지정한다."""
         connection = self._connect()
         try:
             with connection:
-                connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=?",
-                                   (path, record_id))
+                return connection.execute(
+                    "UPDATE activity_records SET original_file_path=? WHERE id=? AND original_file_path=?",
+                    (path, record_id, previous),
+                ).rowcount == 1
+        finally:
+            connection.close()
+
+    def work_group_page(self, before: int | None) -> dict:
+        """최신 작업부터 읽고, 페이지에 걸친 수동 묶음은 멤버 전체를 함께 보낸다."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            fields = "id, application, process_name, window_title, started_at, original_file_path, work_group"
+            rows = connection.execute(
+                f"SELECT {fields} FROM activity_records WHERE id <= ? ORDER BY id DESC LIMIT 201",
+                ((before - 1) if before is not None else 2**63 - 1,),
+            ).fetchall()
+            page = rows[:200]
+            records = {r["id"]: dict(r) for r in page}
+            groups = {r["work_group"] for r in page if r["work_group"]}
+            if groups:
+                marks = ",".join("?" for _ in groups)
+                for row in connection.execute(f"SELECT {fields} FROM activity_records WHERE work_group IN ({marks})",
+                                              tuple(groups)):
+                    records[row["id"]] = dict(row)
+            return {"records": list(records.values()), "before": page[-1]["id"] if len(rows) > 200 else None}
+        finally:
+            connection.close()
+
+    def edit_work_group(self, members: dict[int, str | None], combine: bool) -> str:
+        """화면에서 본 멤버 상태가 모두 일치할 때만 선택 작업을 한 트랜잭션으로 옮긴다."""
+        group_id = uuid.uuid4().hex if combine else ""
+        connection = self._connect()
+        try:
+            with connection:
+                cursor = connection.executemany(
+                    "UPDATE activity_records SET work_group=? WHERE id=? AND work_group IS ?",
+                    [(group_id, key, record_id) for record_id, key in members.items()],
+                )
+                if cursor.rowcount != len(members):
+                    raise ValueError("Group membership changed")
+            return group_id
         finally:
             connection.close()
 
@@ -1620,8 +1675,8 @@ class ActivityStore(ActivityDeletionMixin):
                                    (stored_file_path, original_file_path, source_id))
                 if activity_record_id is not None:
                     if original_file_path:
-                        connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=?",
-                                           (original_file_path, activity_record_id))
+                        connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=? "
+                                           "AND original_file_path IS NULL", (original_file_path, activity_record_id))
                     connection.execute("INSERT INTO record_document_sources VALUES (?, ?)",
                                        (activity_record_id, source_id))
                 return source_id

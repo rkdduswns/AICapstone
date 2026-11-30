@@ -520,3 +520,5 @@ Phase 5에 이 구현·검증 항목 두 개를 추가하여 15/22로 집계하�
 ## 2026-11-30 파일 출처 연결
 
 `feat/desktop-background-ux`에서 Windows 작업별 원본 경로와 PDF·DOCX 로컬 추출을 연결했다. [지원 범위](../../docs/dev/desktop-background.md)를 참고한다. Windows 실사용과 통합 검증은 미확인이다.
+
+2026-12-01 · Phase 14 · `feat/desktop-background-ux` — 시간 세션에서 독립된 유사 작업 추천·수동 묶기/풀기와 등록 경로 수정 기능을 구현했다. 변경 Python 파일의 구문을 확인했으며 Windows 실사용은 미확인이다. [사용 안내](../../docs/dev/desktop-background.md#작업-묶음)

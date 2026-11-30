@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from client.json_request import JsonRequest
 from client.time_values import format_timestamp, parse_timestamp
+from client.work_groups import WorkGroupsDialog
 
 
 def data_object(payload):
@@ -53,11 +54,14 @@ class SessionsWidget(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         buttons = QHBoxLayout()
+        self.groups_button = QPushButton("작업 묶음")
+        self.groups_button.clicked.connect(self._open_groups)
+        self.port = port
         self.refresh_button = QPushButton("세션 새로고침")
         self.next_button = QPushButton("다음 작업 200건")
         self.delete_button = QPushButton("선택 작업 삭제")
         self.delete_all_button = QPushButton("전체 기록 삭제")
-        for button in (self.refresh_button, self.next_button, self.delete_button, self.delete_all_button):
+        for button in (self.groups_button, self.refresh_button, self.next_button, self.delete_button, self.delete_all_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.sessions = QListWidget()
@@ -86,10 +90,17 @@ class SessionsWidget(QWidget):
         self.activities.clear()
         self.materials.clear()
         self.rows = []
+        self.groups_button.setEnabled(connected)
         self.refresh_button.setEnabled(connected)
         self.delete_all_button.setEnabled(connected)
         self.delete_button.setEnabled(False)
         self.next_button.setEnabled(False)
+
+    def _open_groups(self):
+        """사용자가 묶음 보기를 열었을 때만 최근 작업을 조회한다."""
+        dialog = WorkGroupsDialog(self.port, self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def load_if_needed(self):
         """탭 최초 진입에만 조회하고 이후 갱신은 명시적으로 실행한다."""
@@ -160,7 +171,7 @@ class SessionsWidget(QWidget):
             self.session_materials = {}
             for row in materials["documents"]:
                 original = row.get("original_file_path")
-                location = f"원본 · {original}" if original else f"Backend 파일 · {row['file_path']} (원본 경로 미확인)"
+                location = f"본문 추출 당시 · {original}" if original else f"Backend 파일 · {row['file_path']} (원본 경로 미확인)"
                 self.session_materials.setdefault(row["context_id"], []).append(f"문서 · {row['file_name']}\n{location}")
             for row in materials["web_pages"]:
                 self.session_materials.setdefault(row.get("context_id"), []).append(f"웹 · {row['page_title']}\n{row['url']}")

@@ -52,3 +52,7 @@
 ## 2026-11-30 파일 출처 연결
 
 `feat/desktop-background-ux`에서 Windows 작업별 원본 경로와 PDF·DOCX 로컬 추출을 연결했다. [지원 범위](../../docs/dev/desktop-background.md)를 참고한다. Windows 실사용과 통합 검증은 미확인이다.
+
+## 2026-12-01 작업 묶음 편집
+
+`feat/desktop-background-ux`에서 시간 세션과 별도로 유사 작업 추천·수동 묶기·해제를 추가했다. 원본 경로 수정은 이미 등록된 작업에만 허용한다. [사용 안내](../../docs/dev/desktop-background.md#작업-묶음). Windows 실사용은 미확인이다.
