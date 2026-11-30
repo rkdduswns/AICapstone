@@ -1,11 +1,8 @@
 """최근 저장 기록 목록과 새로고침 화면. DB를 직접 읽거나 쓰지 않는다."""
 
-import json
-
 from PySide6.QtCore import QDateTime, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QFileDialog,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
@@ -19,7 +16,7 @@ from PySide6.QtWidgets import (
 
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_widget import DocumentContentWidget
-from client.json_request import JsonRequest
+from client.original_file import OriginalFileEditor
 from client.records_client import RecordsClient
 from client.time_values import format_duration, format_timestamp, parse_timestamp
 from client.web_content_widget import WebContentWidget
@@ -36,9 +33,9 @@ class RecentRecordsWidget(QWidget):
         self.loaded = False
         self.records: list[ContextRecord] = []
         self.preferred_id: str | None = None
-        self.paths = JsonRequest(port, self)
-        self.paths.received.connect(lambda _: self.refresh())
-        self.paths.failed.connect(lambda *_: self.status.setText("원본 경로를 변경하지 못했습니다. 최근 기록을 새로고침해 주세요."))
+        self.original = OriginalFileEditor(port, self)
+        self.original.changed.connect(lambda *_: self.refresh())
+        self.original.failed.connect(lambda message: self.status.setText(message))
         self.client = RecordsClient(port, self)
         self.client.records_received.connect(self._show_records)
         self.client.records_failed.connect(self._show_error)
@@ -52,7 +49,7 @@ class RecentRecordsWidget(QWidget):
         self.button.setEnabled(False)
         self.button.clicked.connect(self.refresh)
         layout.addWidget(self.button)
-        self.attach_button = QPushButton("원본 경로 변경")
+        self.attach_button = QPushButton("원본 파일 찾기·변경")
         self.attach_button.setEnabled(False)
         self.attach_button.clicked.connect(self._attach_document)
         self.manual_button = QPushButton("출처 연결 옵션")
@@ -96,7 +93,7 @@ class RecentRecordsWidget(QWidget):
 
     def set_connected(self, connected: bool) -> None:
         """연결 재확인 시 요청을 취소하고 그 전 서버에서 받은 기록을 지운다."""
-        self.paths.close()
+        self.original.close()
         self.client.close()
         self.connected = connected
         self.loaded = False
@@ -110,6 +107,8 @@ class RecentRecordsWidget(QWidget):
         """탭을 처음 열었을 때만 자동 조회하며 이후에는 새로고침 버튼을 사용한다."""
         if self.connected and not self.loaded:
             self.refresh()
+        elif self.connected:
+            self._show_selection()
 
     def refresh(self) -> None:
         """현재 선택을 기억하고 요청 중 버튼을 잠가 중복 클릭을 막는다."""
@@ -156,15 +155,16 @@ class RecentRecordsWidget(QWidget):
         해석하거나 자동 실행하지 않아 긴 주소와 태그 모양의 제목도 그대로 확인할 수 있다.
         """
         row = self.table.currentRow()
-        self.attach_button.setEnabled(self.connected and 0 <= row < len(self.records)
-                                      and bool(self.records[row].original_file_path))
+        self.attach_button.setEnabled(self.connected and 0 <= row < len(self.records))
         if not 0 <= row < len(self.records):
+            self.original.selected()
             self.detail.clear()
             self.clipboard.set_record(None)
             self.web_content.set_record(None)
             self.document_content.set_record(None)
             return
         record = self.records[row]
+        self.original.selected(int(record.id), record.original_file_path)
         self.clipboard.set_record(record.id)
         self.web_content.set_record(record)
         self.document_content.set_record(record)
@@ -195,13 +195,7 @@ class RecentRecordsWidget(QWidget):
         row = self.table.currentRow()
         if self.connected and 0 <= row < len(self.records):
             record = self.records[row]
-            if self.paths.reply is not None or not record.original_file_path:
-                return
-            path, _ = QFileDialog.getOpenFileName(self, "원본 경로 변경", record.original_file_path)
-            if path:
-                # 모든 형식에 대해 경로만 바꾸고 본문을 전송하지 않는다.
-                self.paths.put(f"/records/{record.id}/original-file",
-                               json.dumps({"file_path": path, "previous": record.original_file_path}).encode())
+            self.original.choose(int(record.id), record.original_file_path)
 
     def _detail_tab_changed(self, index: int) -> None:
         """복사 텍스트·웹/문서 본문은 사용자가 해당 상세 탭을 열 때만 별도로 조회한다."""

@@ -35,6 +35,7 @@ class ActivityTracker:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._store = store
         self._identity: tuple[str, str, int, str, str | None] | None = None
+        self._handle = None
         self._window: ActiveWindow | None = None
         self._started_at: str | None = None
         self._start_tick: float | None = None
@@ -199,8 +200,15 @@ class ActivityTracker:
                 path,
             )
 
-            if identity != self._identity:
+            # 같은 활성 창에서 처음 전체 경로를 확인하면 기존 작업 ID에 채운다.
+            if (path and self._identity and self._identity[:-1] == identity[:-1]
+                    and self._identity[-1] is None and self._record_id is not None
+                    and self._handle == handle):
+                self._get_store().fill_original_file(self._record_id, path)
+                self._identity, self._window = identity, window
+            if identity != self._identity or self._handle != handle:
                 self._finish_current()
+                self._handle = handle
                 self._identity = identity
                 self._window = window
                 self._started_at = self._now().isoformat()

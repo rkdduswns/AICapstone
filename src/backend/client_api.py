@@ -54,13 +54,6 @@ class BlockedProcessesRequest(BaseModel):
         return normalize_blocked_processes(names)
 
 
-class WorkGroupEdit(BaseModel):
-    """기존 멤버십을 함께 받아 오래된 선택이 새 편집을 덮어쓰지 않게 한다."""
-
-    members: dict[int, str | None]
-    combine: bool
-
-
 def install_client_routes(app: FastAPI) -> None:
     """별도 가상 응답 없이 실제 Backend 상태와 저장 내용을 Client 규격으로 반환한다."""
     def state() -> dict:
@@ -85,23 +78,6 @@ def install_client_routes(app: FastAPI) -> None:
                 != "application/json"):
             raise HTTPException(403)
 
-    @app.get("/work-groups")
-    async def work_groups(before: int | None = Query(None, ge=1, le=2**63 - 1)):
-        """시간 세션과 독립적인 작업 묶음 목록을 로컬 화면에 제공한다."""
-        return app.state.activity_tracker.store.work_group_page(before)
-
-    @app.put("/work-groups", dependencies=[Depends(desktop_write)])
-    async def change_work_group(payload: WorkGroupEdit):
-        """선택 작업의 묶음만 변경하며 이미 삭제·변경된 작업이 있으면 전체 취소한다."""
-        if (not payload.members or (payload.combine and len(payload.members) < 2)
-                or any(not 0 < key < 2**63 for key in payload.members)):
-            raise HTTPException(422)
-        try:
-            key = app.state.activity_tracker.store.edit_work_group(payload.members, payload.combine)
-        except ValueError:
-            raise HTTPException(409) from None
-        return {"work_group": key}
-
     @app.put("/records/{record_id}/original-file", dependencies=[Depends(desktop_write)])
     async def designate_original(record_id: int, payload: dict):
         """파일 선택기의 경로만 저장하며 HTTP로 받은 경로를 열지 않는다."""
@@ -124,8 +100,15 @@ def install_client_routes(app: FastAPI) -> None:
                 or policy.is_blocked(record.application, record.process_name)):
             raise HTTPException(403)
         previous = payload.get("previous")
-        if not isinstance(previous, str) or not previous or not tracker.store.set_original_file(record_id, previous, path):
+        if "previous" not in payload or previous is not None and not isinstance(previous, str):
+            raise HTTPException(422)
+        if location.suffix.lower() in {".pdf", ".docx"}:
+            raise HTTPException(422, detail="Document bytes required")
+        try:
+            _, obsolete = tracker.store.replace_original(record_id, previous, path)
+        except ValueError:
             raise HTTPException(409, detail="Original path changed or missing")
+        app.state.remove_managed_document_files(obsolete)
         return {"ok": True}
 
     @app.get(PRIVACY_PATH)

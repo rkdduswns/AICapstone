@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from client.json_request import JsonRequest
 from client.time_values import format_timestamp, parse_timestamp
-from client.work_groups import WorkGroupsDialog
+from client.original_file import OriginalFileEditor
 
 
 def data_object(payload):
@@ -54,16 +54,29 @@ class SessionsWidget(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         buttons = QHBoxLayout()
-        self.groups_button = QPushButton("작업 묶음")
-        self.groups_button.clicked.connect(self._open_groups)
-        self.port = port
+        self.original = OriginalFileEditor(port, self)
+        self.original.changed.connect(self.original_changed)
+        self.original.failed.connect(self.status.setText)
+        self.material_client = JsonRequest(port, self)
+        self.material_client.received.connect(self._materials_received)
+        self.material_client.failed.connect(lambda *_: self.status.setText("연결 자료를 새로고침해 주세요."))
+        self.options = QPushButton("출처 연결 옵션")
+        self.options.setCheckable(True)
+        self.file_button = QPushButton("원본 파일 찾기·변경")
+        self.file_button.clicked.connect(self._choose_original)
+        self.options.toggled.connect(self.file_button.setVisible)
+        self.session_offset = 0
+        self.older = QPushButton("이전 세션 더 보기")
+        self.older.clicked.connect(self._more_sessions)
         self.refresh_button = QPushButton("세션 새로고침")
         self.next_button = QPushButton("다음 작업 200건")
         self.delete_button = QPushButton("선택 작업 삭제")
         self.delete_all_button = QPushButton("전체 기록 삭제")
-        for button in (self.groups_button, self.refresh_button, self.next_button, self.delete_button, self.delete_all_button):
+        for button in (self.options, self.refresh_button, self.older, self.next_button, self.delete_button, self.delete_all_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
+        layout.addWidget(self.file_button)
+        self.file_button.hide()
         self.sessions = QListWidget()
         self.activities = QListWidget()
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -90,29 +103,62 @@ class SessionsWidget(QWidget):
         self.activities.clear()
         self.materials.clear()
         self.rows = []
-        self.groups_button.setEnabled(connected)
+        self.original.close()
+        self.material_client.close()
+        self.options.setEnabled(connected)
+        self.file_button.setEnabled(False)
+        self.older.setEnabled(False)
         self.refresh_button.setEnabled(connected)
         self.delete_all_button.setEnabled(connected)
         self.delete_button.setEnabled(False)
         self.next_button.setEnabled(False)
 
-    def _open_groups(self):
-        """사용자가 묶음 보기를 열었을 때만 최근 작업을 조회한다."""
-        dialog = WorkGroupsDialog(self.port, self)
-        dialog.exec()
-        dialog.deleteLater()
+    def _choose_original(self):
+        """과거 페이지에 있는 작업도 실제 ID를 대상으로 수정한다."""
+        item = self.activities.currentItem()
+        if item:
+            self.original.choose(item.data(Qt.ItemDataRole.UserRole), item.data(Qt.ItemDataRole.UserRole + 1))
+
+    def original_changed(self, record_id, path):
+        """현재 페이지와 선택을 보존하면서 해당 경로·자료만 새로 조회한다."""
+        for index in range(self.activities.count()):
+            item = self.activities.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == record_id:
+                item.setData(Qt.ItemDataRole.UserRole + 1, path)
+                self.material_client.close()
+                self.material_client.get(f"/sessions/{self.session_id}/materials")
+                break
+
+    def _materials_received(self, payload):
+        """교체된 원본의 본문과 나머지 웹·문서 자료를 서버 결과로 갱신한다."""
+        try:
+            self._set_materials(data_object(payload))
+        except (ValueError, KeyError, TypeError):
+            self.status.setText("연결 자료를 새로고침해 주세요.")
+            return
+        self._show_materials(self.activities.currentRow())
 
     def load_if_needed(self):
         """탭 최초 진입에만 조회하고 이후 갱신은 명시적으로 실행한다."""
         if not self.loaded:
             self.refresh()
+        elif self.connected:
+            self._show_materials(self.activities.currentRow())
 
     def refresh(self):
         """현재 세션 목록을 실제 API에서 다시 받는다."""
         if self.connected and self.list_client.reply is None:
             self.detail_client.close()
             self.status.setText("세션 조회 중")
+            self.session_offset = 0
+            self.older.setEnabled(False)
             self.list_client.get("/sessions?limit=50")
+
+    def _more_sessions(self):
+        """현재 선택을 유지하면서 이전 세션의 작업에도 접근하도록 목록을 연장한다."""
+        if self.connected and self.list_client.reply is None:
+            self.older.setEnabled(False)
+            self.list_client.get(f"/sessions?limit=50&offset={self.session_offset}")
 
     def _sessions(self, payload):
         """실제 ID·시각·건수가 검증된 세션 목록만 표시한다."""
@@ -128,19 +174,29 @@ class SessionsWidget(QWidget):
         except (ValueError, KeyError, TypeError):
             self._error("세션 응답을 확인할 수 없습니다.")
             return
-        self.rows, self.loaded = rows, True
-        self.sessions.clear()
-        self.activities.clear()
-        self.materials.clear()
+        first = self.session_offset == 0
+        if first:
+            self.rows = []
+            self.sessions.clear()
+            self.activities.clear()
+            self.materials.clear()
+        self.loaded = True
+        self.session_offset += len(rows)
+        self.older.setEnabled(len(rows) == 50)
+        existing = {row["id"] for row in self.rows}
         for row in rows:
+            if row["id"] in existing:
+                continue
+            self.rows.append(row)
             self.sessions.addItem(f"#{row['id']} · {format_timestamp(row['started_at'])} · 작업 {row['activity_count']}건")
-        self.status.setText(f"세션 {len(rows)}개")
-        if rows:
+        self.status.setText(f"세션 {len(self.rows)}개")
+        if first and rows:
             self.sessions.setCurrentRow(0)
 
     def _select_session(self, index):
         """선택된 실제 세션의 첫 페이지와 자료만 요청한다."""
         self.detail_client.close()
+        self.material_client.close()
         self.activities.clear()
         self.materials.clear()
         self.delete_button.setEnabled(False)
@@ -167,14 +223,7 @@ class SessionsWidget(QWidget):
                     raise ValueError("Invalid activity")
                 parse_timestamp(row["started_at"])
                 parse_timestamp(row["ended_at"])
-            materials = data["materials"]
-            self.session_materials = {}
-            for row in materials["documents"]:
-                original = row.get("original_file_path")
-                location = f"본문 추출 당시 · {original}" if original else f"Backend 파일 · {row['file_path']} (원본 경로 미확인)"
-                self.session_materials.setdefault(row["context_id"], []).append(f"문서 · {row['file_name']}\n{location}")
-            for row in materials["web_pages"]:
-                self.session_materials.setdefault(row.get("context_id"), []).append(f"웹 · {row['page_title']}\n{row['url']}")
+            self._set_materials(data["materials"])
         except (ValueError, KeyError, TypeError):
             self._error("세션 상세를 확인할 수 없습니다.")
             return
@@ -193,13 +242,26 @@ class SessionsWidget(QWidget):
         self.delete_button.setEnabled(self.activities.count() > 0)
         self.status.setText(f"작업 {self.activities.count()}/{page['total']}건")
 
+    def _set_materials(self, materials):
+        """실제 작업 ID별로 연결된 파일과 웹 자료를 정리한다."""
+        self.session_materials = {}
+        for row in materials["documents"]:
+            original = row.get("original_file_path")
+            location = f"본문 추출 당시 · {original}" if original else f"Backend 파일 · {row['file_path']} (원본 경로 미확인)"
+            self.session_materials.setdefault(row["context_id"], []).append(f"문서 · {row['file_name']}\n{location}")
+        for row in materials["web_pages"]:
+            self.session_materials.setdefault(row.get("context_id"), []).append(f"웹 · {row['page_title']}\n{row['url']}")
+
     def _show_materials(self, index):
         """선택한 작업의 원본 경로와 같은 ID에 속한 자료만 순서대로 표시한다."""
         item = self.activities.item(index)
+        self.file_button.setEnabled(self.connected and item is not None)
         if item is None:
+            self.original.selected()
             self.materials.clear()
             return
         path = item.data(Qt.ItemDataRole.UserRole + 1)
+        self.original.selected(item.data(Qt.ItemDataRole.UserRole), path)
         lines = [f"원본 파일 · {path}"] if path else []
         lines.extend(self.session_materials.get(item.data(Qt.ItemDataRole.UserRole), []))
         self.materials.setPlainText("\n\n".join(lines) or "연결된 자료가 없습니다.")

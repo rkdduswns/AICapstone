@@ -53,6 +53,6 @@
 
 `feat/desktop-background-ux`에서 Windows 작업별 원본 경로와 PDF·DOCX 로컬 추출을 연결했다. [지원 범위](../../docs/dev/desktop-background.md)를 참고한다. Windows 실사용과 통합 검증은 미확인이다.
 
-## 2026-12-01 작업 묶음 편집
+## 2026-12-01 원본 재연결
 
-`feat/desktop-background-ux`에서 시간 세션과 별도로 유사 작업 추천·수동 묶기·해제를 추가했다. 원본 경로 수정은 이미 등록된 작업에만 허용한다. [사용 안내](../../docs/dev/desktop-background.md#작업-묶음). Windows 실사용은 미확인이다.
+시간순 작업 세션을 유지하고 별도 수동 묶음·추천을 제거했다. 빈 경로 재확인, 최근·과거 작업의 파일 선택, PDF·DOCX 재추출 및 이전 근거 교체를 반영했다. [사용 안내](../../docs/dev/desktop-background.md). Windows 실사용은 미확인이다.

@@ -1,6 +1,8 @@
 
 """Extract text from supported local document files."""
 
+import os
+from io import BytesIO
 from pathlib import Path
 
 from docx import Document
@@ -29,11 +31,30 @@ def extract_document_text(file_path: str | Path) -> str:
     if path.stat().st_size > MAX_DOCUMENT_SIZE:
         raise ValueError("Document exceeds the 20 MiB size limit.")
 
+    return _extract(path, path.suffix.lower())
+
+
+def file_version(stat):
+    """열람 확인 당시 파일과 읽은 파일의 식별자·크기·수정 시각을 대조한다."""
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def extract_observed_document(path: str, expected):
+    """검증한 파일 핸들에서 제한된 바이트만 읽어 같은 스냅샷을 추출한다."""
+    with open(path, "rb") as stream:
+        version = file_version(os.fstat(stream.fileno()))
+        if version != expected or version[2] > MAX_DOCUMENT_SIZE:
+            raise ValueError("Document changed or too large")
+        data = stream.read(MAX_DOCUMENT_SIZE + 1)
+        if len(data) != version[2] or file_version(os.fstat(stream.fileno())) != expected:
+            raise ValueError("Document changed during capture")
+    return _extract(BytesIO(data), Path(path).suffix.lower())
+
+
+def _extract(source, suffix):
+    """파일과 검증된 메모리 스냅샷에 동일한 PDF·DOCX 본문 규칙을 적용한다."""
     try:
-        if path.suffix.lower() == ".pdf":
-            text = _extract_pdf_text(path)
-        else:
-            text = _extract_docx_text(path)
+        text = _extract_pdf_text(source) if suffix == ".pdf" else _extract_docx_text(source)
     except ValueError:
         raise
     except Exception as exc:
@@ -46,9 +67,9 @@ def extract_document_text(file_path: str | Path) -> str:
     return text
 
 
-def _extract_pdf_text(path: Path) -> str:
+def _extract_pdf_text(path) -> str:
     """Extract text from all pages of a PDF."""
-    reader = PdfReader(str(path))
+    reader = PdfReader(path)
 
     if reader.is_encrypted:
         try:
@@ -61,9 +82,9 @@ def _extract_pdf_text(path: Path) -> str:
     return "\n\n".join(page_texts)
 
 
-def _extract_docx_text(path: Path) -> str:
+def _extract_docx_text(path) -> str:
     """Extract paragraphs and table cell text from a DOCX file."""
-    document = Document(str(path))
+    document = Document(path)
     parts = [
         paragraph.text
         for paragraph in document.paragraphs

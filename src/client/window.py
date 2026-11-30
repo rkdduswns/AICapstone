@@ -97,6 +97,9 @@ class MainWindow(QWidget):
         self.sessions = SessionsWidget(port, self)
         self.tabs.addTab(self.sessions, "작업 세션")
         self.sessions.records_changed.connect(self._records_changed)
+        self.sessions.original.changed.connect(lambda *_: self._records_changed())
+        self.recent.original.changed.connect(self.sessions.original_changed)
+        self.recent.original.changed.connect(lambda *_: self._invalidate_search())
         self.tabs.currentChanged.connect(self._tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -147,6 +150,9 @@ class MainWindow(QWidget):
 
     def _tab_changed(self, index: int) -> None:
         """최근 기록 탭을 사용할 때 조회하며 현재 창 폴링과 분리한다."""
+        # 같은 작업도 탭을 다시 열면 빈 경로를 한 번 더 확인한다.
+        self.recent.original.selected()
+        self.sessions.original.selected()
         if self.tabs.widget(index) is self.recent:
             self.recent.load_if_needed()
         elif self.tabs.widget(index) is self.sessions:
@@ -155,6 +161,10 @@ class MainWindow(QWidget):
     def _records_changed(self) -> None:
         """삭제 후 목록과 이전 검색 결과를 무효화한다."""
         self.recent.refresh()
+        self._invalidate_search()
+
+    def _invalidate_search(self):
+        """원본이 교체되면 이전 출처를 가리키는 검색 요청을 취소한다."""
         self.search.client.close()
         self.semantic.set_connected(self.recent.connected)
         self.search_invalidated.emit()

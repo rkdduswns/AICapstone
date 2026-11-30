@@ -105,11 +105,6 @@ class ActivityStore(ActivityDeletionMixin):
                 }
                 if "original_file_path" not in activity_columns:
                     connection.execute("ALTER TABLE activity_records ADD COLUMN original_file_path TEXT")
-                # NULL은 추천 허용, 빈 문자열은 수동 해제, 나머지는 사용자가 만든 묶음 ID다.
-                if "work_group" not in activity_columns:
-                    connection.execute("ALTER TABLE activity_records ADD COLUMN work_group TEXT")
-                    connection.execute("CREATE INDEX idx_activity_group ON activity_records(work_group) "
-                                       "WHERE work_group IS NOT NULL AND work_group != ''")
                 if "session_id" not in activity_columns:
                     connection.execute(
                         """
@@ -251,7 +246,9 @@ class ActivityStore(ActivityDeletionMixin):
                     connection.execute("ALTER TABLE document_records ADD COLUMN original_file_path TEXT")
                 if "stored_file_path" not in columns:
                     connection.execute("ALTER TABLE document_records ADD COLUMN stored_file_path TEXT")
-                if "work_group" not in activity_columns:
+                if connection.execute("SELECT 1 FROM record_document_sources l JOIN activity_records a ON a.id=l.record_id "
+                                      "JOIN document_records d ON d.id=l.source_id WHERE a.original_file_path IS NULL "
+                                      "AND d.original_file_path IS NOT NULL LIMIT 1").fetchone():
                     # 이전 버전에서 실제 연결해 둔 문서 중 가장 먼저 지정된 원본만 복원한다.
                     connection.execute("""
                         UPDATE activity_records SET original_file_path=(
@@ -457,53 +454,52 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
-    def set_original_file(self, record_id: int, previous: str, path: str) -> bool:
-        """사용자가 선택한 작업 한 행에만 원본 위치를 지정한다."""
+    def fill_original_file(self, record_id: int, path: str) -> bool:
+        """늦게 확인된 경로는 빈 작업에만 채워 수동 수정과 경쟁하지 않는다."""
         connection = self._connect()
         try:
             with connection:
                 return connection.execute(
-                    "UPDATE activity_records SET original_file_path=? WHERE id=? AND original_file_path=?",
-                    (path, record_id, previous),
+                    "UPDATE activity_records SET original_file_path=? WHERE id=? AND original_file_path IS NULL",
+                    (path, record_id),
                 ).rowcount == 1
         finally:
             connection.close()
 
-    def work_group_page(self, before: int | None) -> dict:
-        """최신 작업부터 읽고, 페이지에 걸친 수동 묶음은 멤버 전체를 함께 보낸다."""
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
-            fields = "id, application, process_name, window_title, started_at, original_file_path, work_group"
-            rows = connection.execute(
-                f"SELECT {fields} FROM activity_records WHERE id <= ? ORDER BY id DESC LIMIT 201",
-                ((before - 1) if before is not None else 2**63 - 1,),
-            ).fetchall()
-            page = rows[:200]
-            records = {r["id"]: dict(r) for r in page}
-            groups = {r["work_group"] for r in page if r["work_group"]}
-            if groups:
-                marks = ",".join("?" for _ in groups)
-                for row in connection.execute(f"SELECT {fields} FROM activity_records WHERE work_group IN ({marks})",
-                                              tuple(groups)):
-                    records[row["id"]] = dict(row)
-            return {"records": list(records.values()), "before": page[-1]["id"] if len(rows) > 200 else None}
-        finally:
-            connection.close()
-
-    def edit_work_group(self, members: dict[int, str | None], combine: bool) -> str:
-        """화면에서 본 멤버 상태가 모두 일치할 때만 선택 작업을 한 트랜잭션으로 옮긴다."""
-        group_id = uuid.uuid4().hex if combine else ""
+    def replace_original(self, record_id, previous, path, text=None, captured_at=None):
+        """원본 포인터·본문 교체와 이전 근거 삭제를 한 번에 커밋한다."""
         connection = self._connect()
         try:
             with connection:
-                cursor = connection.executemany(
-                    "UPDATE activity_records SET work_group=? WHERE id=? AND work_group IS ?",
-                    [(group_id, key, record_id) for record_id, key in members.items()],
+                cursor = connection.execute(
+                    "UPDATE activity_records SET original_file_path=? WHERE id=? AND original_file_path IS ?",
+                    (path, record_id, previous),
                 )
-                if cursor.rowcount != len(members):
-                    raise ValueError("Group membership changed")
-            return group_id
+                if not cursor.rowcount:
+                    raise ValueError("Original changed")
+                old = connection.execute(
+                    "SELECT id, original_file_path, stored_file_path FROM document_records WHERE context_id=? "
+                    "AND original_file_path IS NOT NULL ORDER BY id", (record_id,),
+                ).fetchall()
+                originals = {PureWindowsPath(p) for p in (previous, path) if p}
+                obsolete = [r for r in old if PureWindowsPath(r["original_file_path"]) in originals]
+                # 과거 경로만 바꾸던 버전에서 유일한 본문이 옛 경로를 가진 경우도 교체한다.
+                if previous and len(old) == 1 and not obsolete:
+                    obsolete = old
+                connection.executemany("DELETE FROM document_records WHERE id=?", [(r["id"],) for r in obsolete])
+                document_id = None
+                if text is not None:
+                    source = PureWindowsPath(path)
+                    cursor = connection.execute(
+                        "INSERT INTO document_records(context_id,file_path,original_file_path,file_name,"
+                        "file_type,extracted_text,captured_at) VALUES(?,?,?,?,?,?,?)",
+                        (record_id, path, path, source.name, source.suffix.lower(), text, captured_at),
+                    )
+                    document_id = cursor.lastrowid
+                    connection.execute("INSERT INTO record_document_sources VALUES(?,?)", (record_id, document_id))
+                copies = [r["stored_file_path"] for r in obsolete if r["stored_file_path"]
+                          and PureWindowsPath(r["stored_file_path"]) != PureWindowsPath(path)]
+                return document_id, copies
         finally:
             connection.close()
 
@@ -979,13 +975,15 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
-    def get_recent_sessions(self, limit: int = 50) -> list[dict[str, object]]:
+    def get_recent_sessions(self, limit: int = 50, offset: int = 0) -> list[dict[str, object]]:
         """Return recent work sessions with their activity counts."""
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise TypeError("limit must be an integer")
         if not 1 <= limit <= 200:
             raise ValueError("limit must be between 1 and 200")
 
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid session offset")
         connection = self._connect()
         try:
             rows = connection.execute(
@@ -1000,9 +998,9 @@ class ActivityStore(ActivityDeletionMixin):
                 GROUP BY s.id, s.started_at, s.ended_at
                 HAVING COUNT(a.id) > 0
                 ORDER BY s.started_at DESC, s.id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (limit,),
+                (limit, offset),
             ).fetchall()
         finally:
             connection.close()

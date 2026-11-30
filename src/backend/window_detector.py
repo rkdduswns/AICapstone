@@ -184,11 +184,8 @@ def is_gangsearch_window(handle: int) -> bool:
     return bool(user32.GetPropW(owner, "GangSearch.Desktop.Window"))
 
 
-def get_original_path(handle: int, process_name: str, title: str, policy) -> str | None:
-    """지원 뷰어의 현재 창에서 직접 얻은 로컬 파일 하나만 확인한다."""
-    from pathlib import Path
-
-    process = process_name.casefold()
+def _title_path(process, title):
+    """지원 앱의 저장된 제목에서 전체 경로 후보 하나만 분리한다."""
     viewers = {
         "winword.exe": "Word", "excel.exe": "Excel", "powerpnt.exe": "PowerPoint",
         "acrord32.exe": "Adobe Acrobat Reader", "acrobat.exe": "Adobe Acrobat",
@@ -196,7 +193,15 @@ def get_original_path(handle: int, process_name: str, title: str, policy) -> str
     }
     if process not in viewers:
         return None
-    candidate = title.removesuffix(" - " + viewers[process])
+    return title.removesuffix(" - " + viewers[process])
+
+
+def get_original_path(handle: int, process_name: str, title: str, policy) -> str | None:
+    """현재 창의 경로를 얻은 뒤 같은 창이 계속 활성인지 확인한다."""
+    process = process_name.casefold()
+    candidate = _title_path(process, title)
+    if candidate is None:
+        return None
     if process == "winword.exe":
         # 실행 중인 Word 인스턴스만 조회한다. HWND가 다르면 그 문서는 사용하지 않는다.
         try:
@@ -208,6 +213,23 @@ def get_original_path(handle: int, process_name: str, title: str, policy) -> str
                 candidate = str(document.FullName)
         except Exception:
             pass  # 자동화 미지원 창은 전체 경로 제목만 허용한다.
+    if get_active_window_handle() == handle and get_window_title(handle) == title:
+        return _local_file(candidate, policy)
+    return None
+
+
+def recorded_original_path(record, policy):
+    """기록 재방문 시 당시 제목에 남은 전체 경로만 재확인한다."""
+    candidate = _title_path(record.process_name.casefold(), record.window_title)
+    if candidate and "[REDACTED]" not in candidate:
+        return _local_file(candidate, policy)
+    return None
+
+
+def _local_file(candidate, policy):
+    """민감 경로·네트워크·재분석 지점을 제외하고 정확한 로컬 파일만 허용한다."""
+    from pathlib import Path
+
     if policy.contains_sensitive_data(candidate):
         return None
     path = Path(candidate)
@@ -221,7 +243,7 @@ def get_original_path(handle: int, process_name: str, title: str, policy) -> str
             return None
         if any(p.lstat().st_file_attributes & 0x400 for p in (*reversed(path.parents), path)):
             return None
-        if path.is_file() and get_active_window_handle() == handle and get_window_title(handle) == title:
+        if path.is_file():
             return str(path)
     except OSError:
         pass

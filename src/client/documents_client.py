@@ -64,7 +64,8 @@ class DocumentsClient(JsonRequest):
             self.timer.setInterval(3000)
             self.get(f"{DOCUMENTS_PATH}?limit={DOCUMENT_LIST_LIMIT}")
 
-    def upload(self, path: str, record_id: str | None = None, source_path: str | None = None) -> None:
+    def upload(self, path: str, record_id: str | None = None, source_path: str | None = None,
+               *, replace_original: bool = False, previous: str | None = None) -> None:
         """사용자가 고른 파일 하나만 읽으며 문서 추출과 저장은 Backend에 맡긴다."""
         if self.reply is not None:
             return
@@ -99,7 +100,12 @@ class DocumentsClient(JsonRequest):
         multipart.append(part)
         if record_id is not None or auto_link:
             target = ("auto_link", "true") if auto_link else ("context_id", record_id)
-            for key, value in (target, ("original_file_path", source_path)):
+            fields = [target, ("original_file_path", source_path)]
+            if replace_original:
+                fields.append(("replace_original", "true"))
+                if previous:
+                    fields.append(("previous", previous))
+            for key, value in fields:
                 field = QHttpPart()
                 field.setRawHeader(b"Content-Disposition", f'form-data; name="{key}"'.encode())
                 field.setBody(value.encode())
@@ -156,6 +162,7 @@ class DocumentsClient(JsonRequest):
                     if self.operation == "upload" else "문서 목록 조회가 거부됐습니다."
                 ),
                 404: "기능 준비 중 — Backend가 문서 가져오기를 지원하지 않습니다.",
+                409: "작업의 원본이 이미 바뀌었습니다. 새로고침 후 다시 선택해 주세요.",
                 413: "20 MiB 이하의 문서를 선택해 주세요.",
                 415: "PDF 또는 DOCX 파일만 지원합니다.",
                 422: "문서에서 텍스트를 추출할 수 없습니다. 파일 내용과 암호 설정을 확인해 주세요.",
