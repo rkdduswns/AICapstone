@@ -222,8 +222,9 @@ def create_app(
             collector.reset_baseline()
         policy_changed = (settings.paused != policy.collection_paused
                           or set(settings.blocked_processes) != policy.blocked_applications - application_blocks)
-        nonlocal policy_generation
+        nonlocal policy_generation, last_document_record
         if policy_changed:
+            last_document_record = None
             policy_generation += 1
             tracker.finish()
             if settings.clipboard_enabled == app.state.clipboard_enabled:
@@ -277,16 +278,29 @@ def create_app(
 
     def schedule_document(record_id, path):
         """큐에 넣기 전에 확인한 파일 식별자를 보존한다."""
+        store = get_store()
+        record = store.get_record(record_id)
+        if (record is None or policy.collection_paused or policy.is_blocked(record.application, record.process_name)
+                or policy.contains_sensitive_data(path)):
+            return None
+        revision = store.capture_revision(record_id, path)
+        if revision is None:
+            return None
+        if os.name == "nt":
+            from backend.window_detector import verified_local_file
+
+            if not verified_local_file(path, policy):
+                return None
         try:
             version = file_version(os.stat(path))
         except OSError:
             return None
-        task = asyncio.create_task(collect_document(record_id, path, policy_generation, version))
+        task = asyncio.create_task(collect_document(record_id, path, policy_generation, version, revision))
         extraction_tasks.add(task)
         task.add_done_callback(extraction_tasks.discard)
         return task
 
-    async def collect_document(record_id, path, generation, version):
+    async def collect_document(record_id, path, generation, version, revision):
         """추출은 별도 스레드에서 하고 저장 직전 정책·작업·원본을 다시 대조한다."""
         store = get_store()
 
@@ -310,11 +324,8 @@ def create_app(
                     text = await asyncio.to_thread(extract_observed_document, path, version)
                 if not allowed() or policy.contains_sensitive_data(text):
                     return
-                # 명시적인 연결이 먼저 완료됐으면 사용자가 지정한 출처를 유지한다.
-                if store.get_record_document(record_id) is None:
-                    store.save_document_record(path, text, datetime.now(timezone.utc).isoformat(),
-                                               context_id=record_id, original_file_path=path)
-                    # 의미 검색·답변 시 prepare_search_index가 이 원문과 작업 ID로 색인한다.
+                old_copies = store.refresh_document(record_id, path, revision, text, datetime.now(timezone.utc).isoformat())
+                remove_managed_document_files(old_copies)
         except Exception as exc:
             logger.warning("Document capture skipped (%s)", type(exc).__name__)
 
@@ -323,16 +334,31 @@ def create_app(
         ensure_settings()
         nonlocal last_document_record
         activity = tracker.get_current_activity()
-        if activity.collection_status == "collecting" and (activity.record_id, activity.window.original_file_path) != last_document_record:
-            last_document_record = (activity.record_id, activity.window.original_file_path)
+        current_document = None
+        if activity.collection_status == "collecting":
             path = activity.window.original_file_path
             if path and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
-                schedule_document(int(activity.record_id), path)
+                current_document = (int(activity.record_id), path)
+        if last_document_record != current_document:
+            # 이전 창에서 마지막으로 저장한 수정분과 새로 들어간 창의 본문을 각각 그 작업에 연결한다.
+            if last_document_record and not policy.collection_paused:
+                schedule_document(*last_document_record)
+            if current_document:
+                schedule_document(*current_document)
+            last_document_record = current_document
         try:
             collector.collect_once(activity)
         except Exception as exc:
             logger.warning("Clipboard collection failed (%s)", type(exc).__name__)
         return activity
+
+    async def finish_document_reads():
+        """검색 직전의 창 전환을 확인하고 그 시점까지 예약된 본문 갱신을 기다린다."""
+        if collection_interval is not None and not policy.collection_paused:
+            sample_activity()
+        pending = tuple(extraction_tasks)
+        if pending:
+            await asyncio.gather(*(asyncio.shield(task) for task in pending))
 
     async def collect_loop():
         """동일 이벤트 루프에서 설정 변경과 직렬화하여 변경 완료 후 옛 정책으로 쓰지 않는다."""
@@ -362,8 +388,8 @@ def create_app(
                     await task
                 except asyncio.CancelledError:
                     pass  # 정상 종료 시 취소한 수집 루프의 완료를 기다린 결과다.
-            for pending in list(extraction_tasks):
-                pending.cancel()
+            if last_document_record and not policy.collection_paused:
+                schedule_document(*last_document_record)
             await asyncio.gather(*extraction_tasks, return_exceptions=True)
             tracker.finish()
 
@@ -498,6 +524,19 @@ def create_app(
             },
             "error": None,
         }
+
+    @app.get("/records/timeline")
+    async def record_timeline(before: int | None = Query(None, ge=1, le=2**63 - 1)):
+        """그룹 없이 개별 작업 목록을 페이지 단위로 반환한다."""
+        return {"ok": True, "data": get_store().history_page(before), "error": None}
+
+    @app.get("/records/{record_id}/materials")
+    async def record_materials(record_id: int):
+        """선택한 작업의 원본과 함께 표시할 관련 자료만 조회한다."""
+        store = get_store()
+        if not 0 < record_id < 2**63 or store.get_record(record_id) is None:
+            raise HTTPException(404)
+        return {"ok": True, "data": store.get_record_materials(record_id), "error": None}
 
     @app.get(SESSIONS_PATH)
     async def recent_sessions(limit: int = Query(default=50, ge=1, le=200),
@@ -701,7 +740,7 @@ def create_app(
         return asdict(response)
 
 
-    @app.post(SEMANTIC_SEARCH_PATH)
+    @app.post(SEMANTIC_SEARCH_PATH, dependencies=[Depends(finish_document_reads)])
     def semantic_search(body: SemanticSearchBody):
         """실제 의미 검색을 threadpool에서 실행하고 모델 대기 중에도 관리 API를 유지한다."""
         query = body.query.strip()
@@ -793,7 +832,7 @@ def create_app(
         )
         return asdict(response)
 
-    @app.post("/records/answer")
+    @app.post("/records/answer", dependencies=[Depends(finish_document_reads)])
     def generate_rag_answer(body: RAGAnswerBody):
         """저장 근거로 답변을 생성하고 조회·출처 재검증을 실제 서비스에 맡긴다."""
         query = body.query.strip()

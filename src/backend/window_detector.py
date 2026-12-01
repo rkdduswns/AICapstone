@@ -214,7 +214,7 @@ def get_original_path(handle: int, process_name: str, title: str, policy) -> str
         except Exception:
             pass  # 자동화 미지원 창은 전체 경로 제목만 허용한다.
     if get_active_window_handle() == handle and get_window_title(handle) == title:
-        return _local_file(candidate, policy)
+        return verified_local_file(candidate, policy)
     return None
 
 
@@ -222,11 +222,11 @@ def recorded_original_path(record, policy):
     """기록 재방문 시 당시 제목에 남은 전체 경로만 재확인한다."""
     candidate = _title_path(record.process_name.casefold(), record.window_title)
     if candidate and "[REDACTED]" not in candidate:
-        return _local_file(candidate, policy)
+        return verified_local_file(candidate, policy)
     return None
 
 
-def _local_file(candidate, policy):
+def verified_local_file(candidate, policy):
     """민감 경로·네트워크·재분석 지점을 제외하고 정확한 로컬 파일만 허용한다."""
     from pathlib import Path
 

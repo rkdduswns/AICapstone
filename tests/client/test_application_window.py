@@ -123,18 +123,13 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
     expected = {
         management.tabs.indexOf(management.search): "조건 검색",
         management.tabs.indexOf(management.semantic): "의미 검색",
-        management.tabs.indexOf(management.sessions): "작업 세션",
+        management.tabs.indexOf(management.history): "전체 작업 기록",
         management.tabs.indexOf(management.recent): "최근 기록",
-        management.tabs.indexOf(management.documents): "문서 가져오기",
         management.tabs.indexOf(management.privacy): "개인정보 설정",
         0: "현재 작업·연결",
     }
     assert {index: action.text() for index, action in actions.items()} == expected
-    source_menu, = [action.menu() for action in search.main_menu.actions() if action.menu()]
-    document_action = actions[management.tabs.indexOf(management.documents)]
-    assert source_menu.actions() == [document_action]
-    assert document_action not in search.main_menu.actions()
-    assert all(action in search.main_menu.actions() for action in actions.values() if action != document_action)
+    assert all(action in search.main_menu.actions() for action in actions.values())
     # 실제 API가 연결된 조건 검색을 기본 메뉴에서도 사용할 수 있다.
     assert management.tabs.indexOf(management.search) >= 0
     assert management.tabs.indexOf(management.search) in actions
@@ -215,7 +210,7 @@ def test_connection_badge_tracks_health_only(shell, status_clients):
     activity.activity_received.emit(CurrentActivity("self_excluded", ACTIVITY.window))
     assert shell.management.window_title.toPlainText() == "가상 창"
     assert "직전 작업" in shell.management.collection_status.text()
-    shell.management.sessions.records_changed.emit()
+    shell.management.history.records_changed.emit()
     assert button.text() == "연결됨"
     backend.connection_changed.emit(False)
     activity.activity_received.emit(ACTIVITY)

@@ -521,4 +521,4 @@ Phase 5에 이 구현·검증 항목 두 개를 추가하여 15/22로 집계하�
 
 `feat/desktop-background-ux`에서 Windows 작업별 원본 경로와 PDF·DOCX 로컬 추출을 연결했다. [지원 범위](../../docs/dev/desktop-background.md)를 참고한다. Windows 실사용과 통합 검증은 미확인이다.
 
-2026-12-01 · Phase 14 · `feat/desktop-background-ux` — 시간순 작업 세션을 유지하고 별도 수동 묶음·추천을 제거했다. 빈 경로 재확인, 최근·과거 작업의 파일 선택, PDF·DOCX 재추출 및 이전 근거 교체를 반영했다. [사용 안내](../../docs/dev/desktop-background.md).
+2026-12-01 · Phase 14 · `feat/desktop-background-ux` — 시간 간격 기반 묶음을 종료하고 개별 작업 목록을 연결했다. 문서 창 진입·이탈 시 PDF·DOCX를 다시 읽어 변경된 근거를 교체한다. 빈 경로 재확인, 최근·과거 작업의 파일 선택, PDF·DOCX 재추출 및 이전 근거 교체를 반영했다. [사용 안내](../../docs/dev/desktop-background.md).

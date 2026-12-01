@@ -66,7 +66,7 @@ class ApplicationWindow(QWidget):
         for tab, label in (
             (self.management.search, "조건 검색"),
             (self.management.semantic, "의미 검색"),
-            (self.management.sessions, "작업 세션"),
+            (self.management.history, "전체 작업 기록"),
             (self.management.recent, "최근 기록"),
             (self.management.privacy, "개인정보 설정"),
             (self.management.tabs.widget(0), "현재 작업·연결"),

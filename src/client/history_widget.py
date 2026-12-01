@@ -1,0 +1,238 @@
+"""개별 작업 기록과 연결 자료를 조회하고 원본 수정·삭제를 제공한다."""
+
+import json
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from client.json_request import JsonRequest
+from client.original_file import OriginalFileEditor
+from client.time_values import format_timestamp
+
+
+def data_object(payload):
+    """Phase 14의 실제 응답 형식을 검사한다. 없는 service 필드를 임시로 만들지 않는다."""
+    body = json.loads(payload)
+    if (not isinstance(body, dict) or body.get("ok") is not True or "error" not in body
+            or body["error"] is not None or not isinstance(body.get("data"), dict)):
+        raise ValueError("Invalid history response")
+    return body["data"]
+
+
+class HistoryWidget(QWidget):
+    """작업을 저장한 순서로 표시하고 선택한 ID로 연결 자료를 요청한다."""
+
+    records_changed = Signal()
+
+    def __init__(self, port, parent=None):
+        """목록·상세·삭제 요청을 분리해 선택 전환 시 늦은 응답을 취소한다."""
+        super().__init__(parent)
+        self.connected = self.loaded = False
+        self.before = None
+        self.list_client, self.delete_client = JsonRequest(port, self), JsonRequest(port, self)
+        self.list_client.received.connect(self._page_received)
+        self.delete_client.received.connect(self._deleted)
+        for client in (self.list_client, self.delete_client):
+            client.failed.connect(lambda reason, status: self._error("기록 요청에 실패했습니다."))
+        layout = QVBoxLayout(self)
+        self.status = QLabel("연결 확인 후 작업 기록을 조회할 수 있습니다.")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        buttons = QHBoxLayout()
+        self.original = OriginalFileEditor(port, self)
+        self.original.changed.connect(self.original_changed)
+        self.original.failed.connect(self.status.setText)
+        self.material_client = JsonRequest(port, self)
+        self.material_client.received.connect(self._materials_received)
+        self.material_client.failed.connect(lambda *_: self.status.setText("연결 자료를 새로고침해 주세요."))
+        self.options = QPushButton("출처 연결 옵션")
+        self.options.setCheckable(True)
+        self.file_button = QPushButton("원본 파일 찾기·변경")
+        self.file_button.clicked.connect(self._choose_original)
+        self.options.toggled.connect(self.file_button.setVisible)
+        self.refresh_button = QPushButton("기록 새로고침")
+        self.next_button = QPushButton("다음 작업 200건")
+        self.delete_button = QPushButton("선택 작업 삭제")
+        self.delete_all_button = QPushButton("전체 기록 삭제")
+        for button in (self.options, self.refresh_button, self.next_button, self.delete_button, self.delete_all_button):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        layout.addWidget(self.file_button)
+        self.file_button.hide()
+        self.activities = QListWidget()
+        self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.materials = QPlainTextEdit()
+        self.materials.setReadOnly(True)
+        self.activities.currentRowChanged.connect(self._show_materials)
+        layout.addWidget(self.activities, 2)
+        layout.addWidget(self.materials, 1)
+        self.refresh_button.clicked.connect(self.refresh)
+        self.next_button.clicked.connect(self._next_page)
+        self.delete_button.clicked.connect(self.delete_selected)
+        self.delete_all_button.clicked.connect(self.delete_all)
+        self.set_connected(False)
+
+    def set_connected(self, connected):
+        """재연결 시 이전 서버의 선택·요청·표시를 비운다."""
+        for client in (self.list_client, self.delete_client):
+            client.close()
+        self.connected, self.loaded, self.before = connected, False, None
+        self.activities.clear()
+        self.materials.clear()
+        self.original.close()
+        self.material_client.close()
+        self.options.setEnabled(connected)
+        self.file_button.setEnabled(False)
+        self.refresh_button.setEnabled(connected)
+        self.delete_all_button.setEnabled(connected)
+        self.delete_button.setEnabled(False)
+        self.next_button.setEnabled(False)
+
+    def _choose_original(self):
+        """과거 페이지에 있는 작업도 실제 ID를 대상으로 수정한다."""
+        item = self.activities.currentItem()
+        if item:
+            self.original.choose(item.data(Qt.ItemDataRole.UserRole), item.data(Qt.ItemDataRole.UserRole + 1))
+
+    def original_changed(self, record_id, path):
+        """현재 페이지와 선택을 보존하면서 해당 경로·자료만 새로 조회한다."""
+        for index in range(self.activities.count()):
+            item = self.activities.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == record_id:
+                item.setData(Qt.ItemDataRole.UserRole + 1, path)
+                if item == self.activities.currentItem():
+                    self._show_materials(index)
+                break
+
+    def load_if_needed(self):
+        """처음에는 목록을, 다시 열면 선택 작업의 최신 자료를 조회한다."""
+        if not self.loaded:
+            self.refresh()
+        elif self.connected:
+            self._show_materials(self.activities.currentRow())
+
+    def refresh(self):
+        """진행 중인 페이지 요청을 취소하고 최근 작업부터 다시 조회한다."""
+        if self.connected:
+            self.list_client.close()
+            self.activities.clear()
+            self.before = None
+            self.next_button.setEnabled(False)
+            self.list_client.get("/records/timeline")
+
+    def _next_page(self):
+        """현재 마지막 ID보다 오래된 작업만 추가한다."""
+        if self.before is not None and self.list_client.reply is None:
+            self.next_button.setEnabled(False)
+            self.list_client.get(f"/records/timeline?before={self.before}")
+
+    def _page_received(self, payload):
+        """서버가 반환한 순서와 실제 작업 ID를 보존한다."""
+        try:
+            data = data_object(payload)
+            rows, before = data["records"], data["before"]
+            if not isinstance(rows, list) or len(rows) > 200 or (before is not None and type(before) is not int):
+                raise ValueError
+            for row in rows:
+                if type(row["id"]) is not int or row["id"] < 1:
+                    raise ValueError
+                self.activities.addItem(f"{format_timestamp(row['started_at'])} · {row['application']} · {row['window_title']}")
+                item = self.activities.item(self.activities.count() - 1)
+                item.setData(Qt.ItemDataRole.UserRole, row["id"])
+                item.setData(Qt.ItemDataRole.UserRole + 1, row.get("original_file_path"))
+        except (ValueError, KeyError, TypeError):
+            self._error("작업 기록을 확인할 수 없습니다.")
+            return
+        self.before, self.loaded = before, True
+        self.next_button.setEnabled(before is not None)
+        self.status.setText(f"작업 {self.activities.count()}건")
+        if self.activities.count() and self.activities.currentRow() < 0:
+            self.activities.setCurrentRow(0)
+
+    def _show_materials(self, index):
+        """선택이 바뀌면 옛 요청을 취소하고 원본을 첫 줄에 먼저 표시한다."""
+        self.material_client.close()
+        item = self.activities.item(index)
+        enabled = self.connected and item is not None
+        self.file_button.setEnabled(enabled)
+        self.delete_button.setEnabled(enabled)
+        self.materials.clear()
+        if not enabled:
+            self.original.selected()
+            return
+        record_id = item.data(Qt.ItemDataRole.UserRole)
+        path = item.data(Qt.ItemDataRole.UserRole + 1)
+        self.original.selected(record_id, path)
+        if path:
+            self.materials.setPlainText(f"원본 파일 · {path}")
+        self.material_client.get(f"/records/{record_id}/materials")
+
+    def _materials_received(self, payload):
+        """해당 작업의 문서·웹 출처를 실제 연결 순서로 표시한다."""
+        item = self.activities.currentItem()
+        if not item:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole + 1)
+        lines = [f"원본 파일 · {path}"] if path else []
+        try:
+            data = data_object(payload)
+            for row in data["documents"]:
+                location = row.get("original_file_path") or row["file_path"]
+                lines.append(f"문서 · {row['file_name']}\n{location}")
+            for row in data["web_pages"]:
+                lines.append(f"웹 · {row['page_title']}\n{row['url']}")
+        except (ValueError, KeyError, TypeError):
+            self.status.setText("연결 자료를 확인할 수 없습니다.")
+            return
+        self.materials.setPlainText("\n\n".join(lines) or "연결된 자료가 없습니다.")
+
+    def delete_selected(self):
+        """선택 ID를 사용자에게 확인한 후에만 삭제한다. 취소하면 요청하지 않는다."""
+        item = self.activities.currentItem()
+        if item is None or self.delete_client.reply is not None:
+            return
+        record_id = item.data(Qt.ItemDataRole.UserRole)
+        if QMessageBox.question(self, "작업 삭제", f"작업 #{record_id}와 연결된 저장 자료를 삭제할까요?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.delete_client.delete(f"/records/{record_id}")
+
+    def delete_all(self):
+        """수집 중 새 기록이 생성될 수 있음을 설명하고 전체 삭제 확인을 받는다."""
+        if self.delete_client.reply is not None:
+            return
+        if QMessageBox.question(self, "전체 기록 삭제", "저장된 모든 기록과 검색 자료를 삭제할까요?\n수집 중이면 이후 새 기록이 생성됩니다.",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.delete_client.delete("/records?confirm=true")
+
+    def _deleted(self, payload):
+        """서버의 삭제 성공을 확인한 뒤 다른 기록·검색 화면도 갱신한다."""
+        try:
+            data = data_object(payload)
+            if data.get("deleted") is not True and not isinstance(data.get("deleted_counts"), dict):
+                raise ValueError("Deletion not confirmed")
+        except (ValueError, TypeError):
+            self._error("삭제 결과를 확인할 수 없습니다. 새로고침해 주세요.")
+            return
+        self.records_changed.emit()
+        self.refresh()
+
+    def _error(self, message):
+        """이전 상세를 현재 결과로 오인하지 않게 비운다."""
+        self.activities.clear()
+        self.materials.clear()
+        self.delete_button.setEnabled(False)
+        self.next_button.setEnabled(False)
+        self.status.setText(message)

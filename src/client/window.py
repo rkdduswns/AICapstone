@@ -17,11 +17,11 @@ from PySide6.QtWidgets import (
 
 from client.activity_client import ActivityClient
 from client.backend_client import BackendClient
+from client.history_widget import HistoryWidget
 from client.privacy_widget import PrivacyWidget
 from client.recent_records import RecentRecordsWidget
 from client.search_widget import SearchWidget
 from client.semantic_search_widget import SemanticSearchWidget
-from client.sessions_widget import SessionsWidget
 from client.time_values import format_duration, format_timestamp
 from shared.activity import CurrentActivity
 from shared.protocol import DEFAULT_PORT
@@ -94,11 +94,11 @@ class MainWindow(QWidget):
         self.tabs.addTab(self.search, "조건 검색")
         self.semantic = SemanticSearchWidget(parent=self, port=port)
         self.tabs.addTab(self.semantic, "의미 검색")
-        self.sessions = SessionsWidget(port, self)
-        self.tabs.addTab(self.sessions, "작업 세션")
-        self.sessions.records_changed.connect(self._records_changed)
-        self.sessions.original.changed.connect(lambda *_: self._records_changed())
-        self.recent.original.changed.connect(self.sessions.original_changed)
+        self.history = HistoryWidget(port, self)
+        self.tabs.addTab(self.history, "전체 작업 기록")
+        self.history.records_changed.connect(self._records_changed)
+        self.history.original.changed.connect(lambda *_: self._records_changed())
+        self.recent.original.changed.connect(self.history.original_changed)
         self.recent.original.changed.connect(lambda *_: self._invalidate_search())
         self.tabs.currentChanged.connect(self._tab_changed)
         layout.addWidget(self.tabs, 1)
@@ -122,7 +122,7 @@ class MainWindow(QWidget):
         self.privacy.set_connected(False)
         self.search.set_connected(False)
         self.semantic.set_connected(False)
-        self.sessions.set_connected(False)
+        self.history.set_connected(False)
         self._clear_activity("대기 — Backend 연결 확인 중")
         self.status.setText("연결 중")
         self.button.setEnabled(False)
@@ -140,7 +140,7 @@ class MainWindow(QWidget):
         self.privacy.set_connected(connected)
         self.search.set_connected(connected)
         self.semantic.set_connected(connected)
-        self.sessions.set_connected(connected)
+        self.history.set_connected(connected)
         if connected:
             self._clear_activity("확인 중 — 현재 창 정보를 기다리고 있습니다.")
             self.activity.start()
@@ -152,11 +152,11 @@ class MainWindow(QWidget):
         """최근 기록 탭을 사용할 때 조회하며 현재 창 폴링과 분리한다."""
         # 같은 작업도 탭을 다시 열면 빈 경로를 한 번 더 확인한다.
         self.recent.original.selected()
-        self.sessions.original.selected()
+        self.history.original.selected()
         if self.tabs.widget(index) is self.recent:
             self.recent.load_if_needed()
-        elif self.tabs.widget(index) is self.sessions:
-            self.sessions.load_if_needed()
+        elif self.tabs.widget(index) is self.history:
+            self.history.load_if_needed()
 
     def _records_changed(self) -> None:
         """삭제 후 목록과 이전 검색 결과를 무효화한다."""
@@ -226,5 +226,5 @@ class MainWindow(QWidget):
         self.privacy.set_connected(False)
         self.search.set_connected(False)
         self.semantic.set_connected(False)
-        self.sessions.set_connected(False)
+        self.history.set_connected(False)
         super().closeEvent(event)
