@@ -48,7 +48,7 @@ class SemanticSearchWidget(QWidget):
         self,
         provider: Callable[[SemanticSearchInput], list[DocumentChunk]] | None = None,
         parent: QWidget | None = None,
-        *, port: int = DEFAULT_PORT,
+        *, port: int = DEFAULT_PORT, results_only: bool = False,
     ) -> None:
         """일반 실행은 실제 API를 사용하고 명시적 preview에서만 동기 공급자를 주입한다."""
         super().__init__(parent)
@@ -59,7 +59,9 @@ class SemanticSearchWidget(QWidget):
             self.client.results_failed.connect(self._show_error)
         self._chunks: list[DocumentChunk] = []
         layout = QVBoxLayout(self)
-        form = QFormLayout()
+        inputs = QWidget()
+        form = QFormLayout(inputs)
+        form.setContentsMargins(0, 0, 0, 0)
         self.query = QLineEdit()
         self.query.setPlaceholderText("예: 브라우저에서 읽은 개인정보 저장 기준")
         form.addRow("검색 문장", self.query)
@@ -85,9 +87,11 @@ class SemanticSearchWidget(QWidget):
         dates.addWidget(QLabel("~"))
         dates.addWidget(self.last_date)
         form.addRow("마지막 활성 날짜", dates)
-        layout.addLayout(form)
+        layout.addWidget(inputs)
+        inputs.setVisible(not results_only)
         self.button = QPushButton("검색")
         layout.addWidget(self.button)
+        self.button.setVisible(not results_only)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
@@ -172,12 +176,17 @@ class SemanticSearchWidget(QWidget):
         query = self.query.text().strip()
         if not query:
             return
-        self._clear()
         try:
             request = self._request(query)
         except ValueError as error:
+            self._clear()
             self.status.setText(str(error))
             return
+        self.submit(request)
+
+    def submit(self, request: SemanticSearchInput) -> None:
+        """공통 검색 폼에서 제출한 조건으로 관련 본문만 조회한다."""
+        self._clear()
         if self.client is not None:
             self.status.setText("의미 검색 중 · 모델을 불러오는 동안 기다려 주세요.")
             self.client.search(request)

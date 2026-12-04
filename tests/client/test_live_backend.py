@@ -117,7 +117,7 @@ def test_compact_shell_document_link_preserves_source_and_returns_small(
     query = "가상 자료의 저장 기준을 찾아줘"
     shell.search.query.setText(query)
     shell.search.connection_button.click()
-    assert shell.management is management and management.tabs.currentIndex() == 0
+    assert shell.management is management and management.tabs.currentWidget() is management.current_activity_tab
     management.button.click()
     wait_for(app, lambda: shell.search.connection_button.text() == "연결됨")
 

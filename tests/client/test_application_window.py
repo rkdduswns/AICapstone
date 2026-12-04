@@ -121,16 +121,18 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
     search, management = shell.search, shell.management
     actions = shell.management_actions
     expected = {
-        management.tabs.indexOf(management.search): "조건 검색",
-        management.tabs.indexOf(management.semantic): "의미 검색",
+        management.tabs.indexOf(management.search): "검색",
         management.tabs.indexOf(management.history): "전체 작업 기록",
         management.tabs.indexOf(management.recent): "최근 기록",
         management.tabs.indexOf(management.privacy): "개인정보 설정",
-        0: "현재 작업·연결",
+        management.tabs.indexOf(management.current_activity_tab): "현재 작업·연결",
     }
     assert {index: action.text() for index, action in actions.items()} == expected
     assert all(action in search.main_menu.actions() for action in actions.values())
-    # 실제 API가 연결된 조건 검색을 기본 메뉴에서도 사용할 수 있다.
+    assert [action.text() for action in actions.values()] == [
+        "전체 작업 기록", "최근 기록", "검색", "현재 작업·연결", "개인정보 설정",
+    ]
+    assert management.search.results.indexOf(management.semantic) == 1
     assert management.tabs.indexOf(management.search) >= 0
     assert management.tabs.indexOf(management.search) in actions
     assert shell.findChildren(MainWindow) == [management]
@@ -228,7 +230,7 @@ def test_connection_button_reuses_management_and_recheck_clears_status(app, shel
     for _ in range(2):
         shell.search.connection_button.click()
         app.processEvents()
-        assert shell.management is management and management.tabs.currentIndex() == 0
+        assert shell.management is management and management.tabs.currentWidget() is management.current_activity_tab
         assert shell.management.isVisible()
         shell.back_button.click()
         app.processEvents()

@@ -1,21 +1,51 @@
-"""최근 기록과 세션에서 같은 파일 선택·재연결 경로를 사용한다."""
+"""최근 기록과 전체 작업 기록에서 출처 연결 옵션을 공유한다."""
 
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QFileDialog, QLabel
+from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QInputDialog, QMessageBox, QPushButton
 
 from client.documents_client import DocumentsClient
 from client.json_request import JsonRequest
+from client.theme import set_role
+from shared.browser_values import normalize_http_url
 
 
-def web_link_hint() -> QLabel:
-    """브라우저에서 확인한 탭을 실제 활성 작업에 연결하는 방법을 안내한다."""
-    hint = QLabel("URL 연결은 Chrome·Edge에서 해당 페이지를 연 뒤 강써치 확장의 "
-                  "‘출처 연결 옵션’을 사용하세요. 열린 브라우저 작업에 연결됩니다.")
-    hint.setWordWrap(True)
-    return hint
+class SourceOptions(QFrame):
+    """파일 선택과 브라우저 확장의 URL 등록 경로를 같은 하위 패널에 표시한다."""
+
+    def __init__(self, toggle):
+        super().__init__(toggle.parentWidget())
+        set_role(self, "card")
+        set_role(toggle, "quiet")
+        toggle.setCheckable(True)
+        toggle.toggled.connect(self.setVisible)
+        layout = QHBoxLayout(self)
+        self.file = QPushButton("파일 선택")
+        self.url = QPushButton("URL 등록")
+        self.url.clicked.connect(self._open_registration)
+        layout.addWidget(self.file)
+        layout.addWidget(self.url)
+        self.hide()
+
+    def _open_registration(self):
+        """URL을 사용자 요청으로만 열고 확장이 실제로 관측한 탭에서 등록을 마치게 한다."""
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("URL 등록")
+        dialog.setLabelText("입력한 주소는 기본 브라우저에서 열립니다. Chrome·Edge에서 강써치 확장의 "
+                            "‘현재 탭 URL 연결’을 누르면 현재 브라우저 작업에 등록됩니다. 선택한 과거 작업에는 연결되지 않습니다.")
+        dialog.setOkButtonText("브라우저에서 계속")
+        if not dialog.exec():
+            return
+        try:
+            url = normalize_http_url(dialog.textValue().strip())
+        except ValueError as error:
+            QMessageBox.warning(self, "URL 등록", str(error))
+            return
+        if not QDesktopServices.openUrl(QUrl(url)):
+            QMessageBox.warning(self, "URL 등록", "브라우저에서 주소를 열 수 없습니다.")
 
 
 class OriginalFileEditor(QObject):

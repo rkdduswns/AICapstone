@@ -60,18 +60,11 @@ class ApplicationWindow(QWidget):
         layout.addWidget(self.management_panel)
         self.management_panel.hide()
 
-        # 화면 표시와 관리 진입을 한 단계의 메뉴로 모으고 아직 미지원인 조건 검색은 노출하지 않는다.
+        # 관리 탭과 같은 순서로 메뉴를 구성한다.
         self.management_actions: dict[int, QAction] = {}
         self.search.main_menu.addSeparator()
-        for tab, label in (
-            (self.management.search, "조건 검색"),
-            (self.management.semantic, "의미 검색"),
-            (self.management.history, "전체 작업 기록"),
-            (self.management.recent, "최근 기록"),
-            (self.management.privacy, "개인정보 설정"),
-            (self.management.tabs.widget(0), "현재 작업·연결"),
-        ):
-            index = self.management.tabs.indexOf(tab)
+        for index in range(self.management.tabs.count()):
+            label = self.management.tabs.tabText(index)
             action = self.search.main_menu.addAction(label)
             action.setData(index)
             action.triggered.connect(
@@ -79,7 +72,9 @@ class ApplicationWindow(QWidget):
             )
             self.management_actions[index] = action
         self.search.connection_button.show()
-        self.search.connection_button.clicked.connect(lambda: self.show_management(0))
+        self.search.connection_button.clicked.connect(
+            lambda: self.show_management(self.management.tabs.indexOf(self.management.current_activity_tab))
+        )
         self.management.check_started.connect(self._connection_check_started)
         self.management.backend.connection_changed.connect(self._connection_changed)
         self.management.search_invalidated.connect(self.rag.close)

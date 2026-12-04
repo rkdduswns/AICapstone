@@ -1,6 +1,6 @@
 """개인정보 설정 입력과 서버에서 확인한 보호 상태를 분리해 표시한다."""
 
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtCore import QDateTime, Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -29,11 +29,14 @@ def plain_label(text: str) -> QLabel:
 class PrivacyWidget(QWidget):
     """입력 초안은 자동 조회로 덮어쓰지 않고 실제 적용된 상태만 제어 버튼에 사용한다."""
 
+    block_feedback = Signal(str)
+
     def __init__(self, port: int, parent: QWidget | None = None) -> None:
         """항상 보이는 상태/일시정지 버튼과 탭 안의 목록 편집 화면을 준비한다."""
         super().__init__(parent)
         self.connected = False
         self.state: PrivacyState | None = None
+        self.pending_program = None
         self.dirty = False
         self.applied_text = ""
         self.client = PrivacyClient(port, self)
@@ -96,6 +99,7 @@ class PrivacyWidget(QWidget):
 
     def set_connected(self, connected: bool) -> None:
         """재연결 때 이전 확인값을 버리되 아직 적용하지 않은 입력은 유지한다."""
+        self.pending_program = None
         self.client.stop()
         self.connected = connected
         self.state = None
@@ -133,6 +137,24 @@ class PrivacyWidget(QWidget):
         self.validation.clear()
         self.client.set_blocked_processes(names)
 
+    def block_program(self, name):
+        """확인된 서버 목록에 한 항목만 추가하고 편집 중인 차단 초안은 보존한다."""
+        if not self.connected or self.state is None or self.client.operation != "read":
+            self.block_feedback.emit("개인정보 설정을 확인한 뒤 다시 시도해 주세요.")
+            return
+        current = self.state.settings.blocked_processes
+        try:
+            name, = normalize_processes([name])
+            names = normalize_processes([*current, name])
+        except ValueError as error:
+            self.block_feedback.emit(str(error))
+            return
+        if name in current:
+            self.block_feedback.emit(f"{name}은 이미 차단되어 있습니다.")
+            return
+        self.pending_program = name
+        self.client.set_blocked_processes(names)
+
     def _edited(self) -> None:
         """입력과 적용값을 비교하며 폴링 도중에도 사용자의 초안을 보존한다."""
         self.dirty = self.editor.toPlainText() != self.applied_text
@@ -166,7 +188,15 @@ class PrivacyWidget(QWidget):
         self.state = state
         self.urls.show_rules(state.settings.blocked_urls, operation)
         self.applied_text = "\n".join(state.settings.blocked_processes)
-        if not self.dirty or operation == "blocked":
+        added = self.pending_program if operation == "blocked" else None
+        if added:
+            self.pending_program = None
+            self.block_feedback.emit(f"프로그램 차단 적용 · {added}")
+        if added and self.dirty:
+            draft = self.editor.toPlainText()
+            if added not in {line.strip().lower() for line in draft.splitlines()}:
+                self._set_editor(draft.rstrip() + "\n" + added if draft.strip() else added)
+        elif not self.dirty or operation == "blocked":
             self._set_editor(self.applied_text)
         self.dirty = self.editor.toPlainText() != self.applied_text
         messages = {
@@ -189,6 +219,9 @@ class PrivacyWidget(QWidget):
     def _show_error(self, message: str) -> None:
         """통신 실패를 보호 성공으로 오인하지 않도록 기존 판정을 즉시 무효화한다."""
         self.state = None
+        if self.pending_program:
+            self.pending_program = None
+            self.block_feedback.emit(message)
         self.summary.setText("기록 상태 미확인 · 개인정보 보호 탭에서 확인")
         self.notice.setText(message)
         self._update_controls()

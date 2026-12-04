@@ -1,6 +1,6 @@
 """개별 작업 기록과 연결 자료를 조회하고 원본 수정·삭제를 제공한다."""
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from client.json_request import JsonRequest
-from client.original_file import OriginalFileEditor, web_link_hint
+from client.original_file import OriginalFileEditor, SourceOptions
 from client.record_details import RecordDetailsDialog, data_object
 from client.time_values import format_timestamp
 
@@ -28,6 +28,7 @@ class HistoryWidget(QWidget):
         """목록·상세·삭제 요청을 분리해 선택 전환 시 늦은 응답을 취소한다."""
         super().__init__(parent)
         self.connected = self.loaded = False
+        self.refresh_rows = None
         self.before = None
         self.list_client, self.delete_client = JsonRequest(port, self), JsonRequest(port, self)
         self.list_client.received.connect(self._page_received)
@@ -47,10 +48,9 @@ class HistoryWidget(QWidget):
         self.material_client.received.connect(self._materials_received)
         self.material_client.failed.connect(lambda *_: self.status.setText("연결 자료를 새로고침해 주세요."))
         self.options = QPushButton("출처 연결 옵션")
-        self.options.setCheckable(True)
-        self.file_button = QPushButton("원본 파일 찾기·변경")
+        self.sources = SourceOptions(self.options)
+        self.file_button = self.sources.file
         self.file_button.clicked.connect(self._choose_original)
-        self.options.toggled.connect(self.file_button.setVisible)
         self.refresh_button = QPushButton("기록 새로고침")
         self.next_button = QPushButton("다음 작업 200건")
         self.delete_button = QPushButton("선택 작업 삭제")
@@ -58,12 +58,7 @@ class HistoryWidget(QWidget):
         for button in (self.options, self.refresh_button, self.next_button, self.delete_button, self.delete_all_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
-        layout.addWidget(self.file_button)
-        hint = web_link_hint()
-        self.options.toggled.connect(hint.setVisible)
-        layout.addWidget(hint)
-        hint.hide()
-        self.file_button.hide()
+        layout.addWidget(self.sources)
         self.activities = QListWidget()
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.materials = QPlainTextEdit()
@@ -72,6 +67,8 @@ class HistoryWidget(QWidget):
         self.activities.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
         self.activities.currentRowChanged.connect(self._show_materials)
         layout.addWidget(self.activities, 2)
+        self.selection_label = QLabel("선택한 작업 없음")
+        layout.addWidget(self.selection_label)
         layout.addWidget(self.materials, 1)
         self.refresh_button.clicked.connect(self.refresh)
         self.next_button.clicked.connect(self._next_page)
@@ -86,12 +83,14 @@ class HistoryWidget(QWidget):
         for client in (self.list_client, self.delete_client):
             client.close()
         self.connected, self.loaded, self.before = connected, False, None
+        self.refresh_rows = None
         self.activities.clear()
+        self.selection_label.setText("선택한 작업 없음")
         self.materials.clear()
         self.original.close()
         self.material_client.close()
         self.options.setEnabled(connected)
-        self.file_button.setEnabled(False)
+        self.sources.setEnabled(False)
         self.refresh_button.setEnabled(connected)
         self.delete_all_button.setEnabled(connected)
         self.delete_button.setEnabled(False)
@@ -124,8 +123,7 @@ class HistoryWidget(QWidget):
         """진행 중인 페이지 요청을 취소하고 최근 작업부터 다시 조회한다."""
         if self.connected:
             self.list_client.close()
-            self.activities.clear()
-            self.before = None
+            self.refresh_rows = []
             self.next_button.setEnabled(False)
             self.list_client.get("/records/timeline")
 
@@ -142,22 +140,39 @@ class HistoryWidget(QWidget):
             rows, before = data["records"], data["before"]
             if not isinstance(rows, list) or len(rows) > 200 or (before is not None and type(before) is not int):
                 raise ValueError
-            for row in rows:
-                if type(row["id"]) is not int or row["id"] < 1:
-                    raise ValueError
-                self.activities.addItem(f"{format_timestamp(row['started_at'])} · {row['application']} · {row['window_title']}")
-                item = self.activities.item(self.activities.count() - 1)
-                item.setData(Qt.ItemDataRole.UserRole + 2, row)
-                item.setData(Qt.ItemDataRole.UserRole, row["id"])
-                item.setData(Qt.ItemDataRole.UserRole + 1, row.get("original_file_path"))
+            # 새 페이지를 검증한 다음 교체한다. 이전 페이지에 있던 선택도 ID로 복원한다.
+            if any(type(row["id"]) is not int or row["id"] < 1 for row in rows):
+                raise ValueError
+            item = self.activities.currentItem()
+            selected_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+            replacing = self.refresh_rows is not None
+            if replacing:
+                self.refresh_rows.extend(rows)
+                if selected_id and before is not None and before > selected_id:
+                    self.list_client.get(f"/records/timeline?before={before}")
+                    return
+                rows, self.refresh_rows = self.refresh_rows, None
+            with QSignalBlocker(self.activities):
+                if replacing:
+                    self.activities.clear()
+                for row in rows:
+                    self.activities.addItem(f"{format_timestamp(row['started_at'])} · {row['application']} · {row['window_title']}")
+                    item = self.activities.item(self.activities.count() - 1)
+                    item.setData(Qt.ItemDataRole.UserRole + 2, row)
+                    item.setData(Qt.ItemDataRole.UserRole, row["id"])
+                    item.setData(Qt.ItemDataRole.UserRole + 1, row.get("original_file_path"))
+                    if row["id"] == selected_id:
+                        self.activities.setCurrentItem(item)
+                if self.activities.count() and self.activities.currentRow() < 0:
+                    self.activities.setCurrentRow(0)
         except (ValueError, KeyError, TypeError):
             self._error("작업 기록을 확인할 수 없습니다.")
             return
         self.before, self.loaded = before, True
         self.next_button.setEnabled(before is not None)
         self.status.setText(f"작업 {self.activities.count()}건")
-        if self.activities.count() and self.activities.currentRow() < 0:
-            self.activities.setCurrentRow(0)
+        if replacing:
+            self._show_materials(self.activities.currentRow())
 
     def _open_details(self, item):
         """과거 페이지에서도 클릭한 항목의 ID와 생략 전 제목을 그대로 사용한다."""
@@ -177,8 +192,10 @@ class HistoryWidget(QWidget):
         self.material_client.close()
         item = self.activities.item(index)
         enabled = self.connected and item is not None
-        self.file_button.setEnabled(enabled)
+        self.sources.setEnabled(enabled)
         self.delete_button.setEnabled(enabled)
+        self.selection_label.setText(f"선택한 작업 #{item.data(Qt.ItemDataRole.UserRole)}"
+                                     if enabled else "선택한 작업 없음")
         self.materials.clear()
         if not enabled:
             self.original.selected()
@@ -243,7 +260,10 @@ class HistoryWidget(QWidget):
 
     def _error(self, message):
         """이전 상세를 현재 결과로 오인하지 않게 비운다."""
+        self.refresh_rows = None
         self.activities.clear()
+        self.sources.setEnabled(False)
+        self.selection_label.setText("선택한 작업 없음")
         self.materials.clear()
         self.delete_button.setEnabled(False)
         self.next_button.setEnabled(False)
