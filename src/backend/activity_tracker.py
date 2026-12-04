@@ -34,12 +34,14 @@ class ActivityTracker:
         self._clock = clock
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._store = store
-        self._identity: tuple[str, str, int, str] | None = None
+        self._identity: tuple[str, str, int, str, str | None] | None = None
+        self._handle = None
         self._window: ActiveWindow | None = None
         self._started_at: str | None = None
         self._start_tick: float | None = None
         self._record_id: int | None = None
         self._privacy_policy = privacy_policy or PrivacyPolicy()
+        self._last_sample: CurrentActivity | None = None
 
     def configure(self, store=None, privacy_policy: PrivacyPolicy | None = None) -> None:
         """API·수집기가 동일한 저장소와 정책을 사용하도록 앱 시작 시 의존성을 연결한다."""
@@ -60,10 +62,13 @@ class ActivityTracker:
 
     def finish(self) -> None:
         """종료 또는 설정 변경 경계까지 허용된 작업을 저장하고 다음 세션과 분리한다."""
+        self._last_sample = None
         self._finish_current()
 
     def discard_deleted_record(self, record_id: int | None = None) -> None:
         """삭제된 행을 다음 폴링에서 갱신하거나 종료 시 다시 저장하지 않게 한다."""
+        if record_id is None or (self._last_sample and self._last_sample.record_id == str(record_id)):
+            self._last_sample = None
         if record_id is None or self._record_id == record_id:
             self._reset()
 
@@ -125,7 +130,7 @@ class ActivityTracker:
             store.update_record(self._record_id, ended_at, duration_ms)
 
     def _empty_activity(self, status: CollectionStatus) -> CurrentActivity:
-        self._finish_current()
+        self.finish()
         return CurrentActivity(collection_status=status, window=None, timing=None)
 
     def get_current_activity(self) -> CurrentActivity:
@@ -152,6 +157,15 @@ class ActivityTracker:
             if not process_name:
                 return self._empty_activity("error")
 
+            # 배포 EXE는 제목을 읽기 전에 제외한다. 소스 실행의 Qt 창은 별도 표식으로 구분한다.
+            if process_name.casefold() in {"강써치.exe", "강써치-client.exe", "강써치-backend.exe"} or (
+                getattr(detector, "is_gangsearch_window", lambda _: False)(handle)
+            ):
+                # 직전 샘플은 표시만 허용하며, 지난 작업의 ID나 수집 권한은 넘기지 않는다.
+                self._finish_current()
+                previous = self._last_sample
+                return CurrentActivity("self_excluded", previous.window if previous else None,
+                                       timing=previous.timing if previous else None)
             application = detector.normalize_app_name(process_name)
 
             # Never read the title of a blocked application.
@@ -162,6 +176,13 @@ class ActivityTracker:
             if not title or not title.strip():
                 return self._empty_activity("no_active_window")
 
+            # 차단 앱과 민감 제목은 원본 경로 조회에서도 제외한다.
+            path = None
+            resolver = getattr(detector, "get_original_path", None)
+            if resolver and not self._privacy_policy.contains_sensitive_data(title):
+                path = resolver(handle, process_name, title, self._privacy_policy)
+                if path and self._privacy_policy.contains_sensitive_data(path):
+                    path = None
             title = self._privacy_policy.sanitize_title(title)
 
             window = ActiveWindow(
@@ -169,16 +190,25 @@ class ActivityTracker:
                 process_name=process_name,
                 process_id=process_id,
                 window_title=title,
+                original_file_path=path,
             )
             identity = (
                 window.application,
                 window.process_name,
                 window.process_id,
                 window.window_title,
+                path,
             )
 
-            if identity != self._identity:
+            # 같은 활성 창에서 처음 전체 경로를 확인하면 기존 작업 ID에 채운다.
+            if (path and self._identity and self._identity[:-1] == identity[:-1]
+                    and self._identity[-1] is None and self._record_id is not None
+                    and self._handle == handle):
+                self._get_store().fill_original_file(self._record_id, path)
+                self._identity, self._window = identity, window
+            if identity != self._identity or self._handle != handle:
                 self._finish_current()
+                self._handle = handle
                 self._identity = identity
                 self._window = window
                 self._started_at = self._now().isoformat()
@@ -192,7 +222,7 @@ class ActivityTracker:
                 int((self._clock() - self._start_tick) * 1000),
             )
             self._persist(window, self._started_at, self._now().isoformat(), elapsed_ms)
-            return CurrentActivity(
+            self._last_sample = CurrentActivity(
                 collection_status="collecting",
                 window=window,
                 timing=ActivityTiming(
@@ -201,6 +231,7 @@ class ActivityTracker:
                 ),
                 record_id=str(self._record_id),
             )
+            return self._last_sample
         except Exception:
             logger.exception("Failed to collect current activity")
             return self._empty_activity("error")

@@ -225,3 +225,71 @@ def test_sensitive_browser_content_is_denied(runtime):
                            json={"browser_source_id": source, "content_text": "secret=do-not-save"})
     assert response.status_code == 403
     assert store.get_browser_content_record(source) is None
+
+
+def test_own_window_is_excluded_before_title_read(runtime):
+    """자기 창과 그 대화상자는 제목·작업 행 없이 처리하고 다른 Python 창은 기록한다."""
+    client, clock, store, tracker = runtime
+    detector = tracker._detector
+    clock.process = "강써치-Client.EXE"
+    original = detector.get_window_title
+    detector.get_window_title = lambda handle: pytest.fail("excluded window title read")
+    for own in [False, True]:
+        if own:
+            clock.process = "python.exe"
+            detector.is_gangsearch_window = lambda _: True
+        data = client.get("/activity/current").json()["data"]
+        assert data["collection_status"] == "self_excluded" and data["window"] is None
+    assert not store.get_recent_records()
+    detector.is_gangsearch_window = lambda _: False
+    detector.get_window_title = original
+    assert client.get("/activity/current").json()["data"]["collection_status"] == "collecting"
+
+
+def test_self_focus_retains_display_only_and_resumes_detection(runtime):
+    """자기 창 동안 직전 창·시간은 고정하고 클립보드·브라우저를 지난 작업에 붙이지 않는다."""
+    from client.activity_client import read_activity
+    from client.privacy_client import read_privacy
+
+    client, clock, store, _ = runtime
+    client.put("/privacy/clipboard", json={"clipboard_enabled": True}, headers=HEADERS)
+    clock.tick = 2
+    previous = read_activity(client.get("/activity/current").content)
+    clock.process = "강써치-Client.exe"
+    clock.text = "저장하면 안 되는 강써치 텍스트"
+    clock.tick = 3
+    first = read_activity(client.get("/activity/current").content)
+    clock.tick = 90
+    assert read_activity(client.get("/activity/current").content) == first
+    assert (first.collection_status, first.window, first.timing, first.record_id) == (
+        "self_excluded", previous.window, previous.timing, None)
+    privacy = read_privacy(client.get("/privacy").content)
+    assert not privacy.recording.allowed and privacy.recording.reason == "self_excluded"
+    assert len(store.get_recent_records()) == 1
+    assert store.get_recent_records()[0].active_duration_ms == 3000
+    assert all(row.content != clock.text for row in store.get_recent_clipboard_records())
+    assert client.post("/browser/source", headers={"Authorization": "Bearer test-token"},
+                       json={"browser": "chrome", "url": "https://example.test", "page_title": "자료",
+                             "record_id": int(previous.record_id)}).status_code == 409
+    clock.process, clock.title = "notepad.exe", "새 문서"
+    after = read_activity(client.get("/activity/current").content)
+    assert after.window.window_title == "새 문서" and after.record_id != previous.record_id
+    assert after.timing.active_duration_ms == 0
+
+
+@pytest.mark.parametrize("boundary", ["pause", "block", "delete"])
+def test_self_focus_does_not_restore_private_or_deleted_activity(runtime, boundary):
+    """정책 변경·삭제는 표시 전용 직전 창도 무효화한다."""
+    client, clock, _, tracker = runtime
+    record_id = client.get("/activity/current").json()["data"]["record_id"]
+    clock.process = "강써치-Client.exe"
+    assert client.get("/activity/current").json()["data"]["window"] is not None
+    if boundary == "delete":
+        tracker.discard_deleted_record(int(record_id))
+    elif boundary == "block":
+        client.put("/privacy/blocked-processes", json={"blocked_processes": ["chrome.exe"]}, headers=HEADERS)
+    else:
+        client.put("/privacy/paused", json={"paused": True}, headers=HEADERS)
+        assert client.get("/activity/current").json()["data"]["collection_status"] == "paused"
+        client.put("/privacy/paused", json={"paused": False}, headers=HEADERS)
+    assert client.get("/activity/current").json()["data"]["window"] is None

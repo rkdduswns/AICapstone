@@ -27,6 +27,7 @@ class ContextRecord:
     browser: BrowserPage | None = None
     # 생략/null은 문서 출처 없음이다. 창 제목에서 경로를 추정하지 않는다.
     document: LocalDocument | None = None
+    original_file_path: str | None = None
 
 
 @dataclass(frozen=True)

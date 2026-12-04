@@ -11,10 +11,11 @@ function fixture() {
     pageText: "가상 본문", denyContent: false, deniedBodyReads: 0};
   const api = {
     tabs: {query: async () => [tab]},
-    scripting: {executeScript: async ({func}) => {
+    scripting: {executeScript: async ({func, args}) => {
       state.scriptReads++;
       // Chrome처럼 별도 실행 문맥에서 주입 함수를 실행한다.
-      const result = runInNewContext(`(${func})()`, {
+      const result = runInNewContext(`(${func})(...args)`, {
+        args,
         location: {href: tab.url},
         document: {title: tab.title, querySelector: () => ({innerText: state.pageText})},
       });
@@ -116,4 +117,36 @@ test("잘못된 포트는 연결을 만들지 않는다", async () => {
   const f = fixture();
   await assert.rejects(capturePage(f.api, {...settings, port: "8765/other"}, f.fetcher), /포트/);
   assert.equal(f.calls.length, 0);
+});
+
+test("자동 연결은 허용 사이트의 포그라운드 제목·주소만 저장한다", async () => {
+  const {linkActiveSource} = await import("../../src/browser/extension/automatic.mjs");
+  const f = fixture();
+  f.setTab({id: 7, status: "complete", url: "https://example.test/a", title: "페이지"});
+  let focused = true, allowed = false;
+  f.api.windows = {getLastFocused: async () => ({id: 1, focused})};
+  f.api.storage = {local: {get: async () => ({autoSites:["https://example.test"], ...settings})}};
+  f.api.permissions = {contains: async () => allowed};
+  await linkActiveSource(f.api, "chrome", f.fetcher);
+  allowed = true; focused = false;
+  await linkActiveSource(f.api, "chrome", f.fetcher);
+  assert.equal(f.calls.length, 0);
+  focused = true;
+  await linkActiveSource(f.api, "chrome", f.fetcher);
+  assert.equal(f.state.scriptReads, 0);
+  assert.deepEqual(f.calls.map(c => new URL(c.url).pathname), ["/activity/current", "/browser/source"]);
+  assert.equal(JSON.parse(f.calls[1].options.body).record_id, "12");
+});
+
+test("활성 사이트에서 본문까지 별도 허용하면 같은 작업의 출처와 본문을 보낸다", async () => {
+  const {linkActiveSource} = await import("../../src/browser/extension/automatic.mjs");
+  const f = fixture();
+  const origin = "https://example.test";
+  f.setTab({id: 7, status: "complete", url: origin + "/a", title: "페이지"});
+  f.api.windows = {getLastFocused: async () => ({id: 1, focused: true})};
+  f.api.storage = {local: {get: async () => ({autoSites: [origin], bodySites: [origin], ...settings})}};
+  f.api.permissions = {contains: async () => true};
+  await linkActiveSource(f.api, "chrome", f.fetcher);
+  assert.equal(f.state.scriptReads, 1);
+  assert.deepEqual(f.calls.map(c => new URL(c.url).pathname), ["/activity/current", "/browser/source", "/browser/content"]);
 });

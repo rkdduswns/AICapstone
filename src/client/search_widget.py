@@ -18,12 +18,14 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from client.search_client import SearchClient, local_date_range, read_search_request
-from client.time_values import format_duration, format_timestamp, parse_timestamp
+from client.semantic_search_widget import SemanticSearchInput, SemanticSearchWidget
+from client.time_values import format_duration, format_timestamp
 from shared.records import ContextRecord
 from shared.search import MAX_SEARCH_KEYWORD, MAX_SEARCH_PROCESS, SearchRequest, SearchResults
 
@@ -43,11 +45,11 @@ class SearchWidget(QWidget):
         form = QFormLayout()
         self.keyword = QLineEdit()
         self.keyword.setMaxLength(MAX_SEARCH_KEYWORD)
-        self.keyword.setPlaceholderText("창·페이지 제목의 일부 (선택)")
+        self.keyword.setPlaceholderText("제목 키워드 또는 본문에서 찾을 내용")
         self.process_name = QLineEdit()
         self.process_name.setMaxLength(MAX_SEARCH_PROCESS)
         self.process_name.setPlaceholderText("예: chrome.exe, msedge.exe (선택)")
-        form.addRow("제목 키워드", self.keyword)
+        form.addRow("검색어", self.keyword)
         form.addRow("프로그램", self.process_name)
         choices = QHBoxLayout()
         self.source = QComboBox()
@@ -86,9 +88,12 @@ class SearchWidget(QWidget):
         actions.addWidget(self.cancel_button)
         layout.addLayout(actions)
         self.status = self._label("대기 — Backend 연결을 확인해 주세요.")
-        layout.addWidget(self.status)
+        result_page = QWidget()
+        result_layout = QVBoxLayout(result_page)
+        result_layout.setContentsMargins(0, 0, 0, 0)
+        result_layout.addWidget(self.status)
         self.applied = self._label("마지막 활성 시각 기준 · 최대 20건 · 적용된 검색 조건 없음")
-        layout.addWidget(self.applied)
+        result_layout.addWidget(self.applied)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["제목", "출처", "프로그램", "마지막 활성"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -100,14 +105,23 @@ class SearchWidget(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column, width in ((1, 130), (2, 100), (3, 115)):
             self.table.setColumnWidth(column, width)
-        layout.addWidget(self.table, 1)
+        result_layout.addWidget(self.table, 1)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
         self.detail.setTabChangesFocus(True)
         self.detail.setPlaceholderText("결과를 선택하면 전체 제목·출처·열람 시각을 확인할 수 있습니다.")
         self.detail.setMinimumHeight(95)
         self.detail.setMaximumHeight(130)
-        layout.addWidget(self.detail)
+        result_layout.addWidget(self.detail)
+        self.semantic = SemanticSearchWidget(port=port, results_only=True)
+        self.results = QTabWidget()
+        self.results.addTab(result_page, "작업 기록")
+        self.results.addTab(self.semantic, "관련 본문")
+        layout.addWidget(self.results, 1)
+        self.semantic_request = None
+        self.results.currentChanged.connect(self._load_semantic)
+        self.semantic.client.results_received.connect(self._update_cancel)
+        self.semantic.client.results_failed.connect(self._update_cancel)
         self.button.clicked.connect(self.search)
         self.cancel_button.clicked.connect(self.cancel)
         self.keyword.returnPressed.connect(self.search)
@@ -130,6 +144,23 @@ class SearchWidget(QWidget):
         label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         return label
 
+    def _load_semantic(self, *_args) -> None:
+        """관련 본문을 볼 때만 모델을 호출하고 제출 당시의 조건을 사용한다."""
+        if self.results.currentWidget() is self.semantic and self.semantic_request is not None:
+            request, self.semantic_request = self.semantic_request, None
+            self.semantic.submit(request)
+            self._update_cancel()
+
+    def _update_cancel(self, *_args) -> None:
+        """두 검색 중 하나라도 응답 대기 중이면 취소할 수 있다."""
+        self.cancel_button.setEnabled(self.client.reply is not None or self.semantic.client.reply is not None)
+
+    def _reset_semantic(self):
+        """검색 조건이 바뀌면 이전 본문 결과와 보류 중인 요청을 함께 버린다."""
+        self.semantic_request = None
+        self.semantic.set_connected(self.connected)
+        self.semantic.status.setText("검색어를 입력해 검색하면 관련 본문을 볼 수 있습니다.")
+
     def _period_changed(self, index: int) -> None:
         """날짜 선택일 때만 날짜 입력을 열고 기존 검색 상태를 지운다."""
         self.dates.setEnabled(index == 2)
@@ -138,6 +169,7 @@ class SearchWidget(QWidget):
     def _filters_changed(self, *_args) -> None:
         """입력 중 새 조건 아래 옛 결과가 남지 않게 요청·목록·상세를 함께 비운다."""
         self.client.close()
+        self._reset_semantic()
         self._clear_results()
         self.status.setText("조건 변경됨 — 검색을 눌러 주세요." if self.connected
                             else "대기 — Backend 연결을 확인해 주세요.")
@@ -170,18 +202,28 @@ class SearchWidget(QWidget):
         try:
             request = self._request()
         except ValueError as error:
+            self._reset_semantic()
+            self.results.setCurrentIndex(0)
             self._clear_results()
             self.status.setText(str(error))
             return
+        self._reset_semantic()
         self._clear_results()
         self.status.setText("검색 중 — 조건에 맞는 작업 기록을 확인하고 있습니다.")
         self.button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.client.search(request)
+        if request.keyword:
+            self.semantic_request = SemanticSearchInput(request.keyword, request.process_name, request.source_type,
+                                                       request.active_from, request.active_before)
+            self._load_semantic()
+        else:
+            self.results.setCurrentIndex(0)
 
     def cancel(self) -> None:
         """사용자 취소를 오류나 정상 빈 결과로 처리하지 않는다."""
         self.client.close()
+        self._reset_semantic()
         self._clear_results()
         self.status.setText("검색을 취소했습니다.")
         self.button.setEnabled(self.connected)
@@ -211,7 +253,7 @@ class SearchWidget(QWidget):
         for row, record in enumerate(self.records):
             title, source = self._source(record)
             values = (title, source, record.application,
-                      parse_timestamp(record.last_active_at).astimezone().strftime("%m-%d %H:%M:%S"))
+                      format_timestamp(record.last_active_at))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
@@ -228,7 +270,7 @@ class SearchWidget(QWidget):
                                          if results.has_more else "")
             if self.records else "조건에 맞는 기록이 없습니다.")
         self.button.setEnabled(self.connected)
-        self.cancel_button.setEnabled(False)
+        self._update_cancel()
         if self.records:
             self.table.selectRow(0)
 
@@ -247,8 +289,7 @@ class SearchWidget(QWidget):
             f"프로그램: {record.application} · {record.process_name}\n"
             f"열람 시작: {format_timestamp(record.started_at)}\n"
             f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
-            f"활성 시간: {format_duration(record.active_duration_ms)}"
-            f" · 재방문: {record.foreground_count - 1}회\n"
+            f"활성 시간: {format_duration(record.active_duration_ms)}\n"
             f"창 제목: {record.window_title or '(제목 없음)'}\n기록 ID: {record.id}")
 
     def _show_error(self, message: str) -> None:
@@ -256,4 +297,4 @@ class SearchWidget(QWidget):
         self._clear_results()
         self.status.setText(message)
         self.button.setEnabled(self.connected)
-        self.cancel_button.setEnabled(False)
+        self._update_cancel()

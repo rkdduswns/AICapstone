@@ -23,7 +23,7 @@ class DocumentSourceChangedError(ValueError):
 
 
 def read_record_document_content(
-    payload: bytes, record_id: str, document: LocalDocument,
+    payload: bytes, record_id: str, document: LocalDocument | None,
 ) -> RecordDocumentContent:
     """작업 ID와 파일 경로/유형을 함께 검사해 선택한 출처의 저장 본문만 반환한다.
 
@@ -47,7 +47,8 @@ def read_record_document_content(
     source = read_document(content.get("document"))
     if source is None:
         raise ValueError("Missing document source")
-    if source != document:
+    # 전체 기록에는 비교할 출처가 없을 수 있다. 응답의 작업 ID와 출처 형식은 항상 검사한다.
+    if document is not None and source != document:
         raise DocumentSourceChangedError("Document source changed")
     text, truncated = content.get("text"), content.get("truncated")
     if (not isinstance(text, str) or not text.strip() or len(text) > MAX_DOCUMENT_CONTENT_LENGTH
@@ -72,7 +73,7 @@ class DocumentContentClient(JsonRequest):
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
-    def fetch(self, record_id: str, document: LocalDocument) -> None:
+    def fetch(self, record_id: str, document: LocalDocument | None) -> None:
         """파일 경로를 요청에 넣지 않고 loopback에 인코딩한 작업 ID만 보낸다."""
         self.close()
         self.record_id, self.document = record_id, document
@@ -80,7 +81,7 @@ class DocumentContentClient(JsonRequest):
 
     def _received(self, payload: bytes) -> None:
         """취소된 요청은 무시하고 출처 변경과 일반 계약 오류를 구분해 안내한다."""
-        if self.record_id is None or self.document is None:
+        if self.record_id is None:
             return
         try:
             result = read_record_document_content(payload, self.record_id, self.document)

@@ -117,9 +117,9 @@ def test_compact_shell_document_link_preserves_source_and_returns_small(
     query = "가상 자료의 저장 기준을 찾아줘"
     shell.search.query.setText(query)
     shell.search.connection_button.click()
-    assert shell.management is management and management.tabs.currentIndex() == 0
+    assert shell.management is management and management.tabs.currentWidget() is management.current_activity_tab
     management.button.click()
-    wait_for(app, lambda: shell.search.connection_button.text() == "연결됨 · 기록 가능")
+    wait_for(app, lambda: shell.search.connection_button.text() == "연결됨")
 
     management.tabs.setCurrentWidget(management.recent)
     wait_for(app, lambda: bool(management.recent.records))
@@ -166,7 +166,7 @@ def test_compact_shell_document_link_preserves_source_and_returns_small(
     assert shell.management is management and not management.isVisible()
     assert shell.search.isVisible() and shell.search.query.text() == query
     assert shell.size() == initial_size
-    assert shell.search.connection_button.text() == "연결됨 · 기록 가능"
+    assert shell.search.connection_button.text() == "연결됨"
 
 
 def test_compact_shell_paused_upload_does_not_succeed_or_link(
@@ -177,7 +177,7 @@ def test_compact_shell_paused_upload_does_not_succeed_or_link(
     shell.search.connection_button.click()
     management = shell.management
     management.button.click()
-    wait_for(app, lambda: shell.search.connection_button.text() == "연결됨 · 기록 가능")
+    wait_for(app, lambda: shell.search.connection_button.text() == "연결됨")
     management.tabs.setCurrentWidget(management.recent)
     wait_for(app, lambda: bool(management.recent.records))
     record_id = management.recent.records[0].id
@@ -185,7 +185,7 @@ def test_compact_shell_paused_upload_does_not_succeed_or_link(
     wait_for(app, lambda: management.documents.loaded and not management.documents.busy)
     assert management.documents.target_record_id == record_id
     management.privacy.toggle.click()
-    wait_for(app, lambda: "일시정지" in shell.search.connection_button.text()
+    wait_for(app, lambda: "일시정지" in management.privacy.summary.text()
              and "일시정지" in management.collection_status.text())
 
     uploaded, linked, failures = [], [], []
@@ -210,7 +210,7 @@ def test_compact_shell_paused_upload_does_not_succeed_or_link(
     shell.back_button.click()
     app.processEvents()
     assert shell.search.isVisible() and shell.height() <= 150
-    assert "일시정지" in shell.search.connection_button.text()
+    assert shell.search.connection_button.text() == "연결됨"
 
 
 def test_real_activity_pause_resume_and_program_block(app, window):

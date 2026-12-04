@@ -1,6 +1,7 @@
 """기존 데스크톱 Client 계약과 실제 추적기·SQLite 저장소를 연결한다."""
 
 from dataclasses import asdict
+from pathlib import PureWindowsPath
 
 from fastapi import Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -60,7 +61,7 @@ def install_client_routes(app: FastAPI) -> None:
         policy = app.state.browser_privacy_policy
         activity = app.state.activity_tracker.get_current_activity()
         reason = {
-            "collecting": "allowed", "paused": "paused", "blocked": "blocked_program",
+            "self_excluded": "self_excluded", "collecting": "allowed", "paused": "paused", "blocked": "blocked_program",
             "no_active_window": "no_active_window", "unsupported": "unsupported", "error": "error",
         }[activity.collection_status]
         return asdict(PrivacyResponse(PrivacyState(
@@ -76,6 +77,39 @@ def install_client_routes(app: FastAPI) -> None:
                 or request.headers.get("content-type", "").split(";")[0].strip().lower()
                 != "application/json"):
             raise HTTPException(403)
+
+    @app.put("/records/{record_id}/original-file", dependencies=[Depends(desktop_write)])
+    async def designate_original(record_id: int, payload: dict):
+        """파일 선택기의 경로만 저장하며 HTTP로 받은 경로를 열지 않는다."""
+        path = payload.get("file_path")
+        if not isinstance(path, str) or not 0 < len(path) <= 8192:
+            raise HTTPException(422)
+        location = PureWindowsPath(path)
+        if (not location.is_absolute() or not location.name or location.is_reserved()
+                or path.replace("/", chr(92)).startswith((r"\\?", r"\\."))
+                or any(ord(c) < 32 for c in path)
+                or any(part == ".." or part.endswith((".", " ")) or any(c in '<>:"|?*' for c in part)
+                       for part in location.parts[1:])):
+            raise HTTPException(422)
+        tracker = app.state.activity_tracker
+        record = tracker.store.get_record(record_id) if 0 < record_id < 2**63 else None
+        if record is None:
+            raise HTTPException(404)
+        policy = tracker.privacy_policy
+        if (policy.collection_paused or policy.contains_sensitive_data(path)
+                or policy.is_blocked(record.application, record.process_name)):
+            raise HTTPException(403)
+        previous = payload.get("previous")
+        if "previous" not in payload or previous is not None and not isinstance(previous, str):
+            raise HTTPException(422)
+        if location.suffix.lower() in {".pdf", ".docx"}:
+            raise HTTPException(422, detail="Document bytes required")
+        try:
+            _, obsolete = tracker.store.replace_original(record_id, previous, path)
+        except ValueError:
+            raise HTTPException(409, detail="Original path changed or missing")
+        app.state.remove_managed_document_files(obsolete)
+        return {"ok": True}
 
     @app.get(PRIVACY_PATH)
     async def privacy_state():

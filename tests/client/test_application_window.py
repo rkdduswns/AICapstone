@@ -121,18 +121,18 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
     search, management = shell.search, shell.management
     actions = shell.management_actions
     expected = {
-        management.tabs.indexOf(management.search): "조건 검색",
-        management.tabs.indexOf(management.semantic): "의미 검색",
-        management.tabs.indexOf(management.sessions): "작업 세션",
+        management.tabs.indexOf(management.search): "검색",
+        management.tabs.indexOf(management.history): "전체 작업 기록",
         management.tabs.indexOf(management.recent): "최근 기록",
-        management.tabs.indexOf(management.documents): "문서 가져오기",
         management.tabs.indexOf(management.privacy): "개인정보 설정",
-        0: "현재 작업·연결",
+        management.tabs.indexOf(management.current_activity_tab): "현재 작업·연결",
     }
     assert {index: action.text() for index, action in actions.items()} == expected
-    assert all(action.menu() is None for action in search.main_menu.actions())
     assert all(action in search.main_menu.actions() for action in actions.values())
-    # 실제 API가 연결된 조건 검색을 기본 메뉴에서도 사용할 수 있다.
+    assert [action.text() for action in actions.values()] == [
+        "전체 작업 기록", "최근 기록", "검색", "현재 작업·연결", "개인정보 설정",
+    ]
+    assert management.search.results.indexOf(management.semantic) == 1
     assert management.tabs.indexOf(management.search) >= 0
     assert management.tabs.indexOf(management.search) in actions
     assert shell.findChildren(MainWindow) == [management]
@@ -198,59 +198,25 @@ def test_normal_query_calls_actual_answer_client_without_example_answer(shell, m
     assert "준비 중" not in search.status.text()
 
 
-def test_connection_state_requires_both_channels_and_preserves_failures(shell, status_clients):
-    """한 채널의 새 성공이 다른 채널의 수신 실패나 설정 확인 중 상태를 덮지 않는다."""
+def test_connection_badge_tracks_health_only(shell, status_clients):
+    """작업·보호 수신 오류와 기록 삭제는 마지막 연결 확인 결과를 바꾸지 않는다."""
     backend, activity, privacy = status_clients
     button = shell.search.connection_button
     assert button.text() == "연결 미확인"
     backend.connection_changed.emit(True)
-    assert "확인 중" in button.text()
-    activity.activity_received.emit(ACTIVITY)
-    assert "기록 가능" not in button.text()
-    privacy.state_received.emit(privacy_state(), "read")
-    assert button.text() == "연결됨 · 기록 가능"
-
-    activity.activity_failed.emit("가상 민감 오류 본문")
-    privacy.state_received.emit(privacy_state(), "read")
-    assert button.text() == "상태 수신 실패"
-    assert "민감 오류" not in button.toolTip()
-    activity.activity_received.emit(ACTIVITY)
-    assert button.text() == "연결됨 · 기록 가능"
-
-    privacy.state_failed.emit("가상 민감 오류 본문")
-    activity.activity_received.emit(ACTIVITY)
-    assert button.text() == "상태 수신 실패"
-    privacy.state_received.emit(privacy_state(), "read")
-    assert button.text() == "연결됨 · 기록 가능"
-    privacy.changing.emit()
-    activity.activity_received.emit(ACTIVITY)
-    assert "설정 확인 중" in button.text()
+    activity.activity_failed.emit("가상 감지 오류")
+    privacy.state_failed.emit("가상 보호 오류")
+    assert button.text() == "연결됨"
     privacy.state_received.emit(privacy_state("paused"), "pause")
-    assert "일시정지" in button.text()
-    activity.activity_received.emit(ACTIVITY)
-    assert "일시정지" in button.text()
-
-    privacy.state_received.emit(privacy_state("blocked_program"), "read")
-    assert "프로그램 차단" in button.text()
+    assert "일시정지" in shell.management.privacy.summary.text()
+    activity.activity_received.emit(CurrentActivity("self_excluded", ACTIVITY.window))
+    assert shell.management.window_title.toPlainText() == "가상 창"
+    assert "직전 작업" in shell.management.collection_status.text()
+    shell.management.history.records_changed.emit()
+    assert button.text() == "연결됨"
     backend.connection_changed.emit(False)
     activity.activity_received.emit(ACTIVITY)
-    privacy.state_received.emit(privacy_state(), "read")
     assert button.text() == "연결 확인 실패"
-
-
-@pytest.mark.parametrize("collection_status", ["no_active_window", "unsupported", "error", "paused", "blocked"])
-def test_activity_status_prevents_stale_recording_allowed(shell, status_clients, collection_status):
-    """이전 기록 허용 응답보다 현재 감지 불가·일시정지·차단 상태를 우선한다."""
-    backend, activity, privacy = status_clients
-    backend.connection_changed.emit(True)
-    privacy.state_received.emit(privacy_state(), "read")
-    activity.activity_received.emit(ACTIVITY)
-    assert "기록 가능" in shell.search.connection_button.text()
-
-    activity.activity_received.emit(CurrentActivity(collection_status, None))
-    privacy.state_received.emit(privacy_state(), "read")
-    assert "기록 가능" not in shell.search.connection_button.text()
-    assert shell.search.connection_button.text().startswith("연결됨")
 
 
 def test_connection_button_reuses_management_and_recheck_clears_status(app, shell, monkeypatch):
@@ -264,7 +230,7 @@ def test_connection_button_reuses_management_and_recheck_clears_status(app, shel
     for _ in range(2):
         shell.search.connection_button.click()
         app.processEvents()
-        assert shell.management is management and management.tabs.currentIndex() == 0
+        assert shell.management is management and management.tabs.currentWidget() is management.current_activity_tab
         assert shell.management.isVisible()
         shell.back_button.click()
         app.processEvents()
@@ -275,7 +241,7 @@ def test_connection_button_reuses_management_and_recheck_clears_status(app, shel
     management.backend.connection_changed.emit(True)
     management.activity.activity_received.emit(ACTIVITY)
     management.privacy.client.state_received.emit(privacy_state(), "read")
-    assert shell.search.connection_button.text() == "연결됨 · 기록 가능"
+    assert shell.search.connection_button.text() == "연결됨"
     calls.clear()
     started = []
     management.check_started.connect(lambda: started.append(True))
@@ -380,3 +346,61 @@ def test_close_aborts_management_requests_and_stops_polling(app, delayed_server)
     assert not management.activity.poll_timer.isActive()
     assert not management.privacy.client.poll_timer.isActive()
     assert not window.isVisible()
+
+
+def test_close_keeps_pending_answer_and_notifies_without_contents(shell, monkeypatch):
+    """트레이로 숨겨도 늦게 온 답을 보존하고 원문 없는 알림에서 같은 창을 복원한다."""
+    from PySide6.QtWidgets import QSystemTrayIcon
+    messages = []
+    monkeypatch.setattr(QSystemTrayIcon, "supportsMessages", lambda: True)
+    shell.background = True
+    shell.tray = SimpleNamespace(showMessage=lambda *args: messages.append(args))
+    monkeypatch.setattr(shell.rag, "post", lambda *args: None)
+    shell.search.query.setText("민감할 수 있는 질문")
+    shell.search.submit()
+    identifier = shell.search._pending_id
+    shell.close()
+    assert not shell.isVisible() and shell.search._pending_id == identifier
+    result = CompactAnswer("answer", "요약", "저장한 답변", ())
+    shell.rag.answer_received.emit(identifier + 1, result)
+    assert not messages
+    shell.rag.answer_received.emit(identifier, result)
+    assert messages == [("강써치", "질문 처리가 완료되었습니다.")]
+    shell.restore_window()
+    assert shell.isVisible() and shell.search._result == result
+    assert not (shell.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint)
+    shell.background = False
+    shell.tray = None
+
+
+def test_second_launch_restores_existing_window_without_starting_backend(app, tmp_path, monkeypatch):
+    """같은 사용자·포트에 두 번째 창을 열면 소유 창만 복원하고 worker는 생기지 않는다."""
+    from desktop import launcher
+    monkeypatch.setattr(launcher, "_lock_path", lambda port: str(tmp_path / f"gs-{tmp_path.name}-{port}.lock"))
+    first = ApplicationWindow()
+    second = ApplicationWindow()
+    owner = launcher.BackendSupervisor(first, 8765)
+    duplicate = launcher.BackendSupervisor(second, 8765)
+    probes, notices = [], []
+    monkeypatch.setattr(launcher.QMessageBox, "information", lambda *args: notices.append(args[-1]))
+    monkeypatch.setattr(owner.probe, "get", probes.append)
+    monkeypatch.setattr(duplicate.probe, "get", lambda _: pytest.fail("duplicate probe"))
+    monkeypatch.setattr(launcher.QTimer, "singleShot", lambda *args: None)
+    try:
+        owner.start()
+        duplicate.start()
+        QTest.qWait(60)
+        if owner.activation.isListening():
+            assert first.isVisible() and not notices
+        else:
+            # Unix 소켓이 차단된 환경에서는 기존 창 위치를 안내하되 중복 서버는 만들지 않는다.
+            assert notices and "이미 실행 중" in notices[0]
+        assert not second.isVisible()
+        assert probes == ["/health"] and duplicate.process is None
+        duplicate.stop()
+        assert owner.lock.isLocked()
+    finally:
+        duplicate.stop()
+        owner.stop()
+        first.close()
+        second.close()

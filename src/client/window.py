@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -17,15 +18,15 @@ from PySide6.QtWidgets import (
 
 from client.activity_client import ActivityClient
 from client.backend_client import BackendClient
-from client.documents_widget import DocumentsWidget
+from client.history_widget import HistoryWidget
 from client.privacy_widget import PrivacyWidget
 from client.recent_records import RecentRecordsWidget
+from client.search_client import SearchClient
 from client.search_widget import SearchWidget
-from client.semantic_search_widget import SemanticSearchWidget
-from client.sessions_widget import SessionsWidget
 from client.time_values import format_duration, format_timestamp
 from shared.activity import CurrentActivity
 from shared.protocol import DEFAULT_PORT
+from shared.search import MAX_SEARCH_KEYWORD, SearchRequest
 
 
 def display_label(text: str) -> QLabel:
@@ -42,6 +43,7 @@ class MainWindow(QWidget):
     """감지 로직 없이 검증된 현재 상태만 표시하고 실패 시 이전 창 정보를 비운다."""
 
     check_started = Signal()
+    search_invalidated = Signal()
 
     def __init__(self, port: int = DEFAULT_PORT) -> None:
         super().__init__()
@@ -56,13 +58,19 @@ class MainWindow(QWidget):
         connection_layout.addWidget(self.status)
         connection_layout.addWidget(self.checked_at)
         connection_layout.addWidget(self.button)
-        layout.addWidget(connection)
+        self.current_activity_tab = QWidget()
+        current_layout = QVBoxLayout(self.current_activity_tab)
+        current_layout.addWidget(connection)
 
         self.privacy = PrivacyWidget(port, self)
         privacy_controls = QHBoxLayout()
         privacy_controls.addWidget(self.privacy.summary, 1)
         privacy_controls.addWidget(self.privacy.toggle)
         layout.addLayout(privacy_controls)
+        self.block_notice = display_label("")
+        self.block_notice.hide()
+        layout.addWidget(self.block_notice)
+        self.privacy.block_feedback.connect(self._block_feedback)
 
         activity = QGroupBox("현재 활성 창")
         activity_layout = QFormLayout(activity)
@@ -86,21 +94,28 @@ class MainWindow(QWidget):
         activity_layout.addRow("누적 활성 시간", self.active_duration)
         activity_layout.addRow(self.activity_updated_at)
         self.tabs = QTabWidget()
-        self.tabs.addTab(activity, "현재 작업")
+        current_layout.addWidget(activity)
+        current_layout.addStretch()
+        self.history = HistoryWidget(port, self)
         self.recent = RecentRecordsWidget(port, self)
-        self.tabs.addTab(self.recent, "최근 기록")
-        self.tabs.addTab(self.privacy, "개인정보 보호")
         self.search = SearchWidget(port, self)
-        self.tabs.addTab(self.search, "조건 검색")
-        self.documents = DocumentsWidget(port, self)
-        self.tabs.addTab(self.documents, "문서 가져오기")
-        self.semantic = SemanticSearchWidget(parent=self, port=port)
-        self.tabs.addTab(self.semantic, "의미 검색")
-        self.sessions = SessionsWidget(port, self)
-        self.tabs.addTab(self.sessions, "작업 세션")
-        self.sessions.records_changed.connect(self._records_changed)
-        self.recent.document_requested.connect(self._select_document_target)
-        self.documents.record_linked.connect(lambda record_id: self.recent.refresh())
+        self.semantic = self.search.semantic
+        self.tabs.addTab(self.history, "전체 작업 기록")
+        self.tabs.addTab(self.recent, "최근 기록")
+        self.tabs.addTab(self.search, "검색")
+        self.tabs.addTab(self.current_activity_tab, "현재 작업·연결")
+        self.tabs.addTab(self.privacy, "개인정보 설정")
+        self.history.records_changed.connect(self._records_changed)
+        self.history.original.changed.connect(lambda *_: self._records_changed())
+        self.recent.original.changed.connect(self.history.original_changed)
+        self.recent.original.changed.connect(lambda *_: self._invalidate_search())
+        self.block_lookup = SearchClient(port, self)
+        self.block_record_id = None
+        self.block_lookup.results_received.connect(self._block_lookup_done)
+        self.block_lookup.search_failed.connect(self._block_feedback)
+        for view in (self.history.activities, self.recent.table, self.search.table, self.semantic.table):
+            view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            view.customContextMenuRequested.connect(lambda pos, view=view: self._record_menu(view, pos))
         self.tabs.currentChanged.connect(self._tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -112,18 +127,69 @@ class MainWindow(QWidget):
         self.backend.connection_changed.connect(self._connection_changed)
         self.button.clicked.connect(self.check)
 
+    def _record_menu(self, view, pos):
+        """빈 공간은 무시하고, 우클릭 시점의 작업을 고정해 차단 대상을 정한다."""
+        row = view.indexAt(pos).row()
+        if row < 0:
+            return
+        history = None
+        if view is self.history.activities:
+            view.setCurrentRow(row)
+            history = view.item(row).data(Qt.ItemDataRole.UserRole + 2)
+            name = history.get("process_name") or next(
+                (record.process_name for record in self.recent.records if record.id == str(history["id"])), None
+            )
+        else:
+            view.selectRow(row)
+            if view is self.semantic.table:
+                rank = view.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                name = self.semantic._chunks[rank].source.process_name
+            else:
+                records = self.recent.records if view is self.recent.table else self.search.records
+                name = records[row].process_name
+        menu = QMenu()
+        block = menu.addAction(f"프로그램 차단 · {name}" if name else "프로그램 차단")
+        block.setEnabled(self.privacy.connected and bool(name or history))
+        menu.addAction("URL 차단 · 준비 중").setEnabled(False)
+        if menu.exec(view.viewport().mapToGlobal(pos)) != block:
+            return
+        self.block_lookup.close()
+        if name:
+            self.privacy.block_program(name)
+        else:
+            # 과거 목록에는 실행 파일명이 없다. 검색 결과에서 동일한 작업 ID일 때만 적용한다.
+            self.block_record_id = str(history["id"])
+            self.block_lookup.search(SearchRequest(
+                keyword=history["window_title"][:MAX_SEARCH_KEYWORD].strip(),
+                active_from=history["started_at"], sort="oldest",
+            ))
+
+    def _block_lookup_done(self, result):
+        """제목·시간이 겹쳐도 같은 ID에서 확인된 실행 파일만 차단한다."""
+        for record in result.records:
+            if record.id == self.block_record_id:
+                self.privacy.block_program(record.process_name)
+                return
+        self._block_feedback("이 작업의 실행 파일명을 확인할 수 없습니다. 개인정보 설정에서 직접 지정해 주세요.")
+
+    def _block_feedback(self, message):
+        """작업 목록에서 개인정보 설정 적용 결과를 바로 표시한다."""
+        self.block_notice.setText(message)
+        self.block_notice.show()
+
     def check(self) -> None:
         """연결 재확인 동안 이전 조회를 취소해 늦은 결과가 섞이지 않게 한다."""
         if self.backend.reply is not None:
             return
         self.check_started.emit()
+        self.search_invalidated.emit()
         self.activity.stop()
         self.recent.set_connected(False)
+        self.block_lookup.close()
+        self.block_notice.hide()
         self.privacy.set_connected(False)
         self.search.set_connected(False)
-        self.documents.set_connected(False)
-        self.semantic.set_connected(False)
-        self.sessions.set_connected(False)
+        self.history.set_connected(False)
         self._clear_activity("대기 — Backend 연결 확인 중")
         self.status.setText("연결 중")
         self.button.setEnabled(False)
@@ -140,9 +206,7 @@ class MainWindow(QWidget):
         self.recent.set_connected(connected)
         self.privacy.set_connected(connected)
         self.search.set_connected(connected)
-        self.documents.set_connected(connected)
-        self.semantic.set_connected(connected)
-        self.sessions.set_connected(connected)
+        self.history.set_connected(connected)
         if connected:
             self._clear_activity("확인 중 — 현재 창 정보를 기다리고 있습니다.")
             self.activity.start()
@@ -152,30 +216,28 @@ class MainWindow(QWidget):
 
     def _tab_changed(self, index: int) -> None:
         """최근 기록 탭을 사용할 때 조회하며 현재 창 폴링과 분리한다."""
-        if self.tabs.widget(index) is self.recent:
-            self.recent.load_if_needed()
-        elif self.tabs.widget(index) is self.documents:
-            self.documents.load_if_needed()
-        elif self.tabs.widget(index) is self.sessions:
-            self.sessions.load_if_needed()
+        # 같은 작업도 탭을 다시 열면 빈 경로를 한 번 더 확인한다.
+        self.recent.original.selected()
+        self.history.original.selected()
+        if self.tabs.widget(index) is self.history:
+            self.history.load_if_needed()
 
     def _records_changed(self) -> None:
         """삭제 후 목록과 이전 검색 결과를 무효화한다."""
         self.recent.refresh()
-        self.documents.refresh()
-        self.search.client.close()
-        self.semantic.set_connected(self.recent.connected)
-        self.check_started.emit()
+        self._invalidate_search()
 
-    def _select_document_target(self, record) -> None:
-        """최근 기록에서 선택한 작업을 문서 탭의 명시적인 연결 대상으로 옮긴다."""
-        if self.documents.set_target_record(record):
-            self.tabs.setCurrentWidget(self.documents)
+    def _invalidate_search(self):
+        """원본이 교체되면 이전 출처를 가리키는 검색 요청을 취소한다."""
+        self.search.set_connected(self.recent.connected)
+        self.search_invalidated.emit()
 
     def _show_activity(self, activity: CurrentActivity) -> None:
-        """새 스냅샷으로 교체하며 비수집 상태에서는 이전 프로그램/제목을 지운다."""
+        """자기 창이면 표시용 직전 샘플을 보여주고, 그 밖의 비수집 상태에서는 정보를 비운다."""
         messages = {
             "collecting": "감지 중 — 현재 창 정보 자동 갱신",
+            "self_excluded": ("강써치 사용 중 — 직전 작업 표시" if activity.window
+                              else "강써치 사용 중 — 표시할 직전 작업 없음"),
             "no_active_window": "대기 — 활성 창 없음",
             "unsupported": "수집 불가 — 지원하지 않는 창 또는 환경",
             "error": "감지 오류 — 다음 조회에서 다시 확인합니다.",
@@ -217,16 +279,16 @@ class MainWindow(QWidget):
     @staticmethod
     def _now() -> str:
         """수신 시각을 표시하며 작업 시작 시각이나 활성 시간으로 사용하지 않는다."""
-        return QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
+        return QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """화면 종료 이후 자동 조회나 응답 콜백이 남지 않도록 모든 요청을 정리한다."""
         self.activity.stop()
         self.backend.close()
         self.recent.set_connected(False)
+        self.block_lookup.close()
+        self.block_notice.hide()
         self.privacy.set_connected(False)
         self.search.set_connected(False)
-        self.documents.set_connected(False)
-        self.semantic.set_connected(False)
-        self.sessions.set_connected(False)
+        self.history.set_connected(False)
         super().closeEvent(event)

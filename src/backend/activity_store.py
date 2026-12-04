@@ -28,7 +28,6 @@ from shared.search_data import (
     SourceMetadata,
 )
 from shared.semantic_search import MIN_SEMANTIC_SIMILARITY, SEMANTIC_PREVIEW_LENGTH
-from shared.sessions import SESSION_GAP_SECONDS
 
 
 def _activity_time_key(value: str) -> str | None:
@@ -103,6 +102,11 @@ class ActivityStore(ActivityDeletionMixin):
                         "PRAGMA table_info(activity_records)"
                     ).fetchall()
                 }
+                if "original_file_path" not in activity_columns:
+                    connection.execute("ALTER TABLE activity_records ADD COLUMN original_file_path TEXT")
+                # 지연된 자동 추출이 수동으로 교체한 원본을 덮어쓰지 않도록 세대를 보존한다.
+                if "original_revision" not in activity_columns:
+                    connection.execute("ALTER TABLE activity_records ADD COLUMN original_revision INTEGER NOT NULL DEFAULT 0")
                 if "session_id" not in activity_columns:
                     connection.execute(
                         """
@@ -131,7 +135,6 @@ class ActivityStore(ActivityDeletionMixin):
                     """
                 )
 
-                self._backfill_activity_sessions(connection)
 
                 connection.execute(
                     """
@@ -244,6 +247,18 @@ class ActivityStore(ActivityDeletionMixin):
                     connection.execute("ALTER TABLE document_records ADD COLUMN original_file_path TEXT")
                 if "stored_file_path" not in columns:
                     connection.execute("ALTER TABLE document_records ADD COLUMN stored_file_path TEXT")
+                if connection.execute("SELECT 1 FROM record_document_sources l JOIN activity_records a ON a.id=l.record_id "
+                                      "JOIN document_records d ON d.id=l.source_id WHERE a.original_file_path IS NULL "
+                                      "AND d.original_file_path IS NOT NULL LIMIT 1").fetchone():
+                    # 이전 버전에서 실제 연결해 둔 문서 중 가장 먼저 지정된 원본만 복원한다.
+                    connection.execute("""
+                        UPDATE activity_records SET original_file_path=(
+                            SELECT d.original_file_path FROM record_document_sources l
+                            JOIN document_records d ON d.id=l.source_id
+                            WHERE l.record_id=activity_records.id AND d.original_file_path IS NOT NULL
+                            ORDER BY d.id LIMIT 1
+                        ) WHERE original_file_path IS NULL
+                    """)
                 body_columns = {row["name"] for row in connection.execute("PRAGMA table_info(browser_content_records)")}
                 if "truncated" not in body_columns:
                     connection.execute("ALTER TABLE browser_content_records ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0")
@@ -437,6 +452,111 @@ class ActivityStore(ActivityDeletionMixin):
                 "SELECT payload FROM privacy_settings WHERE singleton = 1"
             ).fetchone()
             return StoredPrivacySettings.model_validate_json(row["payload"]) if row else None
+        finally:
+            connection.close()
+
+    def fill_original_file(self, record_id: int, path: str) -> bool:
+        """늦게 확인된 경로는 빈 작업에만 채워 수동 수정과 경쟁하지 않는다."""
+        connection = self._connect()
+        try:
+            with connection:
+                return connection.execute(
+                    "UPDATE activity_records SET original_file_path=? WHERE id=? AND original_file_path IS NULL",
+                    (path, record_id),
+                ).rowcount == 1
+        finally:
+            connection.close()
+
+    def capture_revision(self, record_id, path):
+        """현재 작업과 원본 경로가 일치할 때만 자동 갱신용 세대 번호를 준다."""
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT original_revision FROM activity_records "
+                                     "WHERE id=? AND original_file_path=?", (record_id, path)).fetchone()
+            return row[0] if row else None
+        finally:
+            connection.close()
+
+    def refresh_document(self, record_id, path, revision, text, captured_at):
+        """본문 변경 시 새 문서 ID를 발급해 오래된 병렬 색인 작업이 이전 근거를 복원하지 못하게 한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                current = connection.execute(
+                    "SELECT 1 FROM activity_records WHERE id=? AND original_file_path=? AND original_revision=?",
+                    (record_id, path, revision),
+                ).fetchone()
+                if not current:
+                    return []
+                rows = connection.execute(
+                    "SELECT id, extracted_text, stored_file_path FROM document_records "
+                    "WHERE context_id=? AND original_file_path=? ORDER BY id DESC", (record_id, path),
+                ).fetchall()
+                if len(rows) == 1 and rows[0]["extracted_text"] == text:
+                    return []
+                connection.executemany("DELETE FROM document_records WHERE id=?", [(row["id"],) for row in rows])
+                source = PureWindowsPath(path)
+                cursor = connection.execute(
+                    "INSERT INTO document_records(context_id,file_path,original_file_path,file_name,file_type,"
+                    "extracted_text,captured_at) VALUES(?,?,?,?,?,?,?)",
+                    (record_id, path, path, source.name, source.suffix.lower(), text, captured_at),
+                )
+                connection.execute("INSERT INTO record_document_sources VALUES(?,?)", (record_id, cursor.lastrowid))
+                return [r["stored_file_path"] for r in rows if r["stored_file_path"]
+                        and PureWindowsPath(r["stored_file_path"]) != PureWindowsPath(path)]
+        finally:
+            connection.close()
+
+    def replace_original(self, record_id, previous, path, text=None, captured_at=None):
+        """원본 포인터·본문 교체와 이전 근거 삭제를 한 번에 커밋한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                cursor = connection.execute(
+                    "UPDATE activity_records SET original_file_path=?, original_revision=original_revision+1 "
+                    "WHERE id=? AND original_file_path IS ?",
+                    (path, record_id, previous),
+                )
+                if not cursor.rowcount:
+                    raise ValueError("Original changed")
+                old = connection.execute(
+                    "SELECT id, original_file_path, stored_file_path FROM document_records WHERE context_id=? "
+                    "AND original_file_path IS NOT NULL ORDER BY id", (record_id,),
+                ).fetchall()
+                originals = {PureWindowsPath(p) for p in (previous, path) if p}
+                obsolete = [r for r in old if PureWindowsPath(r["original_file_path"]) in originals]
+                # 과거 경로만 바꾸던 버전에서 유일한 본문이 옛 경로를 가진 경우도 교체한다.
+                if previous and len(old) == 1 and not obsolete:
+                    obsolete = old
+                connection.executemany("DELETE FROM document_records WHERE id=?", [(r["id"],) for r in obsolete])
+                document_id = None
+                if text is not None:
+                    source = PureWindowsPath(path)
+                    cursor = connection.execute(
+                        "INSERT INTO document_records(context_id,file_path,original_file_path,file_name,"
+                        "file_type,extracted_text,captured_at) VALUES(?,?,?,?,?,?,?)",
+                        (record_id, path, path, source.name, source.suffix.lower(), text, captured_at),
+                    )
+                    document_id = cursor.lastrowid
+                    connection.execute("INSERT INTO record_document_sources VALUES(?,?)", (record_id, document_id))
+                copies = [r["stored_file_path"] for r in obsolete if r["stored_file_path"]
+                          and PureWindowsPath(r["stored_file_path"]) != PureWindowsPath(path)]
+                return document_id, copies
+        finally:
+            connection.close()
+
+    def unique_document_activity(self, path: str, suffix: str) -> int | None:
+        """허용된 문서 뷰어가 전체 경로를 표시한 기록이 한 개일 때만 연결한다."""
+        viewers = (("winword.exe", "Word") if suffix == ".docx" else
+                   ("acrord32.exe", "Adobe Acrobat Reader"))
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT id FROM activity_records WHERE process_name = ? COLLATE NOCASE "
+                "AND window_title COLLATE NOCASE IN (?, ?) LIMIT 2",
+                (viewers[0], path, f"{path} - {viewers[1]}")).fetchall()
+            return rows[0]["id"] if len(rows) == 1 else None
         finally:
             connection.close()
 
@@ -674,182 +794,6 @@ class ActivityStore(ActivityDeletionMixin):
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
-    @staticmethod
-    def _session_created_at() -> str:
-        return datetime.now(timezone.utc).isoformat()
-
-    def _backfill_activity_sessions(
-        self,
-        connection: sqlite3.Connection,
-    ) -> None:
-        """Group legacy activity rows into sessions without changing the rows."""
-        rows = connection.execute(
-            """
-            SELECT id, started_at, ended_at
-            FROM activity_records
-            WHERE session_id IS NULL
-            """
-        ).fetchall()
-        if not rows:
-            return
-
-        parsed_rows = []
-        invalid_rows = []
-        for row in rows:
-            started = self._session_timestamp(row["started_at"])
-            ended = self._session_timestamp(row["ended_at"])
-            if started is None or ended is None or ended < started:
-                invalid_rows.append(row)
-                continue
-            parsed_rows.append((started, ended, row))
-
-        parsed_rows.sort(key=lambda item: (item[0], item[2]["id"]))
-        groups: list[list[tuple[datetime, datetime, sqlite3.Row]]] = []
-        for item in parsed_rows:
-            if not groups:
-                groups.append([item])
-                continue
-            current_group = groups[-1]
-            current_end = max(entry[1] for entry in current_group)
-            if (item[0] - current_end).total_seconds() <= SESSION_GAP_SECONDS:
-                current_group.append(item)
-            else:
-                groups.append([item])
-
-        created_at = self._session_created_at()
-        for group in groups:
-            first = min(group, key=lambda item: (item[0], item[2]["id"]))
-            last = max(group, key=lambda item: (item[1], item[2]["id"]))
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (first[2]["started_at"], last[2]["ended_at"], created_at),
-            )
-            session_id = int(cursor.lastrowid)
-            connection.executemany(
-                "UPDATE activity_records SET session_id = ? WHERE id = ?",
-                [(session_id, item[2]["id"]) for item in group],
-            )
-
-        # Malformed legacy timestamps are retained and isolated rather than
-        # preventing database initialization or being silently discarded.
-        for row in invalid_rows:
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (row["started_at"], row["ended_at"], created_at),
-            )
-            connection.execute(
-                "UPDATE activity_records SET session_id = ? WHERE id = ?",
-                (int(cursor.lastrowid), row["id"]),
-            )
-
-    def _find_or_create_session(
-        self,
-        connection: sqlite3.Connection,
-        started_at: str,
-        ended_at: str,
-    ) -> int:
-        """Attach a record to any temporally compatible session.
-
-        Activity records can be persisted out of chronological order (for
-        example, when a long-running activity is flushed at shutdown). Compare
-        parsed UTC timestamps rather than relying on insertion order or
-        lexicographic ISO strings.
-        """
-        record_start = self._session_timestamp(started_at)
-        record_end = self._session_timestamp(ended_at)
-        if record_start is None or record_end is None or record_end < record_start:
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (started_at, ended_at, self._session_created_at()),
-            )
-            return int(cursor.lastrowid)
-
-        rows = connection.execute(
-            """
-            SELECT s.id, s.started_at, s.ended_at
-            FROM sessions AS s
-            WHERE EXISTS (
-                SELECT 1 FROM activity_records AS a WHERE a.session_id = s.id
-            )
-            """
-        ).fetchall()
-
-        compatible: list[tuple[int, datetime, datetime]] = []
-        for row in rows:
-            session_start = self._session_timestamp(row["started_at"])
-            session_end = self._session_timestamp(row["ended_at"])
-            if session_start is None or session_end is None or session_end < session_start:
-                continue
-
-            if record_end < session_start:
-                gap = (session_start - record_end).total_seconds()
-            elif record_start > session_end:
-                gap = (record_start - session_end).total_seconds()
-            else:
-                gap = 0.0
-
-            if gap <= SESSION_GAP_SECONDS:
-                compatible.append((int(row["id"]), session_start, session_end))
-
-        if not compatible:
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (started_at, ended_at, self._session_created_at()),
-            )
-            return int(cursor.lastrowid)
-
-        # Keep the smallest existing ID stable and merge every compatible
-        # session. A newly inserted record can bridge two formerly separate
-        # sessions; leaving them split would make session membership depend on
-        # record insertion order.
-        compatible.sort(key=lambda item: item[0])
-        primary_id = compatible[0][0]
-        start_candidates = [(record_start, started_at)]
-        end_candidates = [(record_end, ended_at)]
-        for row in rows:
-            row_id = int(row["id"])
-            if row_id not in {item[0] for item in compatible}:
-                continue
-            parsed_start = self._session_timestamp(row["started_at"])
-            parsed_end = self._session_timestamp(row["ended_at"])
-            if parsed_start is not None:
-                start_candidates.append((parsed_start, str(row["started_at"])))
-            if parsed_end is not None:
-                end_candidates.append((parsed_end, str(row["ended_at"])))
-        updated_start = min(start_candidates, key=lambda item: item[0])[1]
-        updated_end = max(end_candidates, key=lambda item: item[0])[1]
-
-        merged_ids = [item[0] for item in compatible[1:]]
-        if merged_ids:
-            placeholders = ",".join("?" for _ in merged_ids)
-            connection.execute(
-                f"UPDATE activity_records SET session_id = ? "
-                f"WHERE session_id IN ({placeholders})",
-                (primary_id, *merged_ids),
-            )
-            connection.execute(
-                f"DELETE FROM sessions WHERE id IN ({placeholders})",
-                merged_ids,
-            )
-
-        connection.execute(
-            "UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?",
-            (updated_start, updated_end, primary_id),
-        )
-        return primary_id
-
     def save_record(
         self,
         window: ActiveWindow,
@@ -864,11 +808,6 @@ class ActivityStore(ActivityDeletionMixin):
         connection = self._connect()
         try:
             with connection:
-                session_id = self._find_or_create_session(
-                    connection,
-                    started_at,
-                    ended_at,
-                )
                 cursor = connection.execute(
                     """
                     INSERT INTO activity_records (
@@ -879,7 +818,7 @@ class ActivityStore(ActivityDeletionMixin):
                         started_at,
                         ended_at,
                         active_duration_ms,
-                        session_id
+                        original_file_path
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
@@ -891,20 +830,35 @@ class ActivityStore(ActivityDeletionMixin):
                         started_at,
                         ended_at,
                         active_duration_ms,
-                        session_id,
+                        window.original_file_path,
                     ),
                 )
                 return int(cursor.lastrowid)
         finally:
             connection.close()
 
-    def get_recent_sessions(self, limit: int = 50) -> list[dict[str, object]]:
+    def history_page(self, before: int | None, limit: int = 200):
+        """새 작업이 생겨도 페이지가 밀리지 않도록 저장 ID를 기준으로 과거 기록을 조회한다."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT id, application, window_title, started_at, original_file_path FROM activity_records "
+                "WHERE id<=? ORDER BY id DESC LIMIT ?", ((before - 1) if before else 2**63-1, limit + 1),
+            ).fetchall()
+            return {"records": [dict(r) for r in rows[:limit]],
+                    "before": rows[limit - 1]["id"] if len(rows) > limit else None}
+        finally:
+            connection.close()
+
+    def get_recent_sessions(self, limit: int = 50, offset: int = 0) -> list[dict[str, object]]:
         """Return recent work sessions with their activity counts."""
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise TypeError("limit must be an integer")
         if not 1 <= limit <= 200:
             raise ValueError("limit must be between 1 and 200")
 
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid session offset")
         connection = self._connect()
         try:
             rows = connection.execute(
@@ -919,9 +873,9 @@ class ActivityStore(ActivityDeletionMixin):
                 GROUP BY s.id, s.started_at, s.ended_at
                 HAVING COUNT(a.id) > 0
                 ORDER BY s.started_at DESC, s.id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (limit,),
+                (limit, offset),
             ).fetchall()
         finally:
             connection.close()
@@ -1003,7 +957,7 @@ class ActivityStore(ActivityDeletionMixin):
                     window_title,
                     started_at,
                     ended_at,
-                    active_duration_ms
+                    active_duration_ms, original_file_path
                 FROM activity_records
                 WHERE session_id = ?
                 ORDER BY started_at ASC, id ASC
@@ -1024,53 +978,45 @@ class ActivityStore(ActivityDeletionMixin):
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 active_duration_ms=row["active_duration_ms"],
+                original_file_path=row["original_file_path"],
             )
             for row in rows
         ]
 
-    def get_session_materials(self, session_id: int) -> dict[str, list[dict[str, object]]]:
-        """Return document and browser source metadata associated with a session.
+    def get_session_materials(self, session_id):
+        """기존 버전이 저장한 세션 ID의 자료만 조회한다."""
+        return self._materials(session_id, archived_session=True)
 
-        Documents are linked through their activity context. Browser records
-        have no activity FK in the existing schema, so they are associated by
-        capture time within the session boundaries and by any search-source
-        context link available in the database.
-        """
-        if isinstance(session_id, bool) or not isinstance(session_id, int):
-            raise TypeError("session_id must be an integer")
-        if session_id < 1:
-            raise ValueError("session_id must be positive")
+    def get_record_materials(self, record_id):
+        """현재 화면은 작업 ID 하나의 자료를 조회한다."""
+        return self._materials(record_id, archived_session=False)
 
+    def _materials(self, key, *, archived_session):
+        """시간 간격과 무관하게 해당 작업 ID에 실제 연결된 웹·문서 출처를 반환한다."""
+        field = "a.session_id" if archived_session else "a.id"
         connection = self._connect()
         try:
-            session = connection.execute(
-                "SELECT started_at, ended_at FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
-            if session is None:
-                return {"documents": [], "web_pages": []}
-
             document_rows = connection.execute(
-                """
+                f"""
                 SELECT DISTINCT d.id, d.file_name, d.file_type, d.file_path, d.original_file_path,
                     d.captured_at, d.context_id
                 FROM document_records AS d
                 JOIN activity_records AS a ON a.id = d.context_id
-                WHERE a.session_id = ?
+                WHERE {field} = ?
                 ORDER BY d.captured_at DESC, d.id DESC
                 """,
-                (session_id,),
+                (key,),
             ).fetchall()
 
             # 같은 시각에 수집됐다는 이유로 다른 세션의 웹 출처를 연결하지 않는다.
             browser_rows = connection.execute(
-                "SELECT DISTINCT b.id,b.browser,b.url,b.page_title,b.captured_at,"
+                "SELECT DISTINCT b.id,b.browser,b.url,b.page_title,b.captured_at,link.record_id AS context_id,"
                 "CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS has_content "
                 "FROM browser_source_records b "
                 "JOIN record_browser_sources link ON link.source_id=b.id "
                 "JOIN activity_records a ON a.id=link.record_id "
                 "LEFT JOIN browser_content_records c ON c.browser_source_id=b.id "
-                "WHERE a.session_id=? ORDER BY b.captured_at DESC,b.id DESC", (session_id,),
+                f"WHERE {field}=? ORDER BY b.captured_at DESC,b.id DESC", (key,),
             ).fetchall()
         finally:
             connection.close()
@@ -1096,6 +1042,7 @@ class ActivityStore(ActivityDeletionMixin):
                     "page_title": str(row["page_title"]),
                     "captured_at": str(row["captured_at"]),
                     "has_content": bool(row["has_content"]),
+                    "context_id": int(row["context_id"]),
                 }
                 for row in browser_rows
             ],
@@ -1112,7 +1059,7 @@ class ActivityStore(ActivityDeletionMixin):
             ).fetchone()
         finally:
             connection.close()
-        return str(row["file_path"]) if row is not None else None
+        return row["file_path"] if row is not None else None
 
     def get_activity_document_paths(self, activity_id: int) -> list[str]:
         """Return document-copy paths linked to an activity record."""
@@ -1158,7 +1105,7 @@ class ActivityStore(ActivityDeletionMixin):
                     window_title,
                     started_at,
                     ended_at,
-                    active_duration_ms
+                    active_duration_ms, original_file_path
                 FROM activity_records
                 ORDER BY activity_time_key(ended_at) DESC, CAST(id AS TEXT) ASC
                 LIMIT ?
@@ -1178,6 +1125,7 @@ class ActivityStore(ActivityDeletionMixin):
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 active_duration_ms=row["active_duration_ms"],
+                original_file_path=row["original_file_path"],
             )
             for row in rows
         ]
@@ -1195,9 +1143,6 @@ class ActivityStore(ActivityDeletionMixin):
                 )
                 if cursor.rowcount != 1:
                     raise ValueError("Activity record not found")
-                row = connection.execute("SELECT started_at FROM activity_records WHERE id=?", (record_id,)).fetchone()
-                session_id = self._find_or_create_session(connection, row["started_at"], ended_at)
-                connection.execute("UPDATE activity_records SET session_id=? WHERE id=?", (session_id, record_id))
         finally:
             connection.close()
 
@@ -1590,6 +1535,9 @@ class ActivityStore(ActivityDeletionMixin):
                 connection.execute("UPDATE document_records SET stored_file_path=?, original_file_path=? WHERE id=?",
                                    (stored_file_path, original_file_path, source_id))
                 if activity_record_id is not None:
+                    if original_file_path:
+                        connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=? "
+                                           "AND original_file_path IS NULL", (original_file_path, activity_record_id))
                     connection.execute("INSERT INTO record_document_sources VALUES (?, ?)",
                                        (activity_record_id, source_id))
                 return source_id

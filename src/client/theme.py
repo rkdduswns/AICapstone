@@ -68,6 +68,10 @@ QPlainTextEdit, QListWidget, QTableWidget {
     background: palette(base);
     color: palette(text);
 }
+QListWidget::item:selected, QTableWidget::item:selected {
+    background: palette(highlight);
+    color: palette(highlighted-text);
+}
 QWidget[uiRole="card"] {
     background: palette(base);
     border: 1px solid palette(mid);

@@ -31,6 +31,8 @@ from backend.document_extractor import (
     MAX_DOCUMENT_SIZE,
     SUPPORTED_EXTENSIONS,
     extract_document_text,
+    extract_observed_document,
+    file_version,
 )
 from backend.embedding import EmbeddingService
 from backend.history_sources import (
@@ -200,6 +202,10 @@ def create_app(
         blocked_processes=sorted(policy.blocked_applications - application_blocks),
         clipboard_enabled=False,
     )
+    policy_generation = 0
+    last_document_record = None
+    extraction_tasks = set()
+    extraction_slot = asyncio.Semaphore(1)
     settings_loaded = False
 
     def stop_for_settings_failure() -> None:
@@ -216,7 +222,10 @@ def create_app(
             collector.reset_baseline()
         policy_changed = (settings.paused != policy.collection_paused
                           or set(settings.blocked_processes) != policy.blocked_applications - application_blocks)
+        nonlocal policy_generation, last_document_record
         if policy_changed:
+            last_document_record = None
+            policy_generation += 1
             tracker.finish()
             if settings.clipboard_enabled == app.state.clipboard_enabled:
                 collector.reset_baseline()
@@ -267,15 +276,89 @@ def create_app(
             stop_for_settings_failure()
             raise HTTPException(503) from None
 
+    def schedule_document(record_id, path):
+        """큐에 넣기 전에 확인한 파일 식별자를 보존한다."""
+        store = get_store()
+        record = store.get_record(record_id)
+        if (record is None or policy.collection_paused or policy.is_blocked(record.application, record.process_name)
+                or policy.contains_sensitive_data(path)):
+            return None
+        revision = store.capture_revision(record_id, path)
+        if revision is None:
+            return None
+        if os.name == "nt":
+            from backend.window_detector import verified_local_file
+
+            if not verified_local_file(path, policy):
+                return None
+        try:
+            version = file_version(os.stat(path))
+        except OSError:
+            return None
+        task = asyncio.create_task(collect_document(record_id, path, policy_generation, version, revision))
+        extraction_tasks.add(task)
+        task.add_done_callback(extraction_tasks.discard)
+        return task
+
+    async def collect_document(record_id, path, generation, version, revision):
+        """추출은 별도 스레드에서 하고 저장 직전 정책·작업·원본을 다시 대조한다."""
+        store = get_store()
+
+        def allowed():
+            record = store.get_record(record_id)
+            return (record and record.original_file_path == path and generation == policy_generation
+                    and not policy.collection_paused
+                    and not policy.is_blocked(record.application, record.process_name))
+
+        try:
+            async with extraction_slot:
+                if not allowed():
+                    return
+                try:
+                    text = await asyncio.to_thread(extract_observed_document, path, version)
+                except OSError:
+                    # 편집기 잠금 등 일시적인 읽기 실패는 동일 파일에 한해 한 번 재시도한다.
+                    await asyncio.sleep(1)
+                    if not allowed():
+                        return
+                    text = await asyncio.to_thread(extract_observed_document, path, version)
+                if not allowed() or policy.contains_sensitive_data(text):
+                    return
+                old_copies = store.refresh_document(record_id, path, revision, text, datetime.now(timezone.utc).isoformat())
+                remove_managed_document_files(old_copies)
+        except Exception as exc:
+            logger.warning("Document capture skipped (%s)", type(exc).__name__)
+
     def sample_activity():
         """한 스냅샷을 공유하고 클립보드 실패가 현재 창 조회를 중단하지 않게 한다."""
         ensure_settings()
+        nonlocal last_document_record
         activity = tracker.get_current_activity()
+        current_document = None
+        if activity.collection_status == "collecting":
+            path = activity.window.original_file_path
+            if path and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
+                current_document = (int(activity.record_id), path)
+        if last_document_record != current_document:
+            # 이전 창에서 마지막으로 저장한 수정분과 새로 들어간 창의 본문을 각각 그 작업에 연결한다.
+            if last_document_record and not policy.collection_paused:
+                schedule_document(*last_document_record)
+            if current_document:
+                schedule_document(*current_document)
+            last_document_record = current_document
         try:
             collector.collect_once(activity)
         except Exception as exc:
             logger.warning("Clipboard collection failed (%s)", type(exc).__name__)
         return activity
+
+    async def finish_document_reads():
+        """검색 직전의 창 전환을 확인하고 그 시점까지 예약된 본문 갱신을 기다린다."""
+        if collection_interval is not None and not policy.collection_paused:
+            sample_activity()
+        pending = tuple(extraction_tasks)
+        if pending:
+            await asyncio.gather(*(asyncio.shield(task) for task in pending))
 
     async def collect_loop():
         """동일 이벤트 루프에서 설정 변경과 직렬화하여 변경 완료 후 옛 정책으로 쓰지 않는다."""
@@ -305,6 +388,9 @@ def create_app(
                     await task
                 except asyncio.CancelledError:
                     pass  # 정상 종료 시 취소한 수집 루프의 완료를 기다린 결과다.
+            if last_document_record and not policy.collection_paused:
+                schedule_document(*last_document_record)
+            await asyncio.gather(*extraction_tasks, return_exceptions=True)
             tracker.finish()
 
     app = FastAPI(
@@ -379,6 +465,32 @@ def create_app(
             except OSError:
                 logger.warning("Unable to remove stored document copy")
 
+    app.state.remove_managed_document_files = remove_managed_document_files
+
+    @app.post("/records/{record_id}/retry-original")
+    async def retry_original(record_id: int, request: Request):
+        """선택한 과거 작업의 확인 가능한 원본만 재연결하고 파일명을 검색하지 않는다."""
+        if request.headers.get("origin") is not None or request.headers.get("x-contexttrace-client") != "desktop":
+            raise HTTPException(403)
+        check_collection()
+        store = get_store()
+        record = store.get_record(record_id) if 0 < record_id < 2**63 else None
+        if record is None:
+            raise HTTPException(404)
+        if policy.is_blocked(record.application, record.process_name):
+            raise HTTPException(403)
+        path = record.original_file_path
+        if path is None and os.name == "nt" and not policy.contains_sensitive_data(record.window_title):
+            from backend.window_detector import recorded_original_path
+
+            path = recorded_original_path(record, policy)
+            if path and store.fill_original_file(record_id, path) and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
+                task = schedule_document(record_id, path)
+                if task:
+                    await asyncio.shield(task)
+        current = store.get_record(record_id)
+        return {"record_id": record_id, "path": current.original_file_path if current else None}
+
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         return get_health()
@@ -413,8 +525,22 @@ def create_app(
             "error": None,
         }
 
+    @app.get("/records/timeline")
+    async def record_timeline(before: int | None = Query(None, ge=1, le=2**63 - 1)):
+        """그룹 없이 개별 작업 목록을 페이지 단위로 반환한다."""
+        return {"ok": True, "data": get_store().history_page(before), "error": None}
+
+    @app.get("/records/{record_id}/materials")
+    async def record_materials(record_id: int):
+        """선택한 작업의 원본과 함께 표시할 관련 자료만 조회한다."""
+        store = get_store()
+        if not 0 < record_id < 2**63 or store.get_record(record_id) is None:
+            raise HTTPException(404)
+        return {"ok": True, "data": store.get_record_materials(record_id), "error": None}
+
     @app.get(SESSIONS_PATH)
-    async def recent_sessions(limit: int = Query(default=50, ge=1, le=200)):
+    async def recent_sessions(limit: int = Query(default=50, ge=1, le=200),
+                              offset: int = Query(default=0, ge=0, le=2**63 - 1)):
         """Return recent time-gap-based work sessions."""
         store = app.state.activity_store
         if store is None:
@@ -422,7 +548,7 @@ def create_app(
             app.state.activity_store = store
         return {
             "ok": True,
-            "data": {"sessions": store.get_recent_sessions(limit)},
+            "data": {"sessions": store.get_recent_sessions(limit, offset)},
             "error": None,
         }
 
@@ -614,7 +740,7 @@ def create_app(
         return asdict(response)
 
 
-    @app.post(SEMANTIC_SEARCH_PATH)
+    @app.post(SEMANTIC_SEARCH_PATH, dependencies=[Depends(finish_document_reads)])
     def semantic_search(body: SemanticSearchBody):
         """실제 의미 검색을 threadpool에서 실행하고 모델 대기 중에도 관리 API를 유지한다."""
         query = body.query.strip()
@@ -706,7 +832,7 @@ def create_app(
         )
         return asdict(response)
 
-    @app.post("/records/answer")
+    @app.post("/records/answer", dependencies=[Depends(finish_document_reads)])
     def generate_rag_answer(body: RAGAnswerBody):
         """저장 근거로 답변을 생성하고 조회·출처 재검증을 실제 서비스에 맡긴다."""
         query = body.query.strip()
@@ -841,6 +967,9 @@ def create_app(
         record_id: int | None = Form(default=None, ge=1, le=2**63 - 1),
         file_path: str | None = Form(default=None, max_length=8192),
         original_file_path: str | None = Form(default=None, max_length=8192),
+        auto_link: bool = Form(default=False),
+        replace_original: bool = Form(default=False),
+        previous: str | None = Form(default=None, max_length=8192),
         context_id: int | None = Form(default=None, ge=1, le=2**63 - 1),
     ):
         """선택한 문서를 추출하고 명시된 작업에만 경로와 함께 연결한다. 경로로 파일을 읽지 않는다."""
@@ -861,6 +990,16 @@ def create_app(
         activity_record = store.get_record(record_id) if record_id is not None else None
         if record_id is not None and activity_record is None:
             raise HTTPException(404)
+        def check_target():
+            """업로드 중 바뀐 일시정지·앱 차단과 원본 경로 정책도 저장 전에 적용한다."""
+            check_collection(file_path)
+            if activity_record and policy.is_blocked(activity_record.application, activity_record.process_name):
+                raise HTTPException(403)
+
+        generation = policy_generation
+        if replace_original and (auto_link or record_id is None or not file_path):
+            raise HTTPException(422)
+        check_target()
         original_filename = PureWindowsPath(file.filename or "").name
 
         if not original_filename or original_filename in {".", ".."}:
@@ -875,6 +1014,21 @@ def create_app(
                 status_code=415,
                 detail="Only PDF and DOCX files are supported",
             )
+
+        if auto_link:
+            # 데스크톱이 선택한 파일 경로만 비교한다. 경로로 디스크를 탐색하거나 열지 않는다.
+            if record_id is not None or request.headers.get("x-contexttrace-client") != "desktop":
+                raise HTTPException(422)
+            try:
+                source = read_document({"file_path": file_path, "file_type": suffix[1:]})
+                if PureWindowsPath(source.file_path).name.casefold() != original_filename.casefold():
+                    raise ValueError("Filename mismatch")
+            except ValueError as exc:
+                raise HTTPException(422) from exc
+            record_id = store.unique_document_activity(source.file_path, suffix)
+            activity_record = store.get_record(record_id) if record_id is not None else None
+            if activity_record and policy.is_blocked(activity_record.application, activity_record.process_name):
+                raise HTTPException(403)
 
         if record_id is not None and not backend_upload:
             if (request.headers.get("origin") is not None
@@ -917,9 +1071,12 @@ def create_app(
 
                     temporary_file.write(chunk)
 
-            extracted_text = extract_document_text(temporary_path)
+            extracted_text = await asyncio.to_thread(extract_document_text, temporary_path)
             check_collection(extracted_text)
-            if canonical_upload:
+            check_target()
+            if generation != policy_generation:
+                raise HTTPException(403)
+            if canonical_upload and not replace_original:
                 storage_dir = app.state.document_storage_dir
                 storage_dir.mkdir(parents=True, exist_ok=True)
                 stored_path = storage_dir / f"{uuid.uuid4().hex}{suffix}"
@@ -942,15 +1099,23 @@ def create_app(
         check_collection(extracted_text)
 
         try:
-            document_id = store.save_document_record(
-                file_path=str(stored_path.resolve()) if stored_path else file_path or original_filename,
-                extracted_text=extracted_text,
-                captured_at=captured_at,
-                activity_record_id=record_id,
-                file_name=original_filename,
-                stored_file_path=str(stored_path) if stored_path else None,
-                original_file_path=file_path if record_id and not backend_upload else None,
-            )
+            if replace_original:
+                try:
+                    document_id, obsolete = store.replace_original(record_id, previous, file_path,
+                                                                  extracted_text, captured_at)
+                except ValueError:
+                    raise HTTPException(409, detail="Original path changed") from None
+                remove_managed_document_files(obsolete)
+            else:
+                document_id = store.save_document_record(
+                    file_path=str(stored_path.resolve()) if stored_path else file_path or original_filename,
+                    extracted_text=extracted_text,
+                    captured_at=captured_at,
+                    activity_record_id=record_id,
+                    file_name=original_filename,
+                    stored_file_path=str(stored_path) if stored_path else None,
+                    original_file_path=file_path if record_id and not backend_upload else None,
+                )
         except sqlite3.IntegrityError as exc:
             if stored_path:
                 stored_path.unlink(missing_ok=True)
@@ -962,7 +1127,7 @@ def create_app(
             ) from exc
 
         search_source_id = None
-        if activity_record is not None:
+        if activity_record is not None and not replace_original:
             metadata = SourceMetadata(
                 kind="document", application=activity_record.application,
                 process_name=activity_record.process_name, window_title=activity_record.window_title,

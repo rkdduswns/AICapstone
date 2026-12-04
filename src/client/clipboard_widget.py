@@ -96,7 +96,7 @@ class ClipboardWidget(QWidget):
             message += " · 이전 항목 더 있음 (최근 20건 표시)"
         self.status.setText(message)
         self.updated_at.setText("마지막 정상 조회: "
-                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"))
+                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm"))
         self.button.setEnabled(True)
 
     def _select_entry(self, index: int) -> None:

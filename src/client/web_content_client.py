@@ -22,7 +22,7 @@ class WebSourceChangedError(ValueError):
     """목록 조회 후 같은 작업의 브라우저/URL이 바뀌어 출처를 다시 확인해야 하는 경우."""
 
 
-def read_record_web_content(payload: bytes, record_id: str, page: BrowserPage) -> RecordWebContent:
+def read_record_web_content(payload: bytes, record_id: str, page: BrowserPage | None) -> RecordWebContent:
     """응답 형태·작업 ID·페이지 출처를 모두 검사한 뒤 표시 가능한 본문만 반환한다.
 
     작업 ID가 같아도 탭 이동으로 URL이 바뀔 수 있다. 목록에서 선택한 브라우저/URL과
@@ -46,7 +46,8 @@ def read_record_web_content(payload: bytes, record_id: str, page: BrowserPage) -
     source = read_browser(content.get("page"))
     if source is None or source.url is None:
         raise ValueError("Missing web page source")
-    if (source.browser, source.url) != (page.browser, page.url):
+    # 전체 기록에는 비교할 출처가 없을 수 있다. 응답의 작업 ID와 출처 형식은 항상 검사한다.
+    if page is not None and (source.browser, source.url) != (page.browser, page.url):
         raise WebSourceChangedError("Web page source changed")
     text, truncated = content.get("text"), content.get("truncated")
     if (not isinstance(text, str) or not text.strip() or len(text) > MAX_WEB_CONTENT_LENGTH
@@ -70,7 +71,7 @@ class WebContentClient(JsonRequest):
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
-    def fetch(self, record_id: str, page: BrowserPage) -> None:
+    def fetch(self, record_id: str, page: BrowserPage | None) -> None:
         """출처 URL을 네트워크 목적지로 쓰지 않고 loopback에 인코딩한 작업 ID만 보낸다."""
         self.close()
         self.record_id, self.page = record_id, page
@@ -78,7 +79,7 @@ class WebContentClient(JsonRequest):
 
     def _received(self, payload: bytes) -> None:
         """취소된 요청은 무시하고 출처 변경과 일반 계약 오류를 구분해 안내한다."""
-        if self.record_id is None or self.page is None:
+        if self.record_id is None:
             return
         try:
             result = read_record_web_content(payload, self.record_id, self.page)

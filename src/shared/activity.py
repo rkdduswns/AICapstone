@@ -12,6 +12,7 @@ BROWSER_CONTENT_PATH = "/browser/content"
 
 CollectionStatus = Literal[
     "collecting",
+    "self_excluded",
     "no_active_window",
     "unsupported",
     "error",
@@ -28,6 +29,7 @@ class ActiveWindow:
     process_name: str
     process_id: int
     window_title: str
+    original_file_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,7 @@ class ActivityRecord:
     started_at: str
     ended_at: str
     active_duration_ms: int
+    original_file_path: str | None = None
 
 
 @dataclass(frozen=True)
