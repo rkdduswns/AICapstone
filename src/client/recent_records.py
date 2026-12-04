@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_widget import DocumentContentWidget
 from client.original_file import OriginalFileEditor, web_link_hint
+from client.record_details import RecordDetailsDialog
 from client.records_client import RecordsClient
 from client.time_values import format_duration, format_timestamp
 from client.web_content_widget import WebContentWidget
@@ -81,6 +82,8 @@ class RecentRecordsWidget(QWidget):
         for column, width in ((0, 125), (2, 150), (3, 80), (4, 140)):
             self.table.setColumnWidth(column, width)
         self.table.itemSelectionChanged.connect(self._show_selection)
+        self.table.cellDoubleClicked.connect(self._open_details)
+        self.table.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
         layout.addWidget(self.table, 1)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
@@ -103,6 +106,8 @@ class RecentRecordsWidget(QWidget):
 
     def set_connected(self, connected: bool) -> None:
         """연결 재확인 시 요청을 취소하고 그 전 서버에서 받은 기록을 지운다."""
+        for dialog in self.findChildren(RecordDetailsDialog):
+            dialog.close()
         self.refresh_timer.stop()
         self.original.close()
         self.client.close()
@@ -201,6 +206,11 @@ class RecentRecordsWidget(QWidget):
         self.document_content.set_record(record)
         if self.detail_tabs.currentWidget() is not self.web_content:
             self._detail_tab_changed(self.detail_tabs.currentIndex())
+        self.detail.setPlainText(self._summary(record))
+
+    @staticmethod
+    def _summary(record):
+        """목록 상세와 별도 창에 같은 원본 경로·창 제목·시간을 표시한다."""
         browser_text = "\n브라우저 출처: 없음 / 서버 미제공"
         if record.browser is not None:
             page = record.browser
@@ -213,13 +223,22 @@ class RecentRecordsWidget(QWidget):
                              f"\n본문 추출 당시 경로: {record.document.file_path}")
         # 작업의 실제 원본 위치를 다른 연결 자료보다 먼저 보여준다.
         original = record.original_file_path or (record.document.file_path if record.document else None)
-        self.detail.setPlainText(
+        return (
             (f"연결 자료\n원본 파일 · {original}\n\n" if original else "") +
             f"프로그램: {record.application} · 프로세스: {record.process_name}\n"
             f"시작: {format_timestamp(record.started_at)}\n"
             f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
             f"활성 시간: {format_duration(record.active_duration_ms)}\n"
             f"창 제목: {record.window_title or '(제목 없음)'}" + browser_text + document_text)
+
+    def _open_details(self, row, _column):
+        """더블클릭한 행의 원본 값을 복사해 목록 새로고침과 분리한다."""
+        if self.connected and 0 <= row < len(self.records):
+            record = self.records[row]
+            dialog = RecordDetailsDialog(self.client.port, record.id, self._summary(record), self,
+                                         original_path=record.original_file_path,
+                                         browser=record.browser, document=record.document)
+            dialog.open()
 
     def _attach_document(self) -> None:
         """선택된 실제 저장 기록을 연결 대상으로 전달하고 파일 내용을 직접 추출하지 않는다."""

@@ -1,7 +1,5 @@
 """개별 작업 기록과 연결 자료를 조회하고 원본 수정·삭제를 제공한다."""
 
-import json
-
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,16 +15,8 @@ from PySide6.QtWidgets import (
 
 from client.json_request import JsonRequest
 from client.original_file import OriginalFileEditor, web_link_hint
+from client.record_details import RecordDetailsDialog, data_object
 from client.time_values import format_timestamp
-
-
-def data_object(payload):
-    """Phase 14의 실제 응답 형식을 검사한다. 없는 service 필드를 임시로 만들지 않는다."""
-    body = json.loads(payload)
-    if (not isinstance(body, dict) or body.get("ok") is not True or "error" not in body
-            or body["error"] is not None or not isinstance(body.get("data"), dict)):
-        raise ValueError("Invalid history response")
-    return body["data"]
 
 
 class HistoryWidget(QWidget):
@@ -78,6 +68,8 @@ class HistoryWidget(QWidget):
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.materials = QPlainTextEdit()
         self.materials.setReadOnly(True)
+        self.activities.itemDoubleClicked.connect(self._open_details)
+        self.activities.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
         self.activities.currentRowChanged.connect(self._show_materials)
         layout.addWidget(self.activities, 2)
         layout.addWidget(self.materials, 1)
@@ -89,6 +81,8 @@ class HistoryWidget(QWidget):
 
     def set_connected(self, connected):
         """재연결 시 이전 서버의 선택·요청·표시를 비운다."""
+        for dialog in self.findChildren(RecordDetailsDialog):
+            dialog.close()
         for client in (self.list_client, self.delete_client):
             client.close()
         self.connected, self.loaded, self.before = connected, False, None
@@ -153,6 +147,7 @@ class HistoryWidget(QWidget):
                     raise ValueError
                 self.activities.addItem(f"{format_timestamp(row['started_at'])} · {row['application']} · {row['window_title']}")
                 item = self.activities.item(self.activities.count() - 1)
+                item.setData(Qt.ItemDataRole.UserRole + 2, row)
                 item.setData(Qt.ItemDataRole.UserRole, row["id"])
                 item.setData(Qt.ItemDataRole.UserRole + 1, row.get("original_file_path"))
         except (ValueError, KeyError, TypeError):
@@ -163,6 +158,19 @@ class HistoryWidget(QWidget):
         self.status.setText(f"작업 {self.activities.count()}건")
         if self.activities.count() and self.activities.currentRow() < 0:
             self.activities.setCurrentRow(0)
+
+    def _open_details(self, item):
+        """과거 페이지에서도 클릭한 항목의 ID와 생략 전 제목을 그대로 사용한다."""
+        if not self.connected:
+            return
+        row = item.data(Qt.ItemDataRole.UserRole + 2)
+        path = item.data(Qt.ItemDataRole.UserRole + 1)
+        summary = (f"프로그램: {row['application']}\n시작: {format_timestamp(row['started_at'])}\n"
+                   f"창 제목: {row['window_title'] or '(제목 없음)'}")
+        if path:
+            summary = f"원본 파일 · {path}\n\n{summary}"
+        dialog = RecordDetailsDialog(self.list_client.port, row["id"], summary, self, original_path=path)
+        dialog.open()
 
     def _show_materials(self, index):
         """선택이 바뀌면 옛 요청을 취소하고 원본을 첫 줄에 먼저 표시한다."""
