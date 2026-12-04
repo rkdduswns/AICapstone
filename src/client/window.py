@@ -153,9 +153,7 @@ class MainWindow(QWidget):
         # 같은 작업도 탭을 다시 열면 빈 경로를 한 번 더 확인한다.
         self.recent.original.selected()
         self.history.original.selected()
-        if self.tabs.widget(index) is self.recent:
-            self.recent.load_if_needed()
-        elif self.tabs.widget(index) is self.history:
+        if self.tabs.widget(index) is self.history:
             self.history.load_if_needed()
 
     def _records_changed(self) -> None:
@@ -216,7 +214,7 @@ class MainWindow(QWidget):
     @staticmethod
     def _now() -> str:
         """수신 시각을 표시하며 작업 시작 시각이나 활성 시간으로 사용하지 않는다."""
-        return QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
+        return QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """화면 종료 이후 자동 조회나 응답 콜백이 남지 않도록 모든 요청을 정리한다."""

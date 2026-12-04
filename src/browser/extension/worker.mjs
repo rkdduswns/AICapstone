@@ -15,7 +15,8 @@ async function update() {
 }
 chrome.tabs.onActivated.addListener(update);
 chrome.tabs.onUpdated.addListener((_id, change, tab) => {
-  if (tab.active && change.status === "complete") update();
+  // 문서 재로드 없는 페이지 이동도 새 URL로 연결한다.
+  if (tab.active && (change.url || change.status === "complete")) update();
 });
 chrome.windows.onFocusChanged.addListener(update);
 chrome.storage.onChanged.addListener(update);

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from client.search_client import SearchClient, local_date_range, read_search_request
-from client.time_values import format_duration, format_timestamp, parse_timestamp
+from client.time_values import format_duration, format_timestamp
 from shared.records import ContextRecord
 from shared.search import MAX_SEARCH_KEYWORD, MAX_SEARCH_PROCESS, SearchRequest, SearchResults
 
@@ -211,7 +211,7 @@ class SearchWidget(QWidget):
         for row, record in enumerate(self.records):
             title, source = self._source(record)
             values = (title, source, record.application,
-                      parse_timestamp(record.last_active_at).astimezone().strftime("%m-%d %H:%M:%S"))
+                      format_timestamp(record.last_active_at))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
@@ -247,8 +247,7 @@ class SearchWidget(QWidget):
             f"프로그램: {record.application} · {record.process_name}\n"
             f"열람 시작: {format_timestamp(record.started_at)}\n"
             f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
-            f"활성 시간: {format_duration(record.active_duration_ms)}"
-            f" · 재방문: {record.foreground_count - 1}회\n"
+            f"활성 시간: {format_duration(record.active_duration_ms)}\n"
             f"창 제목: {record.window_title or '(제목 없음)'}\n기록 ID: {record.id}")
 
     def _show_error(self, message: str) -> None:

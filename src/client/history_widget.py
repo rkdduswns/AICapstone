@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from client.json_request import JsonRequest
-from client.original_file import OriginalFileEditor
+from client.original_file import OriginalFileEditor, web_link_hint
 from client.time_values import format_timestamp
 
 
@@ -69,6 +69,10 @@ class HistoryWidget(QWidget):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         layout.addWidget(self.file_button)
+        hint = web_link_hint()
+        self.options.toggled.connect(hint.setVisible)
+        layout.addWidget(hint)
+        hint.hide()
         self.file_button.hide()
         self.activities = QListWidget()
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)

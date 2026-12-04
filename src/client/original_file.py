@@ -4,10 +4,18 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QFileDialog, QLabel
 
 from client.documents_client import DocumentsClient
 from client.json_request import JsonRequest
+
+
+def web_link_hint() -> QLabel:
+    """브라우저에서 확인한 탭을 실제 활성 작업에 연결하는 방법을 안내한다."""
+    hint = QLabel("URL 연결은 Chrome·Edge에서 해당 페이지를 연 뒤 강써치 확장의 "
+                  "‘출처 연결 옵션’을 사용하세요. 열린 브라우저 작업에 연결됩니다.")
+    hint.setWordWrap(True)
+    return hint
 
 
 class OriginalFileEditor(QObject):

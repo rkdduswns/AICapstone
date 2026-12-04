@@ -181,7 +181,7 @@ class PrivacyWidget(QWidget):
         self.summary.setText(messages[state.recording.reason] + " · 마지막 확인 결과")
         self.toggle.setText("기록 재개" if state.settings.paused else "기록 일시정지")
         self.checked_at.setText("마지막 상태 확인: "
-                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"))
+                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm"))
         self.notice.setText("서버 설정을 확인했습니다." if operation == "read"
                             else "설정 적용을 확인했습니다.")
         self._update_controls()

@@ -1,8 +1,9 @@
 """최근 저장 기록 목록과 새로고침 화면. DB를 직접 읽거나 쓰지 않는다."""
 
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtCore import QDateTime, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
@@ -16,9 +17,9 @@ from PySide6.QtWidgets import (
 
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_widget import DocumentContentWidget
-from client.original_file import OriginalFileEditor
+from client.original_file import OriginalFileEditor, web_link_hint
 from client.records_client import RecordsClient
-from client.time_values import format_duration, format_timestamp, parse_timestamp
+from client.time_values import format_duration, format_timestamp
 from client.web_content_widget import WebContentWidget
 from shared.records import RECENT_RECORDS_LIMIT, ContextRecord
 
@@ -36,6 +37,11 @@ class RecentRecordsWidget(QWidget):
         self.original = OriginalFileEditor(port, self)
         self.original.changed.connect(lambda *_: self.refresh())
         self.original.failed.connect(lambda message: self.status.setText(message))
+        # 탭 표시와 앱 활성화가 같은 순간에 발생해도 목록 조회를 한 번만 예약한다.
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(lambda: self.refresh(latest=True))
+        QApplication.instance().applicationStateChanged.connect(self._application_state_changed)
         self.client = RecordsClient(port, self)
         self.client.records_received.connect(self._show_records)
         self.client.records_failed.connect(self._show_error)
@@ -57,9 +63,13 @@ class RecentRecordsWidget(QWidget):
         self.manual_button.toggled.connect(self.attach_button.setVisible)
         layout.addWidget(self.manual_button)
         layout.addWidget(self.attach_button)
+        hint = web_link_hint()
+        self.manual_button.toggled.connect(hint.setVisible)
+        layout.addWidget(hint)
+        hint.hide()
         self.attach_button.hide()
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["프로그램", "창 제목", "마지막 활성", "활성 시간", "파일 출처"])
+        self.table.setHorizontalHeaderLabels(["프로그램", "창 제목", "마지막 활성", "활성 시간", "연결 자료"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -68,7 +78,7 @@ class RecentRecordsWidget(QWidget):
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((0, 125), (2, 120), (3, 80), (4, 140)):
+        for column, width in ((0, 125), (2, 150), (3, 80), (4, 140)):
             self.table.setColumnWidth(column, width)
         self.table.itemSelectionChanged.connect(self._show_selection)
         layout.addWidget(self.table, 1)
@@ -93,6 +103,7 @@ class RecentRecordsWidget(QWidget):
 
     def set_connected(self, connected: bool) -> None:
         """연결 재확인 시 요청을 취소하고 그 전 서버에서 받은 기록을 지운다."""
+        self.refresh_timer.stop()
         self.original.close()
         self.client.close()
         self.connected = connected
@@ -102,20 +113,32 @@ class RecentRecordsWidget(QWidget):
         self.status.setText("조회 대기 — 최근 기록을 확인해 주세요." if connected
                             else "대기 — Backend 연결을 확인해 주세요.")
         self.button.setEnabled(connected)
+        if connected and self.isVisible():
+            self.refresh_timer.start(0)
 
-    def load_if_needed(self) -> None:
-        """탭을 처음 열었을 때만 자동 조회하며 이후에는 새로고침 버튼을 사용한다."""
-        if self.connected and not self.loaded:
-            self.refresh()
-        elif self.connected:
-            self._show_selection()
+    def showEvent(self, event) -> None:
+        """관리 화면을 닫았다가 같은 탭으로 돌아온 경우에도 최신 기록을 읽는다."""
+        super().showEvent(event)
+        if self.connected:
+            self.refresh_timer.start(0)
 
-    def refresh(self) -> None:
+    def _application_state_changed(self, state) -> None:
+        """다른 앱에서 강써치로 돌아올 때 최근 기록을 갱신한다."""
+        if self.connected and state == Qt.ApplicationState.ApplicationActive:
+            self.refresh_timer.start(0)
+
+    def refresh(self, *, latest: bool = False) -> None:
         """현재 선택을 기억하고 요청 중 버튼을 잠가 중복 클릭을 막는다."""
-        if not self.connected or self.client.reply is not None:
+        if not self.connected:
             return
         row = self.table.currentRow()
-        self.preferred_id = self.records[row].id if 0 <= row < len(self.records) else None
+        if self.client.reply is None:
+            self.preferred_id = self.records[row].id if 0 <= row < len(self.records) else None
+        elif latest:
+            self.client.close()
+        else:
+            return
+        self.loaded = False
         self._clear_rows()
         self.status.setText("조회 중 — 최근 작업 기록을 불러오고 있습니다.")
         self.button.setEnabled(False)
@@ -123,6 +146,7 @@ class RecentRecordsWidget(QWidget):
 
     def _show_records(self, records: list[ContextRecord]) -> None:
         """중복 누적 없이 목록을 교체하고 같은 ID가 있으면 선택을 복원한다."""
+        self.loaded = True
         self.records = records
         self.table.setRowCount(len(records))
         selected = 0
@@ -130,9 +154,10 @@ class RecentRecordsWidget(QWidget):
             if record.id == self.preferred_id:
                 selected = row
             values = (record.application, record.window_title or "(제목 없음)",
-                      parse_timestamp(record.last_active_at).astimezone().strftime("%m-%d %H:%M:%S"),
+                      format_timestamp(record.last_active_at),
                       format_duration(record.active_duration_ms),
-                      record.original_file_path or (record.document.file_path if record.document else "—"))
+                      record.original_file_path or (record.document.file_path if record.document else None)
+                      or (record.browser.url if record.browser else None) or "—")
             for column, value in enumerate(values):
                 # 기본 표 항목은 문자열을 HTML로 해석하지 않는다. 원문은 아래 상세란에 보존한다.
                 item = QTableWidgetItem(value)
@@ -140,10 +165,9 @@ class RecentRecordsWidget(QWidget):
                 if column == 4:
                     item.setToolTip(value)
                 self.table.setItem(row, column, item)
-        self.loaded = True
         self.status.setText(f"최근 기록 {len(records)}건" if records else "저장된 작업 기록이 없습니다.")
         self.updated_at.setText("마지막 정상 조회: "
-                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"))
+                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm"))
         self.button.setEnabled(self.connected)
         if records:
             self.table.selectRow(selected)
@@ -155,20 +179,28 @@ class RecentRecordsWidget(QWidget):
         해석하거나 자동 실행하지 않아 긴 주소와 태그 모양의 제목도 그대로 확인할 수 있다.
         """
         row = self.table.currentRow()
-        self.attach_button.setEnabled(self.connected and 0 <= row < len(self.records))
         if not 0 <= row < len(self.records):
+            self.attach_button.setEnabled(False)
             self.original.selected()
             self.detail.clear()
             self.clipboard.set_record(None)
             self.web_content.set_record(None)
             self.document_content.set_record(None)
             return
+        if not self.isVisible():
+            return  # 숨겨진 목록의 갱신으로 본문이나 원본 재연결까지 요청하지 않는다.
         record = self.records[row]
-        self.original.selected(int(record.id), record.original_file_path)
+        # 구형 서버의 문자열 ID는 조회에만 쓰고 숫자 작업 전용 파일 API로 보내지 않는다.
+        editable = (record.id.isascii() and record.id.isdecimal() and len(record.id) <= 19
+                    and 0 < int(record.id) < 2**63)
+        self.attach_button.setEnabled(self.connected and editable)
+        self.original.selected(int(record.id) if editable else None, record.original_file_path)
         self.clipboard.set_record(record.id)
         self.web_content.set_record(record)
+        self.web_content.load_if_needed()
         self.document_content.set_record(record)
-        self._detail_tab_changed(self.detail_tabs.currentIndex())
+        if self.detail_tabs.currentWidget() is not self.web_content:
+            self._detail_tab_changed(self.detail_tabs.currentIndex())
         browser_text = "\n브라우저 출처: 없음 / 서버 미제공"
         if record.browser is not None:
             page = record.browser
@@ -186,8 +218,7 @@ class RecentRecordsWidget(QWidget):
             f"프로그램: {record.application} · 프로세스: {record.process_name}\n"
             f"시작: {format_timestamp(record.started_at)}\n"
             f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
-            f"활성 시간: {format_duration(record.active_duration_ms)}"
-            f" · 재방문: {record.foreground_count - 1}회\n"
+            f"활성 시간: {format_duration(record.active_duration_ms)}\n"
             f"창 제목: {record.window_title or '(제목 없음)'}" + browser_text + document_text)
 
     def _attach_document(self) -> None:
@@ -198,7 +229,7 @@ class RecentRecordsWidget(QWidget):
             self.original.choose(int(record.id), record.original_file_path)
 
     def _detail_tab_changed(self, index: int) -> None:
-        """복사 텍스트·웹/문서 본문은 사용자가 해당 상세 탭을 열 때만 별도로 조회한다."""
+        """복사·문서 탭은 열 때 조회하고 웹 본문은 선택 시 시작한 조회를 재사용한다."""
         if self.detail_tabs.widget(index) is self.clipboard:
             self.clipboard.load_if_needed()
         elif self.detail_tabs.widget(index) is self.web_content:
