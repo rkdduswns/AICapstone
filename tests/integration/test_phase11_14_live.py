@@ -226,6 +226,13 @@ def test_history_displays_actual_materials_and_confirms_before_delete(runtime, t
     """개별 작업의 연결 자료 조회·취소·실제 삭제 후 검색 색인/목록 정리를 UI에서 확인한다."""
     app, window, store, record_id, _, _ = runtime
     upload(app, window, record_id, tmp_path)
+    # 수동 원본 교체는 색인을 다음 검색 때 생성한다. 삭제 전 실제 근거가 있는지 먼저 확인한다.
+    search = window.management.search
+    window.show_management(window.management.tabs.indexOf(search))
+    search.keyword.setText("검색 통합")
+    search.button.click()
+    search.results.setCurrentWidget(search.semantic)
+    wait_for(app, lambda: any(chunk.context_id == str(record_id) for chunk in search.semantic._chunks))
     history = window.management.history
     window.show_management(window.management.tabs.indexOf(history))
     wait_for(app, lambda: history.activities.count() == 1)
