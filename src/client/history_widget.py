@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
 from client.json_request import JsonRequest
 from client.original_file import OriginalFileEditor, SourceOptions
 from client.record_details import RecordDetailsDialog, data_object
-from client.time_values import format_timestamp
+from client.time_values import format_duration, format_timestamp, parse_timestamp
+from shared.activity import ACTIVITY_HISTORY_PATH
 
 
 class HistoryWidget(QWidget):
@@ -31,6 +32,9 @@ class HistoryWidget(QWidget):
         self.refresh_rows = None
         self.before = None
         self.list_client, self.delete_client = JsonRequest(port, self), JsonRequest(port, self)
+        self.activity_client = JsonRequest(port, self)
+        self.activity_client.received.connect(self._activity_received)
+        self.activity_details = {}
         self.list_client.received.connect(self._page_received)
         self.delete_client.received.connect(self._deleted)
         for client in (self.list_client, self.delete_client):
@@ -80,8 +84,9 @@ class HistoryWidget(QWidget):
         """재연결 시 이전 서버의 선택·요청·표시를 비운다."""
         for dialog in self.findChildren(RecordDetailsDialog):
             dialog.close()
-        for client in (self.list_client, self.delete_client):
+        for client in (self.list_client, self.delete_client, self.activity_client):
             client.close()
+        self.activity_details.clear()
         self.connected, self.loaded, self.before = connected, False, None
         self.refresh_rows = None
         self.activities.clear()
@@ -123,6 +128,8 @@ class HistoryWidget(QWidget):
         """진행 중인 페이지 요청을 취소하고 최근 작업부터 다시 조회한다."""
         if self.connected:
             self.list_client.close()
+            self.activity_client.close()
+            self.activity_details.clear()
             self.refresh_rows = []
             self.next_button.setEnabled(False)
             self.list_client.get("/records/timeline")
@@ -173,18 +180,67 @@ class HistoryWidget(QWidget):
         self.status.setText(f"작업 {self.activities.count()}건")
         if replacing:
             self._show_materials(self.activities.currentRow())
+            # 타임라인에 없는 실행 파일·시간은 기존 활동 API의 최근 200건에서만 보완한다.
+            if any(not {"process_name", "active_duration_ms"} <= row.keys()
+                   or not (row.get("ended_at") or row.get("last_active_at")) for row in rows[:200]):
+                self.activity_client.get(f"{ACTIVITY_HISTORY_PATH}?limit=200")
+
+    def _activity_received(self, payload):
+        """보조 API가 준 식별자·시각·실행 파일명만 검증해 서로 다른 작업의 필드가 섞이지 않게 한다."""
+        try:
+            rows = data_object(payload)["records"]
+            if not isinstance(rows, list) or len(rows) > 200:
+                return
+            details = {}
+            for row in rows:
+                record_id = row["id"]
+                if (type(record_id) is not int or record_id <= 0 or record_id in details
+                        or not isinstance(row["process_name"], str) or not row["process_name"].strip()
+                        or type(row["active_duration_ms"]) is not int or row["active_duration_ms"] < 0):
+                    return
+                parse_timestamp(row["ended_at"])
+                details[record_id] = {key: row[key] for key in ("process_name", "ended_at", "active_duration_ms")}
+                if type(row.get("process_id")) is int and row["process_id"] > 0:
+                    details[record_id]["process_id"] = row["process_id"]
+        except (KeyError, ValueError, TypeError):
+            return
+        self.activity_details = details
+        # 보조 정보가 늦게 도착해도 이미 연 창은 같은 ID의 정보만 덧붙인다.
+        for dialog in self.findChildren(RecordDetailsDialog):
+            row = dialog.property("timelineRow")
+            if row and row["id"] in details:
+                dialog.info.setPlainText(self._summary(details[row["id"]] | row, dialog.original_path))
+
+    def record_info(self, item):
+        """같은 ID에 대해 타임라인에서 직접 받은 값이 있으면 우선한다."""
+        row = item.data(Qt.ItemDataRole.UserRole + 2)
+        return self.activity_details.get(row["id"], {}) | row
+
+    @staticmethod
+    def _summary(row, path):
+        """제공된 시각·실행 파일 정보를 표시하고 구형 또는 오래된 행에서는 누락을 명시한다."""
+        lines = [f"원본 파일 · {path}", ""] if path else []
+        lines.append(f"프로그램: {row['application']}")
+        process = row.get("process_name") or "서버 미제공"
+        if row.get("process_id"):
+            process += f" · PID {row['process_id']}"
+        lines.extend([f"실행 파일: {process}", f"시작: {format_timestamp(row['started_at'])}"])
+        ended = row.get("last_active_at") or row.get("ended_at")
+        duration = row.get("active_duration_ms")
+        lines.append(f"마지막 활성: {format_timestamp(ended) if ended else '서버 미제공'}")
+        lines.append(f"활성 시간: {format_duration(duration) if duration is not None else '서버 미제공'}")
+        lines.append(f"창 제목: {row['window_title'] or '(제목 없음)'}")
+        return "\n".join(lines)
 
     def _open_details(self, item):
         """과거 페이지에서도 클릭한 항목의 ID와 생략 전 제목을 그대로 사용한다."""
         if not self.connected:
             return
-        row = item.data(Qt.ItemDataRole.UserRole + 2)
+        row = self.record_info(item)
         path = item.data(Qt.ItemDataRole.UserRole + 1)
-        summary = (f"프로그램: {row['application']}\n시작: {format_timestamp(row['started_at'])}\n"
-                   f"창 제목: {row['window_title'] or '(제목 없음)'}")
-        if path:
-            summary = f"원본 파일 · {path}\n\n{summary}"
-        dialog = RecordDetailsDialog(self.list_client.port, row["id"], summary, self, original_path=path)
+        dialog = RecordDetailsDialog(self.list_client.port, row["id"], self._summary(row, path), self,
+                                     original_path=path)
+        dialog.setProperty("timelineRow", item.data(Qt.ItemDataRole.UserRole + 2))
         dialog.open()
 
     def _show_materials(self, index):

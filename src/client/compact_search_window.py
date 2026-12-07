@@ -113,11 +113,12 @@ class CompactSearchWindow(QWidget):
     search_cancelled = Signal(int)
     preferred_size_changed = Signal(QSize)
 
-    def __init__(self) -> None:
+    def __init__(self, *, desktop_actions: bool = False) -> None:
         """기본 입력과 필요할 때만 표시하는 결과 영역을 같은 창에 둔다."""
         super().__init__()
         apply_client_style(self)
         self.setWindowTitle("강써치 — 검색 미리보기")
+        self._answer_label = "AI 질문" if desktop_actions else "검색"
         self._view = "compact"
         self._result: CompactAnswer | None = None
         self._pending_id: int | None = None
@@ -134,10 +135,15 @@ class CompactSearchWindow(QWidget):
         self.query = QLineEdit()
         self.query.setAccessibleName("검색 문장")
         self.query.setPlaceholderText("기억나는 내용을 검색해 보세요")
-        self.search_button = QPushButton("검색")
+        self.search_button = QPushButton(self._answer_label)
+        self.records_button = QPushButton("기록 검색")
+        self.records_button.setShortcut(QKeySequence("Alt+F"))
+        self.records_button.setToolTip("입력한 제목으로 작업 기록 검색 (Alt+F)")
         query_row.addWidget(self.query, 1)
+        query_row.addWidget(self.records_button)
         query_row.addWidget(self.search_button)
         layout.addLayout(query_row)
+        self.records_button.setVisible(desktop_actions)
         controls = QHBoxLayout()
         self.status = _plain_label()
         self.connection_button = QPushButton("연결 미확인")
@@ -229,6 +235,8 @@ class CompactSearchWindow(QWidget):
         apply_menu_icon(self.evidence_menu_button, "more", "근거 본문·출처 정보·복사·정렬 메뉴")
         self.evidence_menu_button.setProperty("menuControl", True)
         self.evidence_menu = QMenu(self.evidence_menu_button)
+        self.open_record_action = self.evidence_menu.addAction("연결 작업 열기")
+        self.open_record_action.setVisible(desktop_actions)
         self.copy_source_action = self.evidence_menu.addAction("출처 복사")
         self.evidence_content_action = self.evidence_menu.addAction("근거 내용 표시")
         self.evidence_content_action.setCheckable(True)
@@ -550,6 +558,18 @@ class CompactSearchWindow(QWidget):
         self._evidence_was_expanded = expanded
         self._update_action_state()
 
+    def linked_evidence(self) -> DocumentChunk | None:
+        """사용자가 고른 근거에 서버의 실제 숫자 작업 ID가 있을 때만 상세 창을 허용한다."""
+        index = self.evidence_picker.currentData()
+        if not self._result or index is None or not 0 <= index < len(self._result.evidence):
+            return None
+        chunk = self._result.evidence[index]
+        identifier = chunk.context_id
+        if (not identifier or len(identifier) > 19 or not identifier.isascii()
+                or not identifier.isdecimal() or identifier.startswith("0") or int(identifier) >= 2**63):
+            return None
+        return chunk
+
     def _update_action_state(self) -> None:
         """현재 화면에서 쓸 수 있는 보조 동작만 메뉴에 제공한다."""
         result = self._result
@@ -561,6 +581,7 @@ class CompactSearchWindow(QWidget):
         self.copy_answer_action.setEnabled(detail and answered)
         self.answer_top_action.setEnabled(detail and answered)
         self.answer_citation_action.setEnabled(detail and answered and bool(self._citation_spans))
+        self.open_record_action.setEnabled(source_active and self.linked_evidence() is not None)
         self.copy_source_action.setEnabled(source_active)
         self.source_details_action.setEnabled(source_active)
         self.evidence_content_action.setVisible(answered)
@@ -688,7 +709,7 @@ class CompactSearchWindow(QWidget):
         summary_open = self._view == "open" and answered
         detail_open = self._view == "detail"
         evidence = bool(result and result.evidence and result.status in ("answer", "insufficient"))
-        self.search_button.setText("취소" if loading else "검색")
+        self.search_button.setText("취소" if loading else self._answer_label)
         self.search_button.setEnabled(loading or bool(self.query.text().strip()))
         self.result_view_action.setText("결과 보기" if self._view == "compact" else "결과 숨기기")
         self.collapse_button.setText("요약으로" if answered else "검색으로")

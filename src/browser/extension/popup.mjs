@@ -1,4 +1,4 @@
-import {capturePage} from "./capture.mjs";
+import {capturePage, captureErrorMessage} from "./capture.mjs";
 
 const port = document.getElementById("port");
 const token = document.getElementById("token");
@@ -6,6 +6,21 @@ const status = document.getElementById("status");
 const save = document.getElementById("save");
 const link = document.getElementById("link");
 const capture = document.getElementById("capture");
+
+// 자동 전송 결과와 사용자가 방금 누른 버튼의 결과를 별도로 표시한다.
+const automaticStatus = document.getElementById("automatic-status");
+function showAutomatic(notice) {
+  automaticStatus.textContent = notice ? "마지막 자동 연결 · " + notice : "자동 연결 시도 기록이 없습니다.";
+}
+let updated = false;
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "session" && changes.automaticNotice) {
+    updated = true;
+    showAutomatic(changes.automaticNotice.newValue);
+  }
+});
+const last = await chrome.storage.session.get("automaticNotice");
+if (!updated) showAutomatic(last.automaticNotice);
 
 /** 로컬 확장 저장소만 사용하며 웹사이트나 동기화 저장소에 토큰을 전달하지 않는다. */
 const settings = await chrome.storage.local.get({port: 8765, token: ""});
@@ -31,7 +46,7 @@ async function connectPage(includeBody) {
     const note = result.truncated ? " 길이 제한으로 웹 본문의 일부만 저장했습니다." : "";
     status.textContent = `작업 #${result.recordId}에 ${linked} 연결했습니다.${note}`;
   } catch (error) {
-    status.textContent = error instanceof Error ? error.message : "연결을 완료하지 못했습니다.";
+    status.textContent = captureErrorMessage(error);
   } finally {
     link.disabled = capture.disabled = save.disabled = false;
   }

@@ -30,12 +30,14 @@ class PrivacyWidget(QWidget):
     """입력 초안은 자동 조회로 덮어쓰지 않고 실제 적용된 상태만 제어 버튼에 사용한다."""
 
     block_feedback = Signal(str)
+    search_rules_changed = Signal()
 
     def __init__(self, port: int, parent: QWidget | None = None) -> None:
         """항상 보이는 상태/일시정지 버튼과 탭 안의 목록 편집 화면을 준비한다."""
         super().__init__(parent)
         self.connected = False
         self.state: PrivacyState | None = None
+        self.last_search_rules = None
         self.pending_program = None
         self.dirty = False
         self.applied_text = ""
@@ -101,6 +103,7 @@ class PrivacyWidget(QWidget):
         """재연결 때 이전 확인값을 버리되 아직 적용하지 않은 입력은 유지한다."""
         self.pending_program = None
         self.client.stop()
+        self.last_search_rules = None
         self.connected = connected
         self.state = None
         if not self.dirty:
@@ -178,6 +181,9 @@ class PrivacyWidget(QWidget):
 
     def _changing(self) -> None:
         """서버 응답 전에는 일시정지나 차단이 성공했다고 표시하지 않는다."""
+        # 차단 설정 쓰기 중 도착할 옛 검색 응답과 이미 표시한 답변을 함께 폐기한다.
+        if self.client.operation in {"blocked", "urls"}:
+            self.search_rules_changed.emit()
         self.state = None
         self.summary.setText("기록 상태 확인 중 · 설정 적용 요청 중")
         self.notice.setText("설정 적용 요청 중 — 서버 확인을 기다리고 있습니다.")
@@ -185,6 +191,11 @@ class PrivacyWidget(QWidget):
 
     def _show_state(self, state: PrivacyState, operation: str) -> None:
         """확인된 설정·판정만 표시하고 별도 필드 변경 중의 입력 초안은 보존한다."""
+        # 다른 클라이언트의 차단 변경도 폴링으로 확인하면 이전 근거를 비운다.
+        rules = (state.settings.blocked_processes, state.settings.blocked_urls)
+        if self.last_search_rules is not None and self.last_search_rules != rules:
+            self.search_rules_changed.emit()
+        self.last_search_rules = rules
         self.state = state
         self.urls.show_rules(state.settings.blocked_urls, operation)
         self.applied_text = "\n".join(state.settings.blocked_processes)

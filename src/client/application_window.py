@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
 
 from client.ai_clients import RAGClient
 from client.compact_search_window import CompactAnswer, CompactSearchWindow
+from client.record_details import RecordDetailsDialog
+from client.search_presentation import chunk_metadata
 from client.theme import apply_client_style, set_role
 from client.window import MainWindow
 from client.window_geometry import fit_window
@@ -38,7 +40,7 @@ class ApplicationWindow(QWidget):
         self._search_size = QSize(440, 112)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.search = CompactSearchWindow()
+        self.search = CompactSearchWindow(desktop_actions=True)
         self.rag = RAGClient(port, self)
         self.rag.answer_received.connect(self._answer_ready)
         self.rag.answer_failed.connect(self._answer_failed)
@@ -81,11 +83,42 @@ class ApplicationWindow(QWidget):
         self.management.search_invalidated.connect(self.search.reset_request)
         self.search.connection_button.setText("연결 미확인")
         self.search.connection_button.setToolTip("마지막 서버 연결 확인 결과입니다. 현재 작업과 연결 설정을 엽니다.")
-        self.search.query.setPlaceholderText("기록에서 찾거나 질문할 내용 입력")
+        self.search.query.setPlaceholderText("제목 또는 AI에게 물어볼 내용")
+        self.search.query.setToolTip("Enter로 AI 질문, Alt+F로 기록 검색")
+        self.search.records_button.clicked.connect(self._search_records)
+        self.search.open_record_action.triggered.connect(self._open_linked_record)
         self.search.preferred_size_changed.connect(self._resize_search)
         self.search.search_requested.connect(self.rag.ask)
         self.back_button.clicked.connect(self.show_search)
         fit_window(self, self._search_size)
+
+    def _search_records(self) -> None:
+        """작은 창의 입력을 전체 기간·출처의 제목 검색에 넘기고 생성 모델은 호출하지 않는다."""
+        widget = self.management.search
+        keyword = self.search.query.text().strip()
+        if len(keyword) > widget.keyword.maxLength():
+            self.search.show_request_error(f"기록 검색어는 {widget.keyword.maxLength()}자까지 입력해 주세요.")
+            return
+        self.show_management(self.management.tabs.indexOf(widget))
+        widget.results.setCurrentIndex(0)
+        widget.process_name.clear()
+        widget.source.setCurrentIndex(0)
+        widget.period.setCurrentIndex(0)
+        widget.order.setCurrentIndex(0)
+        widget.keyword.setText(keyword)
+        widget.keyword.setFocus()
+        widget.search()
+
+    def _open_linked_record(self) -> None:
+        """근거의 명시적 작업 ID로 상세를 열고 재연결 시 최근 기록과 함께 닫는다."""
+        chunk = self.search.linked_evidence()
+        if chunk is None:
+            return
+        recent = self.management.recent
+        dialog = RecordDetailsDialog(recent.client.port, chunk.context_id,
+                                     "답변 근거의 출처 정보\n" + chunk_metadata(chunk), recent)
+        self.management.search_invalidated.connect(dialog.reject)
+        dialog.open()
 
     def _connection_check_started(self) -> None:
         """실제 건강 확인 요청을 시작할 때만 대기 상태를 표시한다."""

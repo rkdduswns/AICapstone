@@ -24,7 +24,8 @@ class SourceOptions(QFrame):
         toggle.toggled.connect(self.setVisible)
         layout = QHBoxLayout(self)
         self.file = QPushButton("파일 선택")
-        self.url = QPushButton("URL 등록")
+        self.url = QPushButton("브라우저 작업에 URL 등록")
+        self.url.setToolTip("Chrome·Edge에서 주소를 열고 현재 브라우저 작업에 연결합니다.")
         self.url.clicked.connect(self._open_registration)
         layout.addWidget(self.file)
         layout.addWidget(self.url)
@@ -35,7 +36,7 @@ class SourceOptions(QFrame):
         dialog = QInputDialog(self)
         dialog.setWindowTitle("URL 등록")
         dialog.setLabelText("입력한 주소는 기본 브라우저에서 열립니다. Chrome·Edge에서 강써치 확장의 "
-                            "‘현재 탭 URL 연결’을 누르면 현재 브라우저 작업에 등록됩니다. 선택한 과거 작업에는 연결되지 않습니다.")
+                            "‘현재 탭 URL 연결’을 누르면 현재 브라우저 작업에 등록됩니다.\n선택한 과거 작업에는 연결되지 않습니다. 본문은 확장에서 별도로 저장할 수 있습니다.")
         dialog.setOkButtonText("브라우저에서 계속")
         if not dialog.exec():
             return

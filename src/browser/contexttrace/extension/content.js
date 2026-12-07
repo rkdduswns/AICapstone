@@ -1,30 +1,54 @@
 (() => {
   "use strict";
 
-  // Never read form controls, editable elements, password fields, or input values.
-  const collectVisibleText = () => {
-    if (document.visibilityState !== "visible") return "";
-    const body = document.body;
-    if (!body) return "";
-    const clone = body.cloneNode(true);
-    clone.querySelectorAll(
-      "script, style, noscript, input, textarea, select, button, " +
-      "[contenteditable='true'], [role='textbox'], [autocomplete='current-password'], " +
-      "[type='password']"
-    ).forEach((element) => element.remove());
-    return (clone.innerText || clone.textContent || "").replace(/\s+/g, " ").trim().slice(0, 100000);
-  };
+  // 실제 문서의 렌더 상태를 기준으로 서식·입력·숨김 영역의 하위 노드를 통째로 건너뛴다.
+  function excluded(element) {
+    if (element.isContentEditable || element.matches("form,input,textarea,select,button,script,style,noscript,template,iframe," +
+        "[contenteditable],[role~='textbox' i],[hidden],[inert],[aria-hidden='true' i]")) return true;
+    const style = getComputedStyle(element);
+    return style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" ||
+      style.contentVisibility === "hidden" || Number(style.opacity) === 0;
+  }
 
-  const sendSnapshot = () => {
+  function collectVisibleText() {
+    if (document.visibilityState !== "visible" || document.designMode.toLowerCase() === "on" ||
+        !document.body || excluded(document.documentElement) || excluded(document.body)) return "";
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        return excluded(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+      }
+    });
+    const range = document.createRange();
+    const parts = [];
+    let length = 0;
+    for (let node = walker.nextNode(); node && length < 100000; node = walker.nextNode()) {
+      range.selectNodeContents(node);
+      if (!range.getClientRects().length) continue;
+      const text = node.nodeValue.replace(/\s+/g, " ").trim();
+      if (text) {
+        parts.push(text);
+        length += text.length + 1;
+      }
+    }
+    return parts.join(" ").slice(0, 100000).replace(/[\uD800-\uDBFF]$/u, "");
+  }
+
+  // 차단·시크릿·비활성 창은 페이지 제목과 본문을 읽기 전에 중단한다.
+  async function sendSnapshot() {
+    if (chrome.extension.inIncognitoContext || document.visibilityState !== "visible") return;
+    const url = location.href;
+    const recordId = await chrome.runtime.sendMessage({type: "can_capture"});
+    if (!recordId || location.href !== url) return;
     const text = collectVisibleText();
     if (!text) return;
-    chrome.runtime.sendMessage({
-      type: "capture_page",
-      url: location.href,
+    await chrome.runtime.sendMessage({
+      type: "capture_page", recordId, url,
       page_title: document.title || "Untitled page",
       content_text: text
     });
-  };
+  }
 
-  sendSnapshot();
+  // 확장이 갱신되었거나 검증 채널이 닫힌 문서는 전송을 중단한다.
+  sendSnapshot().catch(() => {});
 })();

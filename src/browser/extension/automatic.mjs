@@ -1,4 +1,4 @@
-import {capturePage} from "./capture.mjs";
+import {CaptureError, capturePage} from "./capture.mjs";
 
 /** 기존 사이트 허용은 URL·제목에만 적용하고, 본문은 별도로 허용한 사이트에서만 읽는다. */
 export async function linkActiveSource(api, browser, fetcher = fetch) {
@@ -10,7 +10,10 @@ export async function linkActiveSource(api, browser, fetcher = fetch) {
     const url = new URL(tab.url);
     if (!["https:", "http:"].includes(url.protocol)) return;
     const {autoSites = [], bodySites = []} = await api.storage.local.get(["autoSites", "bodySites"]);
-    if (!autoSites.includes(url.origin) || !await api.permissions.contains({origins: [url.protocol + "//" + url.hostname + "/*"]})) return;
+    if (!autoSites.includes(url.origin)) return;
+    if (!await api.permissions.contains({origins: [url.protocol + "//" + url.hostname + "/*"]})) {
+      throw new CaptureError("브라우저에서 사이트 권한이 해제되었습니다. 이 사이트 자동 연결을 다시 켜 주세요.");
+    }
     return {tab, includeBody: bodySites.includes(url.origin)};
   }
   const first = await active();
@@ -22,5 +25,5 @@ export async function linkActiveSource(api, browser, fetcher = fetch) {
     if (current?.tab.id === first.tab.id && current.tab.url === first.tab.url
         && current.includeBody === first.includeBody) return current.tab;
   }
-  await capturePage(api, settings, fetcher, browser, {includeBody: first.includeBody, activeTab});
+  return capturePage(api, settings, fetcher, browser, {includeBody: first.includeBody, activeTab});
 }

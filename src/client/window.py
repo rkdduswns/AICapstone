@@ -105,6 +105,7 @@ class MainWindow(QWidget):
         self.tabs.addTab(self.search, "검색")
         self.tabs.addTab(self.current_activity_tab, "현재 작업·연결")
         self.tabs.addTab(self.privacy, "개인정보 설정")
+        self.privacy.search_rules_changed.connect(self._invalidate_search)
         self.history.records_changed.connect(self._records_changed)
         self.history.original.changed.connect(lambda *_: self._records_changed())
         self.recent.original.changed.connect(self.history.original_changed)
@@ -135,7 +136,7 @@ class MainWindow(QWidget):
         history = None
         if view is self.history.activities:
             view.setCurrentRow(row)
-            history = view.item(row).data(Qt.ItemDataRole.UserRole + 2)
+            history = self.history.record_info(view.item(row))
             name = history.get("process_name") or next(
                 (record.process_name for record in self.recent.records if record.id == str(history["id"])), None
             )
@@ -143,7 +144,8 @@ class MainWindow(QWidget):
             view.selectRow(row)
             if view is self.semantic.table:
                 rank = view.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                name = self.semantic._chunks[rank].source.process_name
+                # 구형 의미 검색 응답은 실행 파일명을 제공하지 않을 수 있다.
+                name = getattr(self.semantic._chunks[rank].source, "process_name", None)
             else:
                 records = self.recent.records if view is self.recent.table else self.search.records
                 name = records[row].process_name
@@ -228,7 +230,7 @@ class MainWindow(QWidget):
         self._invalidate_search()
 
     def _invalidate_search(self):
-        """원본이 교체되면 이전 출처를 가리키는 검색 요청을 취소한다."""
+        """원본이나 차단 규칙이 바뀌면 이전 검색 결과와 답변 요청을 폐기한다."""
         self.search.set_connected(self.recent.connected)
         self.search_invalidated.emit()
 

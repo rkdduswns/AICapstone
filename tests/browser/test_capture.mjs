@@ -3,6 +3,33 @@ import assert from "node:assert/strict";
 import {runInNewContext} from "node:vm";
 import {capturePage} from "../../src/browser/extension/capture.mjs";
 
+/** 브라우저의 필터가 거부한 하위 트리는 탐색하지 않는 작은 가상 DOM이다. */
+function pageContext(state, title) {
+  const root = {matches: () => false};
+  const elements = state.sections || [{text: state.pageText}];
+  const nodeFilter = {SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3};
+  return {
+    Node: {TEXT_NODE: 3}, NodeFilter: nodeFilter, getComputedStyle: el => el.style || {},
+    document: {
+      title, visibilityState: "visible", designMode: state.designMode || "off", querySelector: () => root,
+      createTreeWalker(_root, _flags, filter) {
+        const nodes = [];
+        for (const section of elements) {
+          const el = {style: section.style, matches: selector => Boolean(section.selector && selector.includes(section.selector))};
+          if (filter.acceptNode(el) === nodeFilter.FILTER_REJECT) continue;
+          const node = {nodeType: 3, parentElement: el, data: section.text, rendered: section.rendered !== false};
+          if (filter.acceptNode(node) === nodeFilter.FILTER_ACCEPT) nodes.push(node);
+        }
+        return {nextNode: () => nodes.shift()};
+      },
+      createRange() {
+        let selected;
+        return {selectNodeContents: node => { selected = node; }, getClientRects: () => selected.rendered ? [{}] : []};
+      },
+    },
+  };
+}
+
 /** 개인 데이터 없이 브라우저 API와 네트워크 경계만 가상화한다. */
 function fixture() {
   const calls = [];
@@ -17,7 +44,7 @@ function fixture() {
       const result = runInNewContext(`(${func})(...args)`, {
         args,
         location: {href: tab.url},
-        document: {title: tab.title, querySelector: () => ({innerText: state.pageText})},
+        ...pageContext(state, tab.title),
       });
       return [{result}];
     }},
@@ -52,6 +79,23 @@ test("명시적 작업 ID로 출처와 본문을 고정된 loopback에 보낸다
   assert.ok(f.calls.every(call => call.url.startsWith("http://127.0.0.1:8765/")));
   assert.ok(f.calls.every(call => call.options.redirect === "error"));
 });
+test("편집·입력·숨김 영역을 본문과 함께 보내지 않는다", async () => {
+  const f = fixture();
+  f.state.sections = [
+    {text: "읽기 본문"}, {selector: "[contenteditable]", text: "편집 중"},
+    {selector: "[role~='textbox' i]", text: "작성 중"}, {selector: "textarea", text: "입력값"},
+    {style: {display: "none"}, text: "숨은 내용"}, {rendered: false, text: "접힌 내용"},
+    {text: "다음 문장"},
+  ];
+  await capturePage(f.api, settings, f.fetcher);
+  assert.equal(JSON.parse(f.calls[2].options.body).content_text, "읽기 본문 다음 문장");
+
+  f.state.designMode = "on";
+  const result = await capturePage(f.api, settings, f.fetcher);
+  assert.equal(result.hasText, false);
+  assert.equal(f.calls.filter(call => call.url.endsWith("/browser/content")).length, 1);
+});
+
 test("본문이 한도에 맞으면 전체로 전송한다", async () => {
   const f = fixture(); f.state.pageText = "가".repeat(100000);
   assert.equal((await capturePage(f.api, settings, f.fetcher)).truncated, false);
@@ -127,7 +171,7 @@ test("자동 연결은 허용 사이트의 포그라운드 제목·주소만 저
   f.api.windows = {getLastFocused: async () => ({id: 1, focused})};
   f.api.storage = {local: {get: async () => ({autoSites:["https://example.test"], ...settings})}};
   f.api.permissions = {contains: async () => allowed};
-  await linkActiveSource(f.api, "chrome", f.fetcher);
+  await assert.rejects(linkActiveSource(f.api, "chrome", f.fetcher), /사이트 권한/);
   allowed = true; focused = false;
   await linkActiveSource(f.api, "chrome", f.fetcher);
   assert.equal(f.calls.length, 0);

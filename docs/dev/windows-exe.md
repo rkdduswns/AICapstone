@@ -26,7 +26,7 @@ Backend는 현재 작업을 수집하고 `127.0.0.1:8765`에서만 응답한다.
 개발용 빌드에는 코드 서명이 없다.
 
 브라우저 출처 연결을 쓰려면 `browser-extension` 폴더를 Chrome/Edge에서 압축해제 확장으로 로드한다.
-Backend 토큰은 같은 PowerShell에서 설정하고 실행한다. `GANGSEARCH_BROWSER_TOKEN`이 없으면 구형 `CONTEXTTRACE_BROWSER_TOKEN`을 읽으며, 새 변수가 빈 값이면 구형 값으로 되돌리지 않는다. 설정값은 사용자가 확장 설정에 복사한다.
+Backend 토큰은 같은 PowerShell에서 설정하고 실행한다. `GANGSEARCH_BROWSER_TOKEN`이 없으면 구형 `CONTEXTTRACE_BROWSER_TOKEN`을 읽으며, 새 변수가 빈 값이면 구형 값으로 되돌리지 않는다. 설정값은 사용자가 확장 설정에 복사한다. 이미 트레이에서 실행 중이면 종료 후 같은 PowerShell에서 Client를 실행한다. 별도로 실행한 Backend를 재사용할 때는 그 Backend가 시작할 때 받은 토큰을 사용한다.
 
 ```powershell
 $env:GANGSEARCH_BROWSER_TOKEN = [guid]::NewGuid().ToString("N")

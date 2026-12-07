@@ -3,7 +3,9 @@
 | 구현 | 수집 시점과 인증 | 배포 |
 |---|---|---|
 | [강써치 페이지 연결](../../src/browser/extension) | 허용한 사이트의 현재 페이지 주소·제목을 자동 연결한다. 본문은 사이트별로 추가 허용하거나 수동으로 연결한다. 팝업의 **연결 토큰**을 사용한다. | Windows ZIP의 `browser-extension`. [설치 및 사용](history-source-linking.md) |
-| [ContextTrace](../../src/browser/contexttrace) | 활성 HTTP(S) 페이지를 로드할 때 출처·본문을 전송한다. Chrome이 로컬 Native Messaging 호스트에 토큰을 요청한다. | 소스 전용. Windows ZIP에 포함하지 않는다. |
+| [ContextTrace](../../src/browser/contexttrace) | 현재 Chrome 작업과 활성 탭을 확인하고, 페이지 로드 시 읽기용 텍스트를 독립 출처로 전송한다. Chrome이 로컬 Native Messaging 호스트에 토큰을 요청한다. | 소스 전용. Windows ZIP에 포함하지 않는다. |
+
+소스 전용 확장은 DOM을 읽기 전과 서버 전송 직전에 모두 현재 작업을 확인한다. 작업 ID를 제공하지 않는 Backend에서는 수집을 건너뛴다. 서버의 독립 출처 저장 시점에 적용할 차단 검사는 [서버 개발 인계](pr33-backend-handoff.md)를 따른다.
 
 두 확장의 권한과 수집 시점이 다르므로 같은 확장의 두 설치 단계로 취급하지 않는다.
 확장과 네이티브 호스트는 실행 중에도 필요한 프로그램이므로 `src/browser/`에 두고,

@@ -138,7 +138,7 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
     assert shell.findChildren(MainWindow) == [management]
 
     chunk = DocumentChunk(
-        "fixture-chunk", "fixture-record", 0, "가상 출처의 관련 본문",
+        "fixture-chunk", "7", 0, "가상 출처의 관련 본문",
         SourceMetadata(
             "web", "가상 앱", "chrome.exe", "가상 창",
             "2026-11-08T09:00:00+09:00", "2026-11-08T09:02:00+09:00",
@@ -147,7 +147,7 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
         ),
     )
     response = CompactAnswer("answer", "가상 요약", "가상 전체 답변", (
-        chunk, replace(chunk, id="fixture-second-chunk", chunk_index=1, text="두 번째 가상 본문" * 10),
+        chunk, replace(chunk, id="fixture-second-chunk", context_id=None, chunk_index=1, text="두 번째 가상 본문" * 10),
     ))
     # 화면 상태 보존만 검증하기 위한 명시적 테스트 응답을 주입한다.
     search.search_requested.disconnect()
@@ -155,6 +155,10 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
     search.query.setText(QUERY)
     search.submit()
     search.detail_button.click()
+    search.evidence_picker.setCurrentIndex(search.evidence_picker.findData(1))
+    assert not search.open_record_action.isEnabled()
+    search.evidence_picker.setCurrentIndex(search.evidence_picker.findData(0))
+    assert search.open_record_action.isEnabled()
     search.evidence_content_action.trigger()
     search.evidence_order_actions["longest"].trigger()
     search.source_details_action.trigger()
@@ -196,6 +200,39 @@ def test_normal_query_calls_actual_answer_client_without_example_answer(shell, m
     assert search.detail_text.toPlainText() == ""
     assert search.evidence_picker.count() == 0
     assert "준비 중" not in search.status.text()
+
+
+def test_compact_record_lookup_uses_metadata_without_model(shell, monkeypatch):
+    """작은 창의 기록 검색은 이전 관리 필터를 제거하고 모델 없이 같은 입력을 전송한다."""
+    widget = shell.management.search
+    widget.set_connected(True)
+    widget.process_name.setText("fixture.exe")
+    widget.results.setCurrentWidget(widget.semantic)
+    requests = []
+    monkeypatch.setattr(widget.client, "search", requests.append)
+    monkeypatch.setattr(widget.semantic.client, "search", lambda _: pytest.fail("Unexpected semantic search"))
+    monkeypatch.setattr(shell.rag, "post", lambda *_: pytest.fail("Unexpected answer request"))
+    shell.search.query.setText(QUERY)
+    shell.search.records_button.click()
+    assert shell.management.tabs.currentWidget() is widget
+    assert widget.results.currentIndex() == 0
+    assert len(requests) == 1 and requests[0].keyword == QUERY and not requests[0].process_name
+
+
+def test_new_program_block_discards_pending_answer(shell, monkeypatch):
+    """동일한 상태 반복 조회는 질문을 유지하고 새로 확인한 차단 규칙만 기존 근거를 무효화한다."""
+    privacy = shell.management.privacy.client
+    monkeypatch.setattr(shell.rag, "post", lambda *_: None)
+    privacy.state_received.emit(privacy_state(), "read")
+    shell.search.query.setText(QUERY)
+    shell.search.submit()
+    request_id = shell.search._pending_id
+    assert request_id is not None
+    privacy.state_received.emit(privacy_state(), "read")
+    assert shell.search._pending_id == request_id
+    privacy.state_received.emit(privacy_state("blocked_program"), "read")
+    assert shell.search._pending_id is None
+    assert shell.search.query.text() == QUERY
 
 
 def test_connection_badge_tracks_health_only(shell, status_clients):

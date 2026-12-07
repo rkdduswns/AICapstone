@@ -95,7 +95,7 @@ class SearchWidget(QWidget):
         self.applied = self._label("마지막 활성 시각 기준 · 최대 20건 · 적용된 검색 조건 없음")
         result_layout.addWidget(self.applied)
         self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["제목", "출처", "프로그램", "마지막 활성"])
+        self.table.setHorizontalHeaderLabels(["제목", "출처", "프로그램", "마지막 활성·수집"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -239,12 +239,16 @@ class SearchWidget(QWidget):
     @staticmethod
     def _source(record: ContextRecord) -> tuple[str, str]:
         """서버가 준 출처만 표시하며 창 제목에서 URL이나 파일 경로를 추정하지 않는다."""
-        if record.browser is not None:
-            page = record.browser
-            return page.page_title or record.window_title or "(제목 없음)", page.url or "(URL 없음)"
-        if record.document is not None:
-            return record.window_title or "(제목 없음)", record.document.file_path
-        return record.window_title or "(제목 없음)", "일반 작업 / 출처 미제공"
+        title = record.window_title or "(제목 없음)"
+        sources = []
+        if record.original_file_path:
+            sources.append(f"원본 파일 · {record.original_file_path}")
+        if record.document and record.document.file_path != record.original_file_path:
+            sources.append(f"{record.document.file_type.upper()} · {record.document.file_path}")
+        if record.browser:
+            title = record.browser.page_title or title
+            sources.append(f"웹 · {record.browser.url or '(URL 없음)'}")
+        return title, "\n".join(sources) or "연결 자료 미제공"
 
     def _show_results(self, results: SearchResults) -> None:
         """서버가 확인한 조건을 표시하고 결과 순서를 그대로 유지한다."""
@@ -252,11 +256,11 @@ class SearchWidget(QWidget):
         self.table.setRowCount(len(self.records))
         for row, record in enumerate(self.records):
             title, source = self._source(record)
-            values = (title, source, record.application,
+            values = (title, source.replace("\n", "  /  "), record.application,
                       format_timestamp(record.last_active_at))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setToolTip(value)
+                item.setToolTip(source if column == 1 else value)
                 self.table.setItem(row, column, item)
         query = results.request
         period = ("전체 기간" if query.active_from is None else
@@ -282,15 +286,18 @@ class SearchWidget(QWidget):
             return
         record = self.records[row]
         title, source = self._source(record)
-        kind = ("웹" if record.browser else record.document.file_type.upper()
-                if record.document else "일반 작업")
+        # 구형 검색 응답의 web-ID는 웹 출처 번호이며 시각 역시 수집 시각이다.
+        if record.browser and record.id.startswith("web-") and record.id[4:].isdecimal():
+            timing = f"수집 시각: {format_timestamp(record.last_active_at)}"
+            identifier = f"웹 출처 ID: {record.id}"
+        else:
+            timing = (f"열람 시작: {format_timestamp(record.started_at)}\n"
+                      f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
+                      f"활성 시간: {format_duration(record.active_duration_ms)}")
+            identifier = f"기록 ID: {record.id}"
         self.detail.setPlainText(
-            f"제목: {title}\n출처 ({kind}): {source}\n"
-            f"프로그램: {record.application} · {record.process_name}\n"
-            f"열람 시작: {format_timestamp(record.started_at)}\n"
-            f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
-            f"활성 시간: {format_duration(record.active_duration_ms)}\n"
-            f"창 제목: {record.window_title or '(제목 없음)'}\n기록 ID: {record.id}")
+            f"제목: {title}\n{source}\n프로그램: {record.application} · {record.process_name}\n"
+            f"{timing}\n창 제목: {record.window_title or '(제목 없음)'}\n{identifier}")
 
     def _show_error(self, message: str) -> None:
         """실패한 검색의 이전 결과를 지우고 같은 입력으로 수동 재검색을 허용한다."""

@@ -54,6 +54,7 @@ class DocumentsClient(JsonRequest):
         super().__init__(port, parent)
         self.operation = "list"
         self.expected_record_id: str | None = None
+        self.expected_original_path: str | None = None
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
@@ -117,6 +118,7 @@ class DocumentsClient(JsonRequest):
                              QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
         self.operation = "upload"
         self.expected_record_id = record_id
+        self.expected_original_path = source_path if replace_original else None
         self.auto_path = source_path if auto_link else None
         self.timed_out = False
         self.reply = self.manager.post(request, multipart)
@@ -134,6 +136,11 @@ class DocumentsClient(JsonRequest):
             data = body.get("data")
             if self.operation == "upload":
                 result = read_imported_document(data)
+                # 구형 서버의 문서 저장 성공만으로 선택한 작업의 원본까지 교체됐다고 표시하지 않는다.
+                if self.expected_original_path is not None and (
+                    result.record_id != self.expected_record_id or result.file_path != self.expected_original_path
+                ):
+                    raise ValueError("Original file replacement was not confirmed")
                 if ("context_id" in data or "activity_record_id" in data) and result.record_id != self.expected_record_id and not (
                     getattr(self, "auto_path", None) and result.file_path == self.auto_path
                 ):

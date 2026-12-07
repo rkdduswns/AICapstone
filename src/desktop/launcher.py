@@ -80,6 +80,7 @@ class BackendSupervisor(QObject):
         window.management.check = self._request_check
         window.management.button.clicked.disconnect(self._original_check)
         window.management.button.clicked.connect(self._request_check)
+        window.management.backend.connection_changed.connect(self._connection_changed)
 
     @property
     def owns_backend(self) -> bool:
@@ -104,6 +105,10 @@ class BackendSupervisor(QObject):
             return
         self._locked = True
         self.activation.listen(self.socket_name)
+        self._probe_port()
+
+    def _probe_port(self) -> None:
+        """처음 시작할 때와 재연결할 때 모두 포트의 현재 소유 관계부터 다시 확인한다."""
         self.state = "probing"
         self._show_status("서버 확인 중", "실행 중인 서버가 있는지 확인하고 있습니다.", busy=True)
         self.probe.get("/health")
@@ -117,15 +122,30 @@ class BackendSupervisor(QObject):
         self.window.restore_window()
 
     def _request_check(self, _checked: bool = False) -> None:
-        """시작·실패 중 수동 연결이 명시한 DB나 서버 소유 검증을 건너뛰지 못하게 한다."""
-        if self.state == "ready_external":
+        """재시도도 단일 실행 잠금과 지정 DB·소유 서버 검증을 그대로 거친다."""
+        if self.state == "failed":
+            if self.process is not None and self.process.poll() is None:
+                self._show_status("서버 종료 대기", "이전 서버가 종료된 뒤 연결 확인을 눌러 주세요.", busy=False)
+            elif self._locked:
+                self.process = None
+                self._probe_port()
+            else:
+                self.state = "new"
+                self.start()
+        elif self.state == "ready_external":
             self._original_check()
         elif self.state == "ready_owned":
             if (self.process is not None and self.process.poll() is None
                     and self.control is not None and self.control.is_ready()):
                 self._original_check()
             else:
-                self._fail("서버가 종료되었습니다. 강써치를 다시 실행해 주세요.")
+                self._fail("서버가 종료되었습니다. 연결 확인을 눌러 다시 시작해 주세요.")
+
+    def _connection_changed(self, connected: bool) -> None:
+        """재사용하던 외부 서버와 연결이 끊기면 다음 확인 때 포트를 다시 조사한다."""
+        if not connected and self.state == "ready_external":
+            self.state = "failed"
+            self.window.management.button.setEnabled(True)
 
     def _health_received(self, payload: bytes) -> None:
         """같은 API의 엄격한 식별 검증을 사용하고 준비 신호가 없는 worker는 신뢰하지 않는다."""
@@ -139,7 +159,7 @@ class BackendSupervisor(QObject):
         if self.state == "probing":
             if self.db_path is not None:
                 self._fail("이 포트에 이미 서버가 실행 중입니다. 지정한 데이터 경로를 사용하려면 "
-                           "기존 서버를 종료하거나 다른 포트로 다시 실행해 주세요.")
+                           "기존 서버를 종료한 뒤 연결 확인을 눌러 주세요.")
                 return
             self._ready(owned=False)
         elif (self.process is not None and self.process.poll() is None
@@ -155,7 +175,7 @@ class BackendSupervisor(QObject):
                 self._spawn()
             else:
                 self._fail("연결 포트의 응답을 확인하지 못했습니다. 이미 실행 중인 프로그램과 "
-                           "포트 설정을 확인한 뒤 강써치를 다시 실행해 주세요.")
+                           "포트 설정을 확인한 뒤 연결 확인을 눌러 주세요.")
         elif self.state == "starting" and reason not in {"network", "timeout"}:
             self._fail("시작한 서버의 응답이 맞지 않습니다. 포트와 설치 파일을 확인해 주세요.")
 
@@ -174,7 +194,7 @@ class BackendSupervisor(QObject):
                 env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, RuntimeError):
-            self._fail("서버를 시작하지 못했습니다. 설치 파일과 실행 권한을 확인한 뒤 다시 실행해 주세요.")
+            self._fail("서버를 시작하지 못했습니다. 설치 파일과 실행 권한을 확인한 뒤 연결 확인을 눌러 주세요.")
             return
         self.state = "starting"
         self._deadline = time.monotonic() + 60.0
@@ -188,15 +208,15 @@ class BackendSupervisor(QObject):
         return_code = self.process.poll()
         if return_code is not None:
             message = ("연결 포트를 다른 프로그램이 사용 중입니다. 포트 설정을 확인해 주세요."
-                       if return_code == 2 else "서버가 종료되었습니다. 강써치를 다시 실행해 주세요.")
+                       if return_code == 2 else "서버가 종료되었습니다. 연결 확인을 눌러 다시 시작해 주세요.")
             self._fail(message)
         elif self.state == "starting":
             if time.monotonic() >= self._deadline:
-                self._fail("서버 시작 시간이 초과되었습니다. 강써치를 다시 실행해 주세요.")
+                self._fail("서버 시작 시간이 초과되었습니다. 연결 확인을 눌러 다시 시도해 주세요.")
             elif self.control.is_ready() and self.probe.reply is None:
                 self.probe.get("/health")
         elif not self.control.is_ready():
-            self._fail("서버가 중지되었습니다. 강써치를 다시 실행해 주세요.")
+            self._fail("서버가 중지되었습니다. 연결 확인을 눌러 다시 시작해 주세요.")
 
     def _ready(self, *, owned: bool) -> None:
         """검증된 준비 상태에서만 기존 Client 연결 흐름과 현재 작업·보호 조회를 시작한다."""
@@ -204,6 +224,8 @@ class BackendSupervisor(QObject):
         self.probe.close()
         if not owned:
             self.poll_timer.stop()
+        self.window.search.connection_button.setToolTip(
+            "Backend 연결 상태입니다. 검색·답변 모델의 준비 상태는 각 요청에서 확인합니다.")
         self.window.management.button.setEnabled(True)
         self._original_check()
 
@@ -216,16 +238,20 @@ class BackendSupervisor(QObject):
 
     def _fail(self, message: str) -> None:
         """실패는 한 번만 표시하고 이전 연결·기록 가능 상태와 소유 worker를 함께 무효화한다."""
-        if self.state in {"failed", "stopped"}:
+        if self.state in {"cleaning_up", "failed", "stopped"}:
             return
-        self.state = "failed"
+        self.state = "cleaning_up"
         self.poll_timer.stop()
         self.probe.close()
         self._close_client_connections()
+        if self.state == "stopped":
+            return
         self._stop_owned()
+        self.state = "failed"
         # 기존 진단도 실패 JSON을 기록하도록 동일한 연결 실패 신호를 전달한다.
         self.window.management.backend.connection_changed.emit(False)
-        self._show_status("서버 시작 실패", message, busy=True)
+        if self.state == "failed":
+            self._show_status("서버 연결 실패", message, busy=False)
 
     def _stop_owned(self) -> None:
         """자신이 시작한 프로세스에 정상 종료를 먼저 요청하고 응답하지 않을 때만 정리한다."""

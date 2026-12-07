@@ -225,7 +225,7 @@ def test_local_date_range_respects_dst_in_isolated_process():
     (("data", "records"), [asdict(RECORDS[0])] * 2),
     (("data", "records"), [asdict(item) for item in reversed(RECORDS)]),
     (("data", "records", 0, "window_title"), None),
-    (("data", "records", 0, "document"), asdict(LocalDocument(r"C:\fake.pdf", "pdf"))),
+    (("data", "records", 0, "document"), {"file_path": r"C:\fake.pdf", "file_type": "zip"}),
 ])
 def test_invalid_search_response(path, value):
     """확인되지 않은 조건·중복/잘못된 기록·정렬·출처 오류를 정상 결과로 표시하지 않는다."""
@@ -245,6 +245,28 @@ def test_required_result_fields(field):
     del body["data"][field]
     with pytest.raises(ValueError):
         read_search_results(json.dumps(body).encode(), SearchRequest())
+
+
+def test_search_displays_all_returned_sources_and_source_only_time(window):
+    """한 작업의 원본·문서·URL과 독립 웹 출처 행의 수집 시각을 구분한다."""
+    body = deepcopy(GOOD)
+    record = body["data"]["records"][0]
+    record["id"] = "7"
+    record["original_file_path"] = r"C:\original.pdf"
+    record["document"] = asdict(LocalDocument(r"C:\stored.pdf", "pdf"))
+    widget = window.search
+    widget._show_results(read_search_results(json.dumps(body).encode(), SearchRequest()))
+    detail = widget.detail.toPlainText()
+    for source in (record["original_file_path"], record["document"]["file_path"], record["browser"]["url"]):
+        assert source in detail
+    assert detail.index(record["original_file_path"]) < detail.index(record["browser"]["url"])
+    assert "기록 ID: 7" in detail
+    record["id"] = "web-19"
+    record["original_file_path"] = record["document"] = None
+    widget._show_results(read_search_results(json.dumps(body).encode(), SearchRequest()))
+    widget._show_selection()
+    assert "수집 시각:" in widget.detail.toPlainText()
+    assert "열람 시작:" not in widget.detail.toPlainText()
 
 
 def test_result_order_limit_and_legacy_origin_fields():
