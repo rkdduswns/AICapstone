@@ -218,21 +218,25 @@ def test_history_reselecting_file_updates_the_same_record(app, window, live_back
     history = window.history
     window.tabs.setCurrentWidget(history)
     history.refresh()
-    wait_for(app, lambda: history.activities.currentItem() is not None)
-    item = history.activities.currentItem()
-    record_id = item.data(Qt.ItemDataRole.UserRole)
+    # 새 목록이 도착하면 기존 QListWidgetItem이 삭제된다. 비동기 경계를 넘길 값은 ID뿐이다.
+    wait_for(app, lambda: history.list_client.reply is None and history.activities.currentItem() is not None)
+    record_id = history.activities.currentItem().data(Qt.ItemDataRole.UserRole)
     history.options.click()
     assert history.file_button.isVisible()
-    changed = []
+    changed, failures = [], []
+    history.original.failed.connect(failures.append)
     history.original.changed.connect(lambda rid, path: changed.append((rid, path)))
     for text in ("이전 본문", "수정한 가상 <b>본문</b>"):
         source_path = pick_docx(history.original, "수정할 문서.docx", text)
         changed.clear()
         history.file_button.click()
-        wait_for(app, lambda: bool(changed))
+        wait_for(app, lambda: bool(changed or failures))
+        assert not failures
         assert changed == [(record_id, source_path)]
         assert live_backend[2].get_record_document(record_id).extracted_text == text
     assert len(live_backend[2].get_recent_document_records()) == 1
+    item = history.activities.currentItem()
+    assert item.data(Qt.ItemDataRole.UserRole) == record_id
     history.activities.itemDoubleClicked.emit(item)
     dialog = history.findChild(RecordDetailsDialog)
     assert dialog.record_id == str(record_id)

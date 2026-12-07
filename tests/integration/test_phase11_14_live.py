@@ -13,7 +13,7 @@ import httpx
 import pytest
 import uvicorn
 from docx import Document
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from backend.activity_store import ActivityStore
 from backend.activity_tracker import ActivityTracker
@@ -108,8 +108,8 @@ def runtime(tmp_path):
         window = ApplicationWindow(port)
         window.show()
         window.management.check()
-        wait_for(app, lambda: window.management.documents.connected)
         try:
+            wait_for(app, lambda: window.management.recent.connected)
             yield app, window, store, record_id, port, state
         finally:
             state.release.set()
@@ -124,22 +124,29 @@ def runtime(tmp_path):
 
 
 def upload(app, window, record_id, tmp_path):
-    """선택 작업과 Windows 경로는 UI로 전달하고 실제 DOCX 바이트를 업로드한다."""
-    documents = window.management.documents
-    window.show_management(window.management.tabs.indexOf(window.management.recent))
-    wait_for(app, lambda: bool(window.management.recent.records))
-    index = next(i for i, row in enumerate(window.management.recent.records) if row.id == str(record_id))
-    window.management.recent.table.selectRow(index)
-    window.management.recent.attach_button.click()
-    wait_for(app, lambda: documents.loaded and not documents.busy)
+    """최근 기록의 파일 선택에서 실제 DOCX를 지정하고 같은 ID로 갱신될 때까지 기다린다."""
+    recent = window.management.recent
+    window.show_management(window.management.tabs.indexOf(recent))
+    wait_for(app, lambda: bool(recent.records))
+    index = next(i for i, row in enumerate(recent.records) if row.id == str(record_id))
+    recent.table.selectRow(index)
     file = tmp_path / "통합 자료.docx"
     doc = Document()
     doc.add_paragraph("가상 검색 통합 자료입니다. 검색과 근거 출처를 확인합니다.")
     doc.save(file)
     source_path = str(file.resolve()) if sys.platform == "win32" else r"C:\검증 자료\통합 자료.docx"
-    documents.upload(str(file), source_path=source_path)
-    wait_for(app, lambda: bool(documents.rows) and not documents.busy)
-    assert documents.rows[0].record_id == str(record_id)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (str(file), ""))
+        if sys.platform != "win32":
+            # QFile은 실제 임시 파일을 읽고 로컬 경로 메타데이터만 Windows 형식으로 보낸다.
+            send = recent.original.documents.upload
+            patch.setattr(recent.original.documents, "upload",
+                          lambda path, rid, **kwargs: send(path, rid, source_path=source_path, **kwargs))
+        recent.manual_button.click()
+        assert recent.attach_button.isVisible() and recent.attach_button.isEnabled()
+        recent.attach_button.click()
+        wait_for(app, lambda: any(row.id == str(record_id) and row.original_file_path == source_path
+                                  for row in recent.records))
     window.show_search()
     return source_path
 
@@ -155,9 +162,9 @@ def test_real_upload_condition_semantic_rag_and_provenance(runtime, tmp_path):
     wait_for(app, lambda: bool(search.records))
     assert search.records[0].id == str(record_id)
     semantic = window.management.semantic
-    window.show_management(window.management.tabs.indexOf(semantic))
-    semantic.query.setText("출처 확인 방법")
-    semantic.button.click()
+    # 같은 검색어로 본문 탭을 열었을 때만 의미 검색을 시작한다.
+    assert not semantic._chunks
+    search.results.setCurrentWidget(semantic)
     wait_for(app, lambda: bool(semantic._chunks))
     assert semantic._chunks[0].context_id == str(record_id)
     window.show_search()
@@ -215,21 +222,21 @@ def test_cancelled_model_request_does_not_block_status_or_replace_new_query(runt
     assert window.search.detail_text.toPlainText() == ""
 
 
-def test_sessions_display_actual_materials_and_confirm_before_delete(runtime, tmp_path, monkeypatch):
-    """세션 조회·취소·실제 삭제 후 검색 색인/목록 정리를 UI에서 확인한다."""
+def test_history_displays_actual_materials_and_confirms_before_delete(runtime, tmp_path, monkeypatch):
+    """개별 작업의 연결 자료 조회·취소·실제 삭제 후 검색 색인/목록 정리를 UI에서 확인한다."""
     app, window, store, record_id, _, _ = runtime
     upload(app, window, record_id, tmp_path)
-    sessions = window.management.sessions
-    window.show_management(window.management.tabs.indexOf(sessions))
-    wait_for(app, lambda: sessions.activities.count() == 1)
-    assert "통합 자료.docx" in sessions.materials.toPlainText()
-    sessions.activities.setCurrentRow(0)
+    history = window.management.history
+    window.show_management(window.management.tabs.indexOf(history))
+    wait_for(app, lambda: history.activities.count() == 1)
+    history.activities.setCurrentRow(0)
+    wait_for(app, lambda: "문서 · 통합 자료.docx" in history.materials.toPlainText())
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.No)
-    sessions.delete_selected()
+    history.delete_button.click()
     assert store.get_record(record_id) is not None
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
-    sessions.delete_selected()
-    wait_for(app, lambda: store.get_record(record_id) is None and sessions.sessions.count() == 0)
+    history.delete_button.click()
+    wait_for(app, lambda: store.get_record(record_id) is None and history.activities.count() == 0)
     assert store.get_recent_document_records() == []
     with store._connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM search_chunks").fetchone()[0] == 0
@@ -237,8 +244,18 @@ def test_sessions_display_actual_materials_and_confirm_before_delete(runtime, tm
 
 def test_canonical_upload_separates_backend_copy_and_original(runtime, tmp_path):
     """표준 context_id 폼과 확장 원본 경로를 함께 전송해 실제 저장·삭제 경계를 확인한다."""
-    app, window, store, record_id, port, _ = runtime
-    original = upload(app, window, record_id, tmp_path)
+    _, _, _, record_id, port, _ = runtime
+    file = tmp_path / "통합 자료.docx"
+    doc = Document()
+    doc.add_paragraph("표준 업로드 보관본 확인")
+    doc.save(file)
+    original = str(file.resolve()) if sys.platform == "win32" else r"C:\검증 자료\통합 자료.docx"
+    # 데스크톱의 원본 교체와 별개인 기존 표준 업로드 API의 관리 복사본 계약도 보존한다.
+    with file.open("rb") as stream:
+        response = httpx.post(f"http://127.0.0.1:{port}/documents", trust_env=False,
+                              data={"context_id": str(record_id), "original_file_path": original},
+                              files={"file": (file.name, stream)}, headers={"X-ContextTrace-Client": "desktop"})
+    assert response.status_code == 201
     row = httpx.get(f"http://127.0.0.1:{port}/documents", trust_env=False).json()["data"]["documents"][0]
     assert row["context_id"] == record_id and row["original_file_path"] == original
     copy = Path(row["file_path"])

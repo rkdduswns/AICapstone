@@ -1,4 +1,4 @@
-"""세션·삭제·종료 API를 실제 OS 창 감지와 분리해 검증한다."""
+"""개별 작업과 구형 세션 호환, 삭제·종료 API를 OS 창 감지와 분리해 검증한다."""
 
 from datetime import datetime, timezone
 
@@ -44,12 +44,34 @@ def _save_activity(store, start, end, title="phase14.py"):
     )
 
 
-def test_session_routes_return_timeline_and_materials(tmp_path):
-    store = ActivityStore(tmp_path / "api.db")
-    record_id = _save_activity(
-        store,
-        "2026-11-19T09:00:00+00:00",
-        "2026-11-19T09:05:00+00:00",
+def test_timeline_and_archived_session_routes_after_reopening(tmp_path):
+    """저장해 둔 구형 세션만 조회하며 인접한 새 작업과 자료를 자동 합치지 않는다."""
+    db_path = tmp_path / "api.db"
+    store = ActivityStore(db_path)
+    start, end = "2026-11-19T09:00:00+00:00", "2026-11-19T09:05:00+00:00"
+    archived_id = _save_activity(store, start, end)
+    second_start = "2026-11-19T09:06:00+00:00"
+    session_end = "2026-11-19T09:07:00+00:00"
+    second_id = _save_activity(store, second_start, session_end)
+    # 이전 버전이 실제로 저장했던 관계를 구성한 뒤 최신 저장소로 다시 연다.
+    connection = store._connect()
+    try:
+        with connection:
+            session_id = connection.execute(
+                "INSERT INTO sessions(started_at, ended_at, created_at) VALUES (?, ?, ?)",
+                (start, session_end, start),
+            ).lastrowid
+            connection.execute(
+                "UPDATE activity_records SET session_id = ? WHERE id IN (?, ?)",
+                (session_id, archived_id, second_id),
+            )
+    finally:
+        connection.close()
+
+    store = ActivityStore(db_path)
+    new_id = _save_activity(store, "2026-11-19T09:08:00+00:00", "2026-11-19T09:10:00+00:00")
+    document = store.save_document_record(
+        tmp_path / "new.pdf", "새 자료", "2026-11-19T09:09:00+00:00", context_id=new_id,
     )
     app = create_app(
         activity_store=store,
@@ -60,17 +82,27 @@ def test_session_routes_return_timeline_and_materials(tmp_path):
         document_storage_dir=tmp_path / "documents",
     )
     with TestClient(app) as client:
-        sessions_response = client.get("/sessions")
-        assert sessions_response.status_code == 200
-        assert sessions_response.json()["data"]["sessions"][0]["activity_count"] == 1
+        timeline = client.get("/records/timeline").json()["data"]
+        assert [row["id"] for row in timeline["records"]] == [new_id, second_id, archived_id]
+        assert timeline["before"] is None
+        materials = client.get(f"/records/{new_id}/materials").json()["data"]
+        assert [item["id"] for item in materials["documents"]] == [document]
 
-        detail = client.get(f"/sessions/{store.get_recent_sessions()[0]['id']}")
-        assert detail.status_code == 200
-        assert detail.json()["data"]["activities"][0]["id"] == record_id
-        assert detail.json()["data"]["activities_pagination"] == {
-            "limit": 200, "offset": 0, "total": 1, "has_more": False
+        sessions = client.get("/sessions").json()["data"]["sessions"]
+        assert [(s["id"], s["activity_count"]) for s in sessions] == [(session_id, 2)]
+        detail = client.get(f"/sessions/{session_id}").json()["data"]
+        assert [row["id"] for row in detail["activities"]] == [archived_id, second_id]
+        assert detail["activities_pagination"] == {
+            "limit": 200, "offset": 0, "total": 2, "has_more": False
         }
-        assert detail.json()["data"]["materials"] == {"documents": [], "web_pages": []}
+        assert detail["materials"] == {"documents": [], "web_pages": []}
+        assert client.delete(f"/records/{archived_id}").status_code == 200
+        remaining = client.get(f"/sessions/{session_id}").json()["data"]["session"]
+        assert remaining["activity_count"] == 1
+        assert remaining["started_at"] == second_start
+        assert client.delete(f"/records/{second_id}").status_code == 200
+        assert client.get(f"/sessions/{session_id}").status_code == 404
+        assert client.get(f"/records/{new_id}/materials").json()["data"] == materials
         assert client.get("/sessions/99999").status_code == 404
         assert client.get("/sessions/0").status_code == 422
 
@@ -254,10 +286,7 @@ def test_search_endpoint_response_time_with_hundreds_of_records(tmp_path):
     assert elapsed < 2.0
 
     reopened = ActivityStore(tmp_path / "search-latency.db")
-    persisted_sessions = reopened.get_recent_sessions()
-    assert len(persisted_sessions) == 1
-    assert persisted_sessions[0]["activity_count"] == 300
-    assert len(reopened.get_session_records(persisted_sessions[0]["id"])) == 200
+    assert reopened.get_recent_sessions() == []
 
     restarted_app = create_app(
         activity_store=reopened,
@@ -268,12 +297,15 @@ def test_search_endpoint_response_time_with_hundreds_of_records(tmp_path):
         document_storage_dir=tmp_path / "documents",
     )
     with TestClient(restarted_app) as restarted_client:
-        page = restarted_client.get(
-            f"/sessions/{persisted_sessions[0]['id']}?limit=100&offset=200"
-        )
-        assert page.status_code == 200
-        assert len(page.json()["data"]["activities"]) == 100
-        assert page.json()["data"]["activities_pagination"]["has_more"] is False
+        first = restarted_client.get("/records/timeline").json()["data"]
+        assert len(first["records"]) == 200
+        assert first["before"] == first["records"][-1]["id"]
+        second = restarted_client.get("/records/timeline", params={"before": first["before"]}).json()["data"]
+        assert len(second["records"]) == 100
+        assert second["before"] is None
+        assert [row["window_title"] for row in first["records"] + second["records"]] == [
+            f"phase14 benchmark {index}.py" for index in reversed(range(300))
+        ]
 
 
 def test_app_default_tracker_uses_injected_store_and_privacy_policy(tmp_path):

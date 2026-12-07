@@ -6,7 +6,14 @@ from urllib.parse import quote
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QDesktopServices, QTextOption
-from PySide6.QtWidgets import QDialog, QMessageBox, QPlainTextEdit, QTabWidget, QTextBrowser, QVBoxLayout
+from PySide6.QtWidgets import (
+    QDialog,
+    QMessageBox,
+    QPlainTextEdit,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+)
 
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_client import DocumentContentClient

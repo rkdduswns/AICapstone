@@ -967,94 +967,20 @@ def _get_activity_session_id(store, record_id):
         connection.close()
 
 
-def test_activity_records_within_inactivity_gap_share_session(store):
-    """Window changes within the inactivity threshold stay in one session."""
+@pytest.mark.parametrize("second_start", ["09:34:00", "09:35:00", "09:36:00"])
+def test_new_activities_remain_independent_across_previous_threshold(store, second_start):
+    """이전 경계의 전후와 정확히 30분일 때 모두 개별 작업으로 저장한다."""
     first_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:00:00+00:00",
-        "2026-11-19T09:05:00+00:00",
-        "first.py",
+        store, "2026-11-19T09:00:00+00:00", "2026-11-19T09:05:00+00:00",
     )
     second_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:20:00+00:00",
-        "2026-11-19T09:25:00+00:00",
-        "second.py",
+        store, f"2026-11-19T{second_start}+00:00", "2026-11-19T09:40:00+00:00",
     )
 
-    first_session_id = _get_activity_session_id(store, first_id)
-    second_session_id = _get_activity_session_id(store, second_id)
-
-    assert first_session_id == second_session_id
-    assert store.get_session(first_session_id) == {
-        "id": first_session_id,
-        "started_at": "2026-11-19T09:00:00+00:00",
-        "ended_at": "2026-11-19T09:25:00+00:00",
-        "activity_count": 2,
-    }
-
-
-def test_activity_after_inactivity_gap_starts_new_session(store):
-    """An inactivity gap greater than 30 minutes starts a new session."""
-    first_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:00:00+00:00",
-        "2026-11-19T09:05:00+00:00",
-    )
-    second_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:36:00+00:00",
-        "2026-11-19T09:40:00+00:00",
-    )
-
-    assert _get_activity_session_id(store, first_id) != _get_activity_session_id(
-        store, second_id
-    )
-    assert len(store.get_recent_sessions()) == 2
-
-
-def test_activity_at_exact_inactivity_threshold_stays_in_session(store):
-    """A gap equal to the configured threshold remains in the same session."""
-    first_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:00:00+00:00",
-        "2026-11-19T09:05:00+00:00",
-    )
-    second_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:35:00+00:00",
-        "2026-11-19T09:40:00+00:00",
-    )
-
-    assert _get_activity_session_id(store, first_id) == _get_activity_session_id(
-        store, second_id
-    )
-
-
-def test_recent_sessions_and_session_records(store):
-    """Session summaries and their activity records can be queried."""
-    first_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:00:00+00:00",
-        "2026-11-19T09:05:00+00:00",
-        "first.py",
-    )
-    second_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:10:00+00:00",
-        "2026-11-19T09:15:00+00:00",
-        "second.py",
-    )
-    session_id = _get_activity_session_id(store, first_id)
-
-    sessions = store.get_recent_sessions()
-    records = store.get_session_records(session_id)
-
-    assert len(sessions) == 1
-    assert sessions[0]["id"] == session_id
-    assert sessions[0]["activity_count"] == 2
-    assert [record.id for record in records] == [first_id, second_id]
-    assert store.get_session(999) is None
+    assert [row["id"] for row in store.history_page(None)["records"]] == [second_id, first_id]
+    assert _get_activity_session_id(store, first_id) is None
+    assert _get_activity_session_id(store, second_id) is None
+    assert store.get_recent_sessions() == []
 
 
 def test_session_query_validates_ids_and_limits(store):
@@ -1070,8 +996,8 @@ def test_session_query_validates_ids_and_limits(store):
         store.get_session_records(1, offset=-1)
 
 
-def test_initialize_migrates_legacy_activity_records_into_sessions(tmp_path):
-    """Existing activity rows are retained and grouped during migration."""
+def test_initialize_preserves_ungrouped_legacy_activity_records(tmp_path):
+    """세션 열이 없던 DB에 새 열을 추가해도 기존 기록을 임의로 묶지 않는다."""
     db_path = tmp_path / "legacy_activity.db"
     connection = sqlite3.connect(db_path)
     try:
@@ -1119,73 +1045,30 @@ def test_initialize_migrates_legacy_activity_records_into_sessions(tmp_path):
         connection.close()
 
     store = ActivityStore(db_path)
-    connection = store._connect()
-    try:
-        rows = connection.execute(
-            "SELECT id, session_id FROM activity_records ORDER BY id"
-        ).fetchall()
-        activity_count = connection.execute(
-            "SELECT COUNT(*) FROM activity_records"
-        ).fetchone()[0]
-    finally:
-        connection.close()
-
-    assert activity_count == 3
-    assert rows[0]["session_id"] == rows[1]["session_id"]
-    assert rows[2]["session_id"] != rows[0]["session_id"]
-    assert len(store.get_recent_sessions()) == 2
+    rows = store.history_page(None)["records"]
+    assert [row["window_title"] for row in rows] == ["three.py", "two.py", "one.py"]
+    assert all(_get_activity_session_id(store, row["id"]) is None for row in rows)
+    assert store.get_recent_sessions() == []
 
 
-def test_invalid_legacy_timestamps_are_preserved_in_isolated_sessions(store):
-    """Malformed timestamps do not block activity persistence or migration."""
-    first_id = _save_timed_activity(store, "not-a-time", "also-not-a-time")
-    second_id = _save_timed_activity(store, "not-a-time-2", "also-not-a-time-2")
-
-    assert _get_activity_session_id(store, first_id) != _get_activity_session_id(
-        store, second_id
-    )
-    assert len(store.get_recent_sessions()) == 2
-
-
-def test_out_of_order_record_bridges_and_merges_sessions(store):
-    """A later flush can bridge nearby sessions without insertion-order bugs."""
-    first_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:00:00+00:00",
-        "2026-11-19T09:05:00+00:00",
-        "first.py",
-    )
-    last_id = _save_timed_activity(
-        store,
-        "2026-11-19T10:00:00+00:00",
-        "2026-11-19T10:05:00+00:00",
-        "last.py",
-    )
-    middle_id = _save_timed_activity(
-        store,
-        "2026-11-19T09:30:00+00:00",
-        "2026-11-19T09:35:00+00:00",
-        "middle.py",
-    )
-
-    session_ids = {
-        _get_activity_session_id(store, item_id)
-        for item_id in (first_id, last_id, middle_id)
-    }
-    assert len(session_ids) == 1
-    session = store.get_session(session_ids.pop())
-    assert session["started_at"] == "2026-11-19T09:00:00+00:00"
-    assert session["ended_at"] == "2026-11-19T10:05:00+00:00"
-    assert session["activity_count"] == 3
+def test_timeline_retains_invalid_and_out_of_order_timestamps(store):
+    """과거에 잘못 저장된 시각이나 뒤늦게 들어온 작업도 저장 ID 순서로 확인한다."""
+    first = _save_timed_activity(store, "invalid-start", "invalid-end")
+    next_day = _save_timed_activity(store, "2026-11-20T09:00:00+00:00", "2026-11-20T09:03:00+00:00")
+    previous_day = _save_timed_activity(store, "2026-11-19T09:00:00+00:00", "2026-11-19T09:03:00+00:00")
+    rows = store.history_page(None)["records"]
+    assert [row["id"] for row in rows] == [previous_day, next_day, first]
+    assert rows[-1]["started_at"] == "invalid-start"
+    assert store.get_recent_sessions() == []
 
 
-def test_session_materials_include_only_explicitly_linked_web_and_documents(store, tmp_path):
+def test_activity_materials_include_only_explicitly_linked_web_and_documents(store, tmp_path):
+    """작업 시간에 겹친 미연결 자료는 선택한 작업의 자료 목록에 포함하지 않는다."""
     activity_id = _save_timed_activity(
         store,
         "2026-11-19T09:00:00+00:00",
         "2026-11-19T09:30:00+00:00",
     )
-    session_id = _get_activity_session_id(store, activity_id)
     document_id = store.save_document_record(
         tmp_path / "notes.pdf",
         "sample document text",
@@ -1213,13 +1096,14 @@ def test_session_materials_include_only_explicitly_linked_web_and_documents(stor
 
     store.save_browser_source_record("chrome", "https://unlinked.example/",
                                      "동일 시각의 미연결 페이지", "2026-11-19T09:20:00+00:00")
-    materials = store.get_session_materials(session_id)
+    materials = store.get_record_materials(activity_id)
     assert [item["id"] for item in materials["documents"]] == [document_id]
     assert [item["id"] for item in materials["web_pages"]] == [browser_id]
     assert materials["web_pages"][0]["has_content"] is True
 
 
-def test_delete_activity_cascades_dependent_data_and_recalculates_session(store, tmp_path):
+def test_delete_activity_cascades_dependent_data_and_retains_other_record(store, tmp_path):
+    """선택 작업과 그 자료를 삭제해도 시간상 인접한 다른 작업은 유지한다."""
     first_id = _save_timed_activity(
         store,
         "2026-11-19T09:00:00+00:00",
@@ -1232,7 +1116,6 @@ def test_delete_activity_cascades_dependent_data_and_recalculates_session(store,
         "2026-11-19T09:15:00+00:00",
         "second.py",
     )
-    session_id = _get_activity_session_id(store, first_id)
     first_record = store.get_record(first_id)
     store.save_clipboard_record(
         first_record.application,
@@ -1275,9 +1158,7 @@ def test_delete_activity_cascades_dependent_data_and_recalculates_session(store,
     assert store.delete_activity_record(first_id) is True
     assert store.get_browser_source_record(linked_browser_id) is None
     assert store.delete_activity_record(first_id) is False
-    assert store.get_session(session_id)["activity_count"] == 1
-    assert store.get_session(session_id)["started_at"] == "2026-11-19T09:10:00+00:00"
-    assert store.get_session_records(session_id)[0].id == second_id
+    assert [row["id"] for row in store.history_page(None)["records"]] == [second_id]
     assert store.get_recent_document_records() == []
     assert store.get_recent_clipboard_records() == []
 

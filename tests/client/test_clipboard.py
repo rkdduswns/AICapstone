@@ -218,8 +218,14 @@ def test_selection_change_cancels_old_response_and_encodes_id(app, window, serve
     wait_for(app, lambda: done)
     assert clipboard.record_id == SPECIAL_ID and clipboard.text.toPlainText() == "다른 작업의 복사"
     assert server[1]["requests"][-1] == {"record_id": [SPECIAL_ID], "limit": ["20"]}
+    # 목록 응답 대기 중에는 선택을 유지하고, 같은 ID가 복원되면 복사 본문을 다시 읽는다.
+    refreshed = ClipboardEntry("new-copy", "2026-10-08T09:12:00+09:00", "목록 갱신 후 복사")
+    server[1]["override"] = asdict(RecordClipboardResponse(RecordClipboard(SPECIAL_ID, [refreshed], False)))
     window.recent.refresh()
-    assert clipboard.text.toPlainText() == "" and clipboard.record_id is None
+    assert clipboard.record_id == SPECIAL_ID and clipboard.text.toPlainText() == "다른 작업의 복사"
+    wait_for(app, lambda: clipboard.text.toPlainText() == refreshed.text)
+    assert clipboard.record_id == SPECIAL_ID
+    assert server[1]["requests"][-1] == {"record_id": [SPECIAL_ID], "limit": ["20"]}
 
 
 @pytest.mark.parametrize("status,body", [(404, None), (500, None), (200, b"bad json"),
