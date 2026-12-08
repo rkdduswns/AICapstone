@@ -43,6 +43,18 @@ def _activity_time_key(value: str) -> str | None:
         return None
 
 
+def _standalone_window_title(metadata_json: str | None, page_title: str) -> str:
+    """독립 웹 자료에 색인 당시 창 제목이 남아 있으면 함께 검색한다."""
+    if metadata_json:
+        try:
+            snapshot = json.loads(metadata_json)
+        except (TypeError, ValueError):
+            snapshot = None
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("window_title"), str):
+            return snapshot["window_title"] or page_title
+    return page_title
+
+
 class ActivityStore(ActivityDeletionMixin):
     """Persist activity, clipboard, browser, and document records."""
 
@@ -1992,7 +2004,7 @@ class ActivityStore(ActivityDeletionMixin):
         limit: int = 20,
         privacy_policy=None,
     ) -> tuple[list[ContextRecord], bool]:
-        """Search saved activity and browser metadata without returning content."""
+        """작업에 연결된 출처를 한 행으로 표시하고 독립 웹 자료는 출처 ID로 검색한다."""
         if source_type not in {"all", "web", "document", "pdf", "docx"}:
             raise ValueError("unsupported source_type")
         if sort not in {"recent", "oldest"}:
@@ -2017,164 +2029,117 @@ class ActivityStore(ActivityDeletionMixin):
         normalized_process = process_name.casefold()
         connection = self._connect()
         results: list[tuple[ContextRecord, datetime]] = []
+        matched_ids: set[str] = set()
         try:
-            # Pick the latest document for each activity so one activity ID never
-            # appears more than once in the ContextRecord response.
-            if source_type in {"all", "document", "pdf", "docx"}:
-                rows = connection.execute(
-                    """
-                    SELECT
-                        a.id, a.application, a.process_name, a.window_title,
-                        a.started_at, a.ended_at, a.active_duration_ms,
-                        COALESCE(d.original_file_path,d.file_path) AS file_path, d.file_type
-                    FROM activity_records AS a
-                    LEFT JOIN document_records AS d
-                      ON d.id = (
-                        SELECT d2.id
-                        FROM document_records AS d2
-                        WHERE d2.context_id = a.id
-                        ORDER BY d2.captured_at DESC, d2.id DESC
-                        LIMIT 1
-                      )
-                    ORDER BY a.id ASC
-                    """
-                ).fetchall()
-
-                for row in rows:
-                    file_type = (row["file_type"] or "").lower().lstrip(".")
-                    has_document = (
-                        file_type in {"pdf", "docx"} and bool(row["file_path"])
+            # 링크가 있는 출처는 실제 작업의 후보로만 조회한다. 링크 없는 웹 자료는
+            # 별도 ID로 남겨 같은 제목·주소의 다른 방문과 섞이지 않게 한다.
+            rows = connection.execute(
+                """
+                WITH candidates(record_id, source_id) AS (
+                    SELECT record_id, source_id FROM record_browser_sources
+                    UNION ALL
+                    -- 웹 주소를 차단해도 별도로 연결한 파일은 검색할 수 있다.
+                    SELECT a.id, NULL FROM activity_records a
+                    WHERE :include_activity AND (
+                        a.original_file_path IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM record_document_sources d WHERE d.record_id = a.id)
+                        OR NOT EXISTS (SELECT 1 FROM record_browser_sources b WHERE b.record_id = a.id)
                     )
-                    if source_type in {"document", "pdf", "docx"} and not has_document:
-                        continue
-                    if source_type in {"pdf", "docx"} and file_type != source_type:
-                        continue
-
-                    application = row["application"]
-                    process = row["process_name"]
-                    if (
-                        privacy_policy is not None
-                        and privacy_policy.is_blocked(application, process)
-                    ):
-                        continue
-                    title = row["window_title"]
-                    if privacy_policy is not None:
-                        title = privacy_policy.sanitize_title(title)
-                    if normalized_process and process.casefold() != normalized_process:
-                        continue
-                    if (
-                        normalized_keyword
-                        and normalized_keyword not in title.casefold()
-                    ):
-                        continue
-
-                    instant = self._search_instant(row["ended_at"])
-                    if lower is not None and instant < lower:
-                        continue
-                    if upper is not None and instant >= upper:
-                        continue
-
-                    document = (
-                        LocalDocument(
-                            file_path=row["file_path"],
-                            file_type=file_type,
-                        )
-                        if has_document
-                        else None
+                    UNION ALL
+                    SELECT NULL, b.id FROM browser_source_records b
+                    WHERE :include_standalone AND NOT EXISTS (
+                        SELECT 1 FROM record_browser_sources link WHERE link.source_id = b.id
                     )
-                    record = ContextRecord(
-                        id=str(row["id"]),
-                        application=application,
-                        process_name=process,
-                        window_title=title,
-                        started_at=row["started_at"],
-                        last_active_at=row["ended_at"],
-                        active_duration_ms=row["active_duration_ms"],
-                        foreground_count=1,
-                        browser=None,
-                        document=document,
-                    )
-                    results.append((record, instant))
+                )
+                SELECT c.record_id, c.source_id, a.application, a.process_name, a.window_title,
+                       a.started_at, a.ended_at, a.active_duration_ms, a.original_file_path,
+                       COALESCE(d.original_file_path, d.file_path) AS file_path, d.file_type,
+                       b.browser, b.url, b.page_title, b.captured_at, s.metadata_json
+                FROM candidates c
+                LEFT JOIN activity_records a ON a.id = c.record_id
+                LEFT JOIN document_records d ON d.id = (
+                    SELECT d2.id FROM record_document_sources link
+                    JOIN document_records d2 ON d2.id = link.source_id
+                    WHERE link.record_id = c.record_id ORDER BY d2.captured_at DESC, d2.id DESC LIMIT 1
+                )
+                LEFT JOIN browser_source_records b ON b.id = c.source_id
+                LEFT JOIN search_sources s ON c.record_id IS NULL AND s.browser_source_id = b.id
+                ORDER BY c.source_id DESC
+                """,
+                {"include_activity": source_type != "web", "include_standalone": source_type in {"all", "web"}},
+            )
+            for row in rows:
+                standalone = row["record_id"] is None
+                record_id = f"web-{row['source_id']}" if standalone else str(row["record_id"])
+                if record_id in matched_ids:
+                    continue
 
-            # Browser capture is independent from active-window tracking in Phase 10.
-            # Represent each saved browser page as a metadata-only ContextRecord.
-            if source_type in {"all", "web"}:
-                rows = connection.execute(
-                    """
-                    SELECT
-                        b.id, b.browser, b.url, b.page_title, b.captured_at,
-                        s.metadata_json
-                    FROM browser_source_records AS b
-                    LEFT JOIN search_sources AS s
-                      ON s.browser_source_id = b.id
-                    ORDER BY b.id ASC
-                    """
-                ).fetchall()
-
-                for row in rows:
+                application, process = row["application"], row["process_name"]
+                title = row["window_title"]
+                page = None
+                if row["source_id"] is not None:
+                    browser = row["browser"]
                     url = row["url"]
-                    if (
-                        not isinstance(url, str)
-                        or not url.lower().startswith(("http://", "https://"))
-                    ):
+                    if (browser not in {"chrome", "edge"} or not isinstance(url, str)
+                            or not url.lower().startswith(("http://", "https://"))):
                         continue
-                    if privacy_policy is not None and privacy_policy.is_blocked_url(url):
-                        continue
-                    browser_name = row["browser"]
-                    application = (
-                        "Google Chrome" if browser_name == "chrome"
-                        else "Microsoft Edge"
+                    browser_app, browser_process = (
+                        ("Google Chrome", "chrome.exe") if browser == "chrome"
+                        else ("Microsoft Edge", "msedge.exe")
                     )
-                    process = "chrome.exe" if browser_name == "chrome" else "msedge.exe"
-                    if (
-                        privacy_policy is not None
-                        and privacy_policy.is_blocked(application, process)
-                    ):
-                        continue
-
-                    metadata = {}
-                    if row["metadata_json"]:
-                        try:
-                            metadata = json.loads(row["metadata_json"])
-                        except (TypeError, ValueError):
-                            metadata = {}
-                    title = metadata.get("window_title") or row["page_title"]
-                    if privacy_policy is not None:
-                        title = privacy_policy.sanitize_title(title)
                     page_title = row["page_title"]
-                    if privacy_policy is not None:
+                    if privacy_policy:
+                        if privacy_policy.is_blocked(browser_app, browser_process) or privacy_policy.is_blocked_url(url):
+                            continue
+                        # 이전 DB의 주소에도 수집 시점과 같은 정제·차단 규칙을 적용한다.
+                        try:
+                            safe_url = privacy_policy.sanitize_browser_url(url)
+                        except ValueError:
+                            continue
+                        if safe_url != url and privacy_policy.is_blocked_url(safe_url):
+                            continue
+                        url = safe_url
                         page_title = privacy_policy.sanitize_title(page_title)
+                    page = BrowserPage(browser, page_title, url)
+                    if standalone:
+                        application, process = browser_app, browser_process
+                        title = _standalone_window_title(row["metadata_json"], page_title)
+                if source_type == "web" and page is None:
+                    continue
+                if privacy_policy:
+                    if privacy_policy.is_blocked(application, process):
+                        continue
+                    title = privacy_policy.sanitize_title(title)
+                if normalized_process and process.casefold() != normalized_process:
+                    continue
+                if normalized_keyword not in title.casefold() and (
+                    page is None or normalized_keyword not in page.page_title.casefold()
+                ):
+                    continue
 
-                    if normalized_process and process.casefold() != normalized_process:
-                        continue
-                    if normalized_keyword and normalized_keyword not in (
-                        title.casefold() + "\n" + page_title.casefold()
-                    ):
-                        continue
+                file_type = (row["file_type"] or "").lower().lstrip(".")
+                document = (LocalDocument(row["file_path"], file_type)
+                            if file_type in {"pdf", "docx"} and row["file_path"] else None)
+                if source_type in {"document", "pdf", "docx"} and (
+                    document is None or source_type not in {"document", file_type}
+                ):
+                    continue
+                last_active = row["captured_at"] if standalone else row["ended_at"]
+                instant = self._search_instant(last_active)
+                if (lower is not None and instant < lower) or (upper is not None and instant >= upper):
+                    continue
 
-                    instant = self._search_instant(row["captured_at"])
-                    if lower is not None and instant < lower:
-                        continue
-                    if upper is not None and instant >= upper:
-                        continue
-
-                    record = ContextRecord(
-                        id=f"web-{row['id']}",
-                        application=application,
-                        process_name=process,
-                        window_title=title,
-                        started_at=row["captured_at"],
-                        last_active_at=row["captured_at"],
-                        active_duration_ms=0,
-                        foreground_count=1,
-                        browser=BrowserPage(
-                            browser=browser_name,
-                            page_title=page_title,
-                            url=url,
-                        ),
-                        document=None,
-                    )
-                    results.append((record, instant))
+                # 같은 작업에 제목이 여러 번 수집되면 조건에 맞는 가장 최근 출처를 표시한다.
+                # 기간·정렬·조회 개수는 출처 수집 시각이 아닌 작업의 마지막 활성 시각 기준이다.
+                matched_ids.add(record_id)
+                record = ContextRecord(
+                    id=record_id, application=application, process_name=process, window_title=title,
+                    started_at=row["captured_at"] if standalone else row["started_at"],
+                    last_active_at=last_active, active_duration_ms=row["active_duration_ms"] or 0,
+                    foreground_count=1, browser=page, document=document,
+                    original_file_path=row["original_file_path"],
+                )
+                results.append((record, instant))
         finally:
             connection.close()
 

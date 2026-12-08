@@ -14,7 +14,9 @@ from backend.activity_tracker import ActivityTracker
 from backend.app import create_app
 from client.document_content_client import read_record_document_content
 from client.records_client import read_recent_records
+from client.search_client import read_search_results
 from client.web_content_client import read_record_web_content
+from shared.search import SearchRequest
 
 AUTH = {"Authorization": "Bearer example-test-token"}
 DESKTOP = {"X-ContextTrace-Client": "desktop"}
@@ -79,6 +81,9 @@ def test_link_browser_and_read_through_actual_client_parsers(runtime, browser, p
     records = read_recent_records(client.get("/records/recent").content)
     assert records[0].id == rid
     assert records[0].browser.url == "https://example.test/a"
+    # 확장에서 연결한 같은 방문은 최근 기록과 작업 검색에서 같은 ID 한 건으로 보인다.
+    results = read_search_results(client.get("/records/search").content, SearchRequest())
+    assert results.records == records and not results.has_more
     body = read_record_web_content(client.get("/records/web-content", params={"record_id": rid}).content,
                                    rid, records[0].browser)
     assert body.content.text == "가상 <b>본문</b>"

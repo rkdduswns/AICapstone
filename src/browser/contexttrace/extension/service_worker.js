@@ -66,23 +66,29 @@ async function capturePage(message, sender) {
       typeof message.recordId !== "string" || !/^[1-9]\d*$/.test(message.recordId)) return;
   const token = await getToken();
   if (await currentChromeRecord(sender) !== message.recordId) return;
-  // 독립 출처 계약을 유지한다. 확인한 ID는 작업 전환을 감지하는 용도로만 사용한다.
   const tabId = sender.tab.id;
-  if (sender.documentId && recentCaptures.get(tabId) === sender.documentId) return;
+  // 같은 문서라도 다른 방문이면 새 작업에 연결한다.
+  const previous = recentCaptures.get(tabId);
+  if (sender.documentId && previous?.documentId === sender.documentId &&
+      previous.recordId === message.recordId) return true;
   const source = await apiPost("/browser/source", {
     browser: "chrome",
     url: message.url,
-    page_title: message.page_title.slice(0, MAX_CAPTURED_TITLE_LENGTH)
+    page_title: message.page_title.slice(0, MAX_CAPTURED_TITLE_LENGTH),
+    record_id: message.recordId
   }, token);
   const sourceId = source?.data?.id;
-  if (!Number.isSafeInteger(sourceId) || sourceId < 1) throw new Error("Invalid source response");
+  const linkedId = source?.data?.activity_record_id;
+  if (source?.ok !== true || source.error !== null || !Number.isSafeInteger(sourceId) || sourceId < 1 ||
+      typeof linkedId !== "string" || !/^[1-9]\d*$/.test(linkedId)) return;
 
-  if (await currentChromeRecord(sender) !== message.recordId) return;
+  // 제목이 같은 다른 URL로 이동하면 서버가 작업을 나눈다. 확정된 작업에서만 본문을 보낸다.
+  if (await currentChromeRecord(sender) !== linkedId) return;
   await apiPost("/browser/content", {
     browser_source_id: sourceId,
     content_text: message.content_text.slice(0, MAX_CAPTURED_TEXT_LENGTH)
   }, token);
-  if (sender.documentId) recentCaptures.set(tabId, sender.documentId);
+  if (sender.documentId) recentCaptures.set(tabId, {documentId: sender.documentId, recordId: linkedId});
   return true;
 }
 
