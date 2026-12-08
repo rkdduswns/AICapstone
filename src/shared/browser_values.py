@@ -1,10 +1,12 @@
 """Client와 Backend가 브라우저 출처와 URL 형식을 같은 규칙으로 검증한다."""
 
+import hashlib
+import json
 import re
 from ipaddress import IPv6Address
 from urllib.parse import urlsplit, urlunsplit
 
-from shared.browser import MAX_URL_LENGTH, BrowserPage
+from shared.browser import MAX_BLOCKED_URLS, MAX_URL_LENGTH, BrowserPage, UrlBlockRule
 
 
 def normalize_domain(value: str) -> str:
@@ -64,3 +66,35 @@ def read_browser(value: object) -> BrowserPage | None:
             raise ValueError("Invalid browser URL")
         normalize_http_url(url)
     return BrowserPage(value["browser"], value["page_title"], url)
+
+
+def normalize_url_rule(kind: str, value: str) -> UrlBlockRule:
+    """도메인·전체 URL·URL 시작 부분 차단 규칙을 공통 정규형으로 만든다."""
+    if kind not in ("domain", "exact", "prefix") or not isinstance(value, str):
+        raise ValueError("차단 방식과 주소를 확인해 주세요.")
+    value = value.strip()
+    normalized = normalize_domain(value) if kind == "domain" else normalize_http_url(value)
+    if kind == "prefix" and ("?" in normalized or "#" in normalized):
+        raise ValueError("URL 시작 부분에는 ? 뒤의 쿼리나 # 뒤의 위치를 넣지 않습니다.")
+    return UrlBlockRule(kind, normalized)
+
+
+def normalize_url_rules(rules: list[UrlBlockRule]) -> list[UrlBlockRule]:
+    """중복 규칙을 제거하고 최대 개수 안에서 결정적인 순서로 반환한다."""
+    if not isinstance(rules, list):
+        raise ValueError("URL 차단 규칙 목록이 올바르지 않습니다.")
+    normalized = set()
+    for rule in rules:
+        if not isinstance(rule, UrlBlockRule):
+            raise ValueError("URL 차단 규칙이 올바르지 않습니다.")
+        normalized.add(normalize_url_rule(rule.kind, rule.value))
+    if len(normalized) > MAX_BLOCKED_URLS:
+        raise ValueError(f"URL 차단 규칙은 최대 {MAX_BLOCKED_URLS}개입니다.")
+    return sorted(normalized, key=lambda rule: (rule.kind, rule.value))
+
+
+def url_rules_etag(rules: list[UrlBlockRule]) -> str:
+    """정규화한 URL 규칙만 해시해 다른 설정·입력 순서에 독립적인 HTTP 태그를 만든다."""
+    pairs = [(rule.kind, rule.value) for rule in normalize_url_rules(rules)]
+    encoded = json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return '"' + hashlib.sha256(encoded).hexdigest() + '"'

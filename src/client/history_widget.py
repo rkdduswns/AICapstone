@@ -17,6 +17,7 @@ from client.json_request import JsonRequest
 from client.original_file import OriginalFileEditor, SourceOptions
 from client.record_details import RecordDetailsDialog, data_object
 from client.time_values import format_duration, format_timestamp, parse_timestamp
+from client.url_values import normalize_rule
 from shared.activity import ACTIVITY_HISTORY_PATH
 
 
@@ -24,6 +25,7 @@ class HistoryWidget(QWidget):
     """작업을 저장한 순서로 표시하고 선택한 ID로 연결 자료를 요청한다."""
 
     records_changed = Signal()
+    material_urls_changed = Signal()
 
     def __init__(self, port, parent=None):
         """목록·상세·삭제 요청을 분리해 선택 전환 시 늦은 응답을 취소한다."""
@@ -50,7 +52,9 @@ class HistoryWidget(QWidget):
         self.original.failed.connect(self.status.setText)
         self.material_client = JsonRequest(port, self)
         self.material_client.received.connect(self._materials_received)
-        self.material_client.failed.connect(lambda *_: self.status.setText("연결 자료를 새로고침해 주세요."))
+        self.material_client.failed.connect(self._materials_failed)
+        self.material_record_id = None
+        self.material_urls = ()
         self.options = QPushButton("출처 연결 옵션")
         self.sources = SourceOptions(self.options)
         self.file_button = self.sources.file
@@ -243,9 +247,17 @@ class HistoryWidget(QWidget):
         dialog.setProperty("timelineRow", item.data(Qt.ItemDataRole.UserRole + 2))
         dialog.open()
 
-    def _show_materials(self, index):
+    def refresh_materials(self):
+        """차단 상태 변경은 외부 파일 재연결을 유발하지 않고 선택 작업의 연결 자료만 다시 읽는다."""
+        if self.connected:
+            self._show_materials(self.activities.currentRow(), retry_original=False)
+
+    def _show_materials(self, index, *, retry_original=True):
         """선택이 바뀌면 옛 요청을 취소하고 원본을 첫 줄에 먼저 표시한다."""
         self.material_client.close()
+        self.material_record_id = None
+        self.material_urls = ()
+        self.material_urls_changed.emit()
         item = self.activities.item(index)
         enabled = self.connected and item is not None
         self.sources.setEnabled(enabled)
@@ -258,10 +270,18 @@ class HistoryWidget(QWidget):
             return
         record_id = item.data(Qt.ItemDataRole.UserRole)
         path = item.data(Qt.ItemDataRole.UserRole + 1)
-        self.original.selected(record_id, path)
+        if retry_original:
+            self.original.selected(record_id, path)
         if path:
             self.materials.setPlainText(f"원본 파일 · {path}")
         self.material_client.get(f"/records/{record_id}/materials")
+
+    def _materials_failed(self, *_):
+        """읽기에 실패한 자료의 URL을 차단 대상으로 사용하지 않는다."""
+        self.material_record_id = None
+        self.material_urls = ()
+        self.status.setText("연결 자료를 확인할 수 없습니다. 새로고침해 주세요.")
+        self.material_urls_changed.emit()
 
     def _materials_received(self, payload):
         """해당 작업의 문서·웹 출처를 실제 연결 순서로 표시한다."""
@@ -275,11 +295,21 @@ class HistoryWidget(QWidget):
             for row in data["documents"]:
                 location = row.get("original_file_path") or row["file_path"]
                 lines.append(f"문서 · {row['file_name']}\n{location}")
+            record_id = item.data(Qt.ItemDataRole.UserRole)
+            urls = []
+            if not isinstance(data["web_pages"], list):
+                raise ValueError
             for row in data["web_pages"]:
+                if type(row["context_id"]) is not int or row["context_id"] != record_id:
+                    raise ValueError
                 lines.append(f"웹 · {row['page_title']}\n{row['url']}")
+                urls.append(normalize_rule("exact", row["url"]).value)
         except (ValueError, KeyError, TypeError):
-            self.status.setText("연결 자료를 확인할 수 없습니다.")
+            self._materials_failed()
             return
+        self.material_record_id = record_id
+        self.material_urls = tuple(dict.fromkeys(urls))
+        self.material_urls_changed.emit()
         self.materials.setPlainText("\n\n".join(lines) or "연결된 자료가 없습니다.")
 
     def delete_selected(self):

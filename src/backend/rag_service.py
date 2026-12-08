@@ -122,6 +122,8 @@ class RAGService:
                 continue
 
             if url is not None:
+                if self.privacy_policy.is_blocked_url(url):
+                    continue
                 try:
                     url = self.privacy_policy.sanitize_browser_url(url)
                 except (TypeError, ValueError):
@@ -334,7 +336,10 @@ class RAGService:
                 item = replace(item, context_id=context_id, source=source, captured_at=source.captured_at)
             enriched.append(item)
         cited_evidence = enriched
-        if not cited_evidence:
+        # 모델은 인용하지 않은 근거의 내용도 사용할 수 있다. 차단된 입력이 하나라도
+        # 있으면 인용만 제거해서는 안 되므로 생성된 답변 전체를 폐기한다.
+        if (not cited_evidence or any(item.url is not None and self.privacy_policy.is_blocked_url(item.url)
+                                      for item in evidence)):
             return RAGResults(request, "근거가 변경되어 답변을 표시할 수 없습니다. 다시 검색해 주세요.", [], True)
         return RAGResults(
             request=request,

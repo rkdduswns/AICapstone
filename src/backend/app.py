@@ -201,6 +201,7 @@ def create_app(
         paused=policy.collection_paused,
         blocked_processes=sorted(policy.blocked_applications - application_blocks),
         clipboard_enabled=False,
+        blocked_urls=list(policy.blocked_urls),
     )
     policy_generation = 0
     last_document_record = None
@@ -232,6 +233,7 @@ def create_app(
         collector.set_enabled(settings.clipboard_enabled)
         policy.collection_paused = settings.paused
         policy.blocked_applications = set(settings.blocked_processes) | application_blocks
+        policy.blocked_urls = list(settings.blocked_urls)
         app.state.clipboard_enabled = settings.clipboard_enabled
 
     def ensure_settings() -> None:
@@ -263,6 +265,7 @@ def create_app(
             paused=policy.collection_paused,
             blocked_processes=sorted(policy.blocked_applications - application_blocks),
             clipboard_enabled=app.state.clipboard_enabled,
+            blocked_urls=list(policy.blocked_urls),
         )
         try:
             saved = tracker.store.update_privacy_settings(changes, defaults)
@@ -428,6 +431,24 @@ def create_app(
         app.state.activity_store = store
         return store
 
+    def visible_materials(materials: dict) -> dict:
+        """URL 차단 규칙이 적용된 페이지는 기존 작업/세션 자료 목록에서도 숨긴다."""
+        return {
+            **materials,
+            "web_pages": [
+                page for page in materials.get("web_pages", [])
+                if not policy.is_blocked_url(page.get("url", ""))
+            ],
+        }
+
+    def check_browser_collection(browser: str, url: str) -> tuple[str, str]:
+        """작업 ID가 없는 확장도 실제 브라우저 종류와 URL의 수집 정책을 따른다."""
+        application, process = (("Google Chrome", "chrome.exe") if browser == "chrome"
+                                else ("Microsoft Edge", "msedge.exe"))
+        if policy.is_blocked(application, process) or policy.is_blocked_url(url):
+            raise HTTPException(403, detail="Browser collection is blocked")
+        return application, process
+
     def check_collection(text: str | None = None) -> None:
         """수신 시작과 저장 직전에 같은 정책을 확인하여 일시정지 중 새 자료를 쓰지 않는다."""
         if policy.collection_paused or (text is not None and policy.contains_sensitive_data(text)):
@@ -520,7 +541,10 @@ def create_app(
             "data": {
                 "service": SERVICE_NAME,
                 "api_version": API_VERSION,
-                "records": [asdict(context_record(get_store(), record)) for record in records],
+                "records": [
+                    asdict(context_record(get_store(), record, policy))
+                    for record in records
+                ],
             },
             "error": None,
         }
@@ -536,7 +560,8 @@ def create_app(
         store = get_store()
         if not 0 < record_id < 2**63 or store.get_record(record_id) is None:
             raise HTTPException(404)
-        return {"ok": True, "data": store.get_record_materials(record_id), "error": None}
+        materials = visible_materials(store.get_record_materials(record_id))
+        return {"ok": True, "data": materials, "error": None}
 
     @app.get(SESSIONS_PATH)
     async def recent_sessions(limit: int = Query(default=50, ge=1, le=200),
@@ -582,7 +607,7 @@ def create_app(
                     "total": int(session["activity_count"]),
                     "has_more": offset + limit < int(session["activity_count"]),
                 },
-                "materials": store.get_session_materials(session_id),
+                "materials": visible_materials(store.get_session_materials(session_id)),
             },
             "error": None,
         }
@@ -600,7 +625,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Session not found")
         return {
             "ok": True,
-            "data": store.get_session_materials(session_id),
+            "data": visible_materials(store.get_session_materials(session_id)),
             "error": None,
         }
 
@@ -823,6 +848,9 @@ def create_app(
             sort=body.sort,
             limit=body.limit,
         )
+        # 결과를 계산한 스레드와 별도로 URL 규칙이 변경될 수 있어 응답 직전에 다시 확인한다.
+        hits = [hit for hit in hits if hit["record"].browser is None
+                or not policy.is_blocked_url(hit["record"].browser.url)]
         response = SemanticSearchResponse(
             data=SemanticSearchResults(
                 request=request_data,
@@ -1236,6 +1264,7 @@ def create_app(
 
         policy = app.state.browser_privacy_policy
         check_collection()
+        check_browser_collection(payload.browser, url)
         try:
             sanitized_url = policy.sanitize_browser_url(url)
         except ValueError as exc:
@@ -1244,6 +1273,10 @@ def create_app(
                 detail="Invalid or disallowed browser URL",
             ) from exc
 
+        # 기록에서 차단한 주소는 쿼리·fragment가 제거된 형태다. 새 방문의 원문과
+        # 실제 저장할 주소 모두 허용될 때만 동일 경로의 링크를 생성한다.
+        if sanitized_url != url and policy.is_blocked_url(sanitized_url):
+            raise HTTPException(403, detail="Browser URL is blocked")
         sanitized_title = policy.sanitize_title(page_title)
         captured_at = datetime.now(timezone.utc).isoformat()
 
@@ -1336,16 +1369,9 @@ def create_app(
                 status_code=404,
                 detail="Browser source was not found",
             )
+        browser_name, process_name = check_browser_collection(source_record.browser, source_record.url)
 
         captured_at = datetime.now(timezone.utc).isoformat()
-        browser_name = (
-            "Google Chrome" if source_record.browser == "chrome"
-            else "Microsoft Edge"
-        )
-        process_name = (
-            "chrome.exe" if source_record.browser == "chrome"
-            else "msedge.exe"
-        )
         source_metadata = SourceMetadata(
             kind="web",
             application=browser_name,

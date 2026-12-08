@@ -30,9 +30,9 @@ class JsonRequest(QObject):
         """본문 없이 조회하며 기존 상태/기록 API의 동작을 유지한다."""
         self._request(path)
 
-    def put(self, path: str, payload: bytes) -> None:
+    def put(self, path: str, payload: bytes, *, if_match: str | None = None) -> None:
         """명시한 설정값을 JSON으로 전송하며 자동 재전송하지 않는다."""
-        self._request(path, payload)
+        self._request(path, payload, if_match=if_match)
 
     def post(self, path: str, payload: bytes) -> None:
         """검색·답변 요청을 JSON POST로 보내며 실패한 요청을 자동 재전송하지 않는다."""
@@ -42,13 +42,16 @@ class JsonRequest(QObject):
         """사용자가 확정한 삭제 요청만 전용 헤더와 함께 전달한다."""
         self._request(path, method="DELETE")
 
-    def _request(self, path: str, payload: bytes | None = None, method: str | None = None) -> None:
+    def _request(self, path: str, payload: bytes | None = None, method: str | None = None,
+                 *, if_match: str | None = None) -> None:
         """고정된 loopback 주소에 요청하며 진행 중인 요청을 중복 생성하지 않는다."""
         if self.reply is not None:
             return
         self.timed_out = False
         request = QNetworkRequest(QUrl(f"http://127.0.0.1:{self.port}{path}"))
         request.setRawHeader(b"Accept", b"application/json")
+        if if_match is not None:
+            request.setRawHeader(b"If-Match", if_match.encode("ascii"))
         # 다른 주소로의 이동을 따르지 않고 API 오류로 처리한다.
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                              QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)

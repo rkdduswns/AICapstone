@@ -285,6 +285,9 @@ def test_browser_capture_reaches_recent_web_detail(app, window, live_backend, mo
             json={"browser_source_id": sid, "content_text": "저장한 가상 웹 <b>본문</b>",
                   "truncated": False}
         ).status_code == 200
+    url = "https://example.test/research"
+    window.history.refresh()
+    wait_for(app, lambda: url in window.history.material_urls)
     window.tabs.setCurrentWidget(window.recent)
     wait_for(app, lambda: any(row.id == rid and row.browser is not None
                              for row in window.recent.records))
@@ -303,9 +306,27 @@ def test_browser_capture_reaches_recent_web_detail(app, window, live_backend, mo
     window.recent.table.cellDoubleClicked.emit(index, 0)
     dialog = window.recent.findChild(RecordDetailsDialog)
     dialog.tabs.setCurrentWidget(dialog.materials)
-    url = "https://example.test/research"
     wait_for(app, lambda: url in dialog.materials.toPlainText())
     assert opened == [] and f'href="{url}"' in dialog.materials.toHtml()
     dialog.materials.anchorClicked.emit(QUrl(url))
     assert opened == [url]
-    dialog.close()
+    # 규칙이 적용되면 열린 상세 창과 옛 본문·링크를 폐기하고 같은 작업을 다시 표시한다.
+    closed = []
+    dialog.finished.connect(closed.append)
+    window.privacy.block_url(url)
+    wait_for(app, lambda: closed and "URL 차단을 적용" in window.block_notice.text()
+             and window.recent.loaded and window.history.material_record_id == int(rid))
+    selected = window.recent.records[window.recent.table.currentRow()]
+    assert selected.id == rid and selected.browser is None
+    assert not window.recent.web_content.open_button.isEnabled()
+    assert not window.recent.web_content.text.toPlainText()
+    assert url not in window.recent.detail.toPlainText()
+    assert not window.history.material_urls and url not in window.history.materials.toPlainText()
+
+    # 차단 후 저장 본문 조회와 같은 페이지의 재수집도 실제 서버가 거절한다.
+    with httpx.Client(base_url=f"http://127.0.0.1:{live_backend[0]}", trust_env=False) as client:
+        assert client.get("/records/web-content", params={"record_id": rid}).status_code == 403
+        retry = client.post("/browser/source", headers=headers, json={
+            "browser": "chrome", "record_id": rid, "page_title": "가상 조사 자료", "url": url + "?next=1",
+        })
+        assert retry.status_code == 403

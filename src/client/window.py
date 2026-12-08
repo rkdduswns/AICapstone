@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
     QPlainTextEdit,
@@ -21,7 +22,9 @@ from client.backend_client import BackendClient
 from client.history_widget import HistoryWidget
 from client.privacy_widget import PrivacyWidget
 from client.recent_records import RecentRecordsWidget
+from client.record_details import RecordDetailsDialog
 from client.search_client import SearchClient
+from client.search_presentation import chunk_source
 from client.search_widget import SearchWidget
 from client.time_values import format_duration, format_timestamp
 from shared.activity import CurrentActivity
@@ -106,6 +109,7 @@ class MainWindow(QWidget):
         self.tabs.addTab(self.current_activity_tab, "현재 작업·연결")
         self.tabs.addTab(self.privacy, "개인정보 설정")
         self.privacy.search_rules_changed.connect(self._invalidate_search)
+        self.privacy.record_rules_changed.connect(self._reload_protected_sources)
         self.history.records_changed.connect(self._records_changed)
         self.history.original.changed.connect(lambda *_: self._records_changed())
         self.recent.original.changed.connect(self.history.original_changed)
@@ -137,23 +141,59 @@ class MainWindow(QWidget):
         if view is self.history.activities:
             view.setCurrentRow(row)
             history = self.history.record_info(view.item(row))
-            name = history.get("process_name") or next(
-                (record.process_name for record in self.recent.records if record.id == str(history["id"])), None
-            )
         else:
             view.selectRow(row)
-            if view is self.semantic.table:
-                rank = view.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                # 구형 의미 검색 응답은 실행 파일명을 제공하지 않을 수 있다.
-                name = getattr(self.semantic._chunks[rank].source, "process_name", None)
-            else:
-                records = self.recent.records if view is self.recent.table else self.search.records
-                name = records[row].process_name
+        target = self._block_target(view)
+        if target is None:
+            return
+        key, name, urls = target
         menu = QMenu()
         block = menu.addAction(f"프로그램 차단 · {name}" if name else "프로그램 차단")
         block.setEnabled(self.privacy.connected and bool(name or history))
-        menu.addAction("URL 차단 · 준비 중").setEnabled(False)
-        if menu.exec(view.viewport().mapToGlobal(pos)) != block:
+        url_action = menu.addAction("URL 차단…")
+
+        def update_urls():
+            """메뉴가 열린 중 도착한 전체 기록 응답도 우클릭한 작업 ID에 한해 반영한다."""
+            nonlocal urls
+            if history:
+                urls = self.history.material_urls if self.history.material_record_id == key else ()
+            supported = self.privacy.urls.editable
+            if not supported:
+                label = "URL 차단 · 서버 설정 미확인 또는 미지원"
+            elif urls:
+                label = "URL 차단…"
+            elif history and self.history.material_record_id != key:
+                label = "URL 차단 · 연결 자료 미확인"
+            else:
+                label = "URL 차단 · 연결된 URL 없음"
+            url_action.setText(label)
+            url_action.setEnabled(supported and bool(urls))
+
+        update_urls()
+        if history:
+            self.history.material_urls_changed.connect(update_urls)
+        try:
+            chosen = menu.exec(view.viewport().mapToGlobal(pos))
+        finally:
+            if history:
+                self.history.material_urls_changed.disconnect(update_urls)
+        if chosen is None or not chosen.isEnabled():
+            return
+        current = self._block_target(view)
+        if not view.isVisible() or current is None or current[0] != key:
+            return
+        if chosen == url_action:
+            addresses = [url for url in urls if url in current[2]]
+            if addresses:
+                address, ok = QInputDialog.getItem(
+                    self, "전체 URL 차단", "차단할 페이지 주소", addresses, 0, False,
+                )
+                current = self._block_target(view)
+                if (ok and address in addresses and view.isVisible() and current
+                        and current[0] == key and address in current[2]):
+                    self.privacy.block_url(address)
+            return
+        if chosen != block:
             return
         self.block_lookup.close()
         if name:
@@ -165,6 +205,35 @@ class MainWindow(QWidget):
                 keyword=history["window_title"][:MAX_SEARCH_KEYWORD].strip(),
                 active_from=history["started_at"], sort="oldest",
             ))
+
+    def _block_target(self, view):
+        """현재 행의 원래 ID·실행 파일·웹 출처만 반환하며 문서 경로나 표시 제목은 제외한다."""
+        row = view.currentRow()
+        if row < 0:
+            return None
+        if view is self.history.activities:
+            history = self.history.record_info(view.item(row))
+            key = history["id"]
+            name = history.get("process_name") or next(
+                (record.process_name for record in self.recent.records if record.id == str(key)), None
+            )
+            urls = self.history.material_urls if self.history.material_record_id == key else ()
+            return key, name, urls
+        if view is self.semantic.table:
+            item = view.item(row, 0)
+            rank = item.data(Qt.ItemDataRole.UserRole) if item else None
+            if type(rank) is not int or not 0 <= rank < len(self.semantic._chunks):
+                return None
+            chunk = self.semantic._chunks[rank]
+            _, kind, address = chunk_source(chunk)
+            urls = (address,) if kind == "웹" and address else ()
+            return chunk.id, getattr(chunk.source, "process_name", None), urls
+        records = self.recent.records if view is self.recent.table else self.search.records
+        if row >= len(records):
+            return None
+        record = records[row]
+        url = record.browser.url if record.browser else None
+        return record.id, record.process_name, (url,) if url else ()
 
     def _block_lookup_done(self, result):
         """제목·시간이 겹쳐도 같은 ID에서 확인된 실행 파일만 차단한다."""
@@ -228,6 +297,13 @@ class MainWindow(QWidget):
         """삭제 후 목록과 이전 검색 결과를 무효화한다."""
         self.recent.refresh()
         self._invalidate_search()
+
+    def _reload_protected_sources(self):
+        """차단 규칙이 바뀌면 표시 중인 본문·링크와 옛 조회를 폐기하고 같은 작업을 다시 읽는다."""
+        for dialog in self.findChildren(RecordDetailsDialog):
+            dialog.close()
+        self.recent.refresh_after_rule_change()
+        self.history.refresh_materials()
 
     def _invalidate_search(self):
         """원본이나 차단 규칙이 바뀌면 이전 검색 결과와 답변 요청을 폐기한다."""

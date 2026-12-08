@@ -10,6 +10,8 @@ from backend.activity_store import ActivityStore
 from backend.activity_tracker import ActivityTracker
 from backend.app import create_app
 from backend.clipboard_collector import ClipboardCollector
+from shared.browser import UrlBlockRule
+from shared.browser_values import url_rules_etag
 
 HEADERS = {"X-ContextTrace-Client": "desktop"}
 
@@ -186,6 +188,75 @@ def test_clipboard_sequence_and_owner_prevent_stale_association(runtime):
     assert collector.collect_once() is None
 
 
+def test_clipboard_retries_when_clipboard_is_temporarily_unavailable(runtime):
+    """Windows 클립보드 잠금으로 한 번 읽지 못해도 같은 변경 번호를 다음 폴링에서 재시도한다."""
+    _, _, store, tracker = runtime
+    state = SimpleNamespace(sequence=1, owner=42, attempts=0, time=0)
+
+    def read():
+        """첫 번째 폴링에서만 OS 클립보드가 잠긴 상태를 반환한다."""
+        state.attempts += 1
+        return None if state.attempts == 1 else "잠금 해제 뒤 복사한 내용"
+
+    first_seen = datetime(2026, 10, 21, tzinfo=timezone.utc)
+    collector = ClipboardCollector(
+        tracker, clipboard_reader=read,
+        clipboard_stamp=lambda: (state.sequence, state.owner),
+        now=lambda: first_seen + timedelta(seconds=state.time),
+    )
+    collector.set_enabled(True)
+    state.sequence = 2
+    assert collector.collect_once() is None
+    assert collector._last_sequence == 1
+    state.time = 3
+    assert collector.collect_once() is not None
+    saved, = store.get_recent_clipboard_records()
+    assert saved.content == "잠금 해제 뒤 복사한 내용"
+    assert saved.captured_at == first_seen.isoformat()
+
+
+def test_locked_clipboard_is_not_reassigned_to_another_window_of_same_process(runtime, monkeypatch):
+    """프로세스·제목·시각이 같은 다른 창이라도 저장 ID가 달라지면 대기 중인 복사를 버린다."""
+    _, _, store, tracker = runtime
+    state = SimpleNamespace(sequence=1, handle=1, reads=0)
+    monkeypatch.setattr(tracker._detector, "get_active_window_handle", lambda: state.handle)
+
+    def read():
+        """첫 창에서 잠겼다가 다른 창에서 풀리는 상황을 재현한다."""
+        state.reads += 1
+        return None if state.reads == 1 else "새 복사"
+
+    collector = ClipboardCollector(tracker, clipboard_reader=read,
+                                   clipboard_stamp=lambda: (state.sequence, 42))
+    collector.set_enabled(True)
+    state.sequence = 2
+    assert collector.collect_once() is None
+    state.handle = 2
+    assert collector.collect_once() is None
+    assert len(store.get_recent_records()) == 2
+    assert store.get_recent_clipboard_records() == [] and state.reads == 1
+    state.sequence = 3
+    assert collector.collect_once() is not None and state.reads == 2
+
+
+def test_clipboard_records_repeated_copy_events_with_same_text(runtime):
+    """Windows 변경 번호가 다르면 같은 텍스트를 다시 복사한 이벤트도 각각 보존한다."""
+    _, _, store, tracker = runtime
+    state = SimpleNamespace(sequence=1, owner=42)
+    collector = ClipboardCollector(
+        tracker, clipboard_reader=lambda: "같은 문장을 다시 복사",
+        clipboard_stamp=lambda: (state.sequence, state.owner),
+    )
+    collector.set_enabled(True)
+    state.sequence = 2
+    assert collector.collect_once() is not None
+    state.sequence = 3
+    assert collector.collect_once() is not None
+    assert [row.content for row in store.get_recent_clipboard_records()] == [
+        "같은 문장을 다시 복사", "같은 문장을 다시 복사",
+    ]
+
+
 def test_ambiguous_legacy_session_does_not_mix_clipboard(runtime):
     """과거 스키마의 세션 키가 충돌하면 다른 작업의 복사 내용을 추측해서 반환하지 않는다."""
     client, clock, store, tracker = runtime
@@ -212,6 +283,144 @@ def test_reopened_backend_reads_persisted_records(runtime):
     reopened = ActivityStore(store._db_path)
     next_client = TestClient(create_app(activity_store=reopened, collection_interval=None))
     assert next_client.get("/records/recent").json()["data"]["records"] == expected
+
+
+def test_url_rules_are_persisted_and_block_browser_source_and_content(runtime):
+    """URL 규칙은 재조회 가능한 상태로 저장되고 차단 주소의 메타데이터·본문 수집을 막는다."""
+    client, _, store, _ = runtime
+    headers = {"Authorization": "Bearer test-token"}
+    rule = {"kind": "domain", "value": "example.test"}
+
+    response = client.put("/privacy/blocked-urls", json={"blocked_urls": [rule]}, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["data"]["settings"]["blocked_urls"] == [rule]
+    assert client.get("/privacy").json()["data"]["settings"]["blocked_urls"] == [rule]
+
+    blocked = client.post("/browser/source", headers=headers,
+                          json={"browser": "chrome", "url": "https://sub.example.test/private",
+                                "page_title": "차단 페이지"})
+    assert blocked.status_code == 403
+    assert store.get_recent_browser_source_records() == []
+
+    allowed = client.post("/browser/source", headers=headers,
+                          json={"browser": "chrome", "url": "https://other.test/page",
+                                "page_title": "허용 페이지"})
+    assert allowed.status_code == 200
+    source_id = allowed.json()["data"]["id"]
+
+    # 수집된 URL이 나중에 차단되면 이미 만들어진 출처의 본문도 추가할 수 없다.
+    exact_rule = {"kind": "exact", "value": "https://other.test/page"}
+    response = client.put(
+        "/privacy/blocked-urls", json={"blocked_urls": [exact_rule]}, headers=HEADERS
+    )
+    assert response.status_code == 200
+    content = client.post("/browser/content", headers=headers,
+                          json={"browser_source_id": source_id, "content_text": "차단된 본문"})
+    assert content.status_code == 403
+    assert store.get_browser_content_record(source_id) is None
+
+    # 빈 목록은 명시적인 전체 차단 해제다.
+    response = client.put("/privacy/blocked-urls", json={"blocked_urls": []}, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["data"]["settings"]["blocked_urls"] == []
+
+    # 규칙은 같은 SQLite DB를 다시 연 Backend에서도 복원된다.
+    client.put("/privacy/blocked-urls", json={"blocked_urls": [rule]}, headers=HEADERS)
+    reopened = ActivityStore(store._db_path)
+    next_client = TestClient(create_app(
+        activity_store=reopened, browser_token="test-token", collection_interval=None,
+    ))
+    restored = next_client.get("/privacy").json()["data"]["settings"]["blocked_urls"]
+    assert restored == [rule]
+    blocked_again = next_client.post(
+        "/browser/source", headers=headers,
+        json={"browser": "chrome", "url": "https://child.example.test/again", "page_title": "차단"},
+    )
+    assert blocked_again.status_code == 403
+
+
+def test_exact_rule_matches_the_captured_address_before_creating_a_source(runtime):
+    """목록에서 차단한 실제 저장 URL은 다음 방문에 쿼리·fragment가 붙어도 다시 저장하지 않는다."""
+    client, _, store, _ = runtime
+    headers = {"Authorization": "Bearer test-token"}
+    base = "https://example.test/page"
+    page = {"browser": "chrome", "url": base + "?q=one#intro", "page_title": "페이지"}
+    captured = client.post("/browser/source", headers=headers, json=page)
+    assert captured.status_code == 200
+    saved = captured.json()["data"]["url"]
+    assert saved == base
+
+    def block_exact(url):
+        rules = {"blocked_urls": [{"kind": "exact", "value": url}]}
+        assert client.put("/privacy/blocked-urls", json=rules, headers=HEADERS).status_code == 200
+
+    block_exact(saved)
+    revisit = client.post("/browser/source", headers=headers, json={**page, "url": base + "?q=two#next"})
+    assert revisit.status_code == 403
+    assert len(store.get_recent_browser_source_records()) == 1
+
+    # 사용자가 직접 입력한 쿼리 한정 규칙은 원문 주소에서만 일치한다.
+    block_exact(page["url"])
+    assert client.post("/browser/source", headers=headers, json=page).status_code == 403
+    allowed = client.post("/browser/source", headers=headers, json={**page, "url": base + "?q=other"})
+    assert allowed.status_code == 200
+
+
+def test_blocked_browser_without_record_id_cannot_save_sources_or_content(runtime):
+    """구형 확장도 프로그램 차단 이후에는 독립 URL 또는 본문을 저장할 수 없다."""
+    client, _, store, _ = runtime
+    headers = {"Authorization": "Bearer test-token"}
+    page = {"browser": "chrome", "url": "https://example.test/page", "page_title": "페이지"}
+    first = client.post("/browser/source", headers=headers, json=page)
+    assert first.status_code == 200
+    source_id = first.json()["data"]["id"]
+    assert client.put("/privacy/blocked-processes", json={"blocked_processes": ["chrome.exe"]},
+                      headers=HEADERS).status_code == 200
+    assert client.post("/browser/source", headers=headers, json=page).status_code == 403
+    response = client.post("/browser/content", headers=headers, json={
+        "browser_source_id": source_id, "content_text": "저장하지 않을 본문",
+    })
+    assert response.status_code == 403
+    assert len(store.get_recent_browser_source_records()) == 1
+    assert store.get_browser_content_record(source_id) is None
+
+
+def test_stale_url_rules_precondition_preserves_other_clients_edit(runtime):
+    """같은 목록을 읽은 두 편집 중 뒤늦은 PUT은 먼저 반영된 차단 규칙을 지우지 않는다."""
+    client, _, store, _ = runtime
+    path = "/privacy/blocked-urls"
+    initial = client.get("/privacy").json()["data"]["settings"]["blocked_urls"]
+    before = url_rules_etag([UrlBlockRule(**rule) for rule in initial])
+    first = {"kind": "domain", "value": "first.example"}
+    second = {"kind": "domain", "value": "second.example"}
+    headers = {**HEADERS, "If-Match": before}
+
+    assert client.put(path, headers=headers, json={"blocked_urls": [first]}).status_code == 200
+    stale = client.put(path, headers=headers, json={"blocked_urls": [second]})
+    assert stale.status_code == 412
+    assert store.load_privacy_settings().blocked_urls == [UrlBlockRule(**first)]
+    current = client.get("/privacy").json()["data"]["settings"]["blocked_urls"]
+    assert current == [first]
+
+    # 최신 목록을 다시 읽어 보내면 기존 차단을 보존하며 새 규칙을 추가할 수 있다.
+    headers["If-Match"] = url_rules_etag([UrlBlockRule(**rule) for rule in current])
+    saved = client.put(path, headers=headers, json={"blocked_urls": [*current, second]})
+    assert saved.status_code == 200
+    assert saved.json()["data"]["settings"]["blocked_urls"] == [first, second]
+
+
+def test_invalid_url_block_rules_are_rejected(runtime):
+    """경로·와일드카드·잘못된 주소는 차단 규칙으로 저장하지 않는다."""
+    client, _, _, _ = runtime
+    for rule in (
+        {"kind": "domain", "value": "*.example.test"},
+        {"kind": "exact", "value": "file:///private"},
+        {"kind": "prefix", "value": "https://example.test/private?secret=1"},
+    ):
+        response = client.put(
+            "/privacy/blocked-urls", json={"blocked_urls": [rule]}, headers=HEADERS
+        )
+        assert response.status_code == 422
 
 
 def test_sensitive_browser_content_is_denied(runtime):

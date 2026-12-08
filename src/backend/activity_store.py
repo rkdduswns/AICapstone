@@ -2118,6 +2118,8 @@ class ActivityStore(ActivityDeletionMixin):
                         or not url.lower().startswith(("http://", "https://"))
                     ):
                         continue
+                    if privacy_policy is not None and privacy_policy.is_blocked_url(url):
+                        continue
                     browser_name = row["browser"]
                     application = (
                         "Google Chrome" if browser_name == "chrome"
@@ -2453,6 +2455,8 @@ class ActivityStore(ActivityDeletionMixin):
                         if browser_name not in {"chrome", "edge"}:
                             continue
                         if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+                            continue
+                        if privacy_policy is not None and privacy_policy.is_blocked_url(url):
                             continue
                         if not isinstance(page_title, str):
                             continue

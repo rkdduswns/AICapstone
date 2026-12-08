@@ -23,6 +23,10 @@ class FakePrivacyPolicy:
     ) -> bool:
         return application == "BlockedApp"
 
+    def is_blocked_url(self, url: str) -> bool:
+        """기본 테스트 정책에는 차단 URL이 없다."""
+        return False
+
     def sanitize_title(self, title: str) -> str:
         return title
 
@@ -358,6 +362,23 @@ def test_blocked_application_evidence_is_excluded() -> None:
     assert result.insufficient_evidence is True
     assert result.evidence == []
     assert generator.calls == []
+
+
+def test_url_blocked_during_generation_discards_answer(monkeypatch):
+    """생성 도중 차단된 웹 근거를 모델이 인용하지 않아도 답변 전체를 폐기한다."""
+    sensitive = "https://example.com/draft"
+    hits = [make_hit("chunk-1", url=sensitive), make_hit("chunk-2")]
+    service, _, generator = make_service(hits, {"chunk-1": "이후 차단될 내용", "chunk-2": "공개 자료"})
+
+    def generate(query, evidence):
+        assert len(evidence) == 2
+        monkeypatch.setattr(service.privacy_policy, "is_blocked_url", lambda url: url == sensitive)
+        return RAGAnswer(text="두 자료를 토대로 생성한 본문", evidence_ids=["chunk-2"])
+
+    monkeypatch.setattr(generator, "generate", generate)
+    result = service.answer(RAGRequest(query="두 자료의 내용은?"))
+    assert result.insufficient_evidence and result.evidence == []
+    assert "두 자료를 토대로" not in result.answer
 
 
 def test_unknown_evidence_reference_is_rejected() -> None:

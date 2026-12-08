@@ -34,6 +34,7 @@ class RecentRecordsWidget(QWidget):
         self.connected = False
         self.loaded = False
         self.records: list[ContextRecord] = []
+        self.restore_record_id = None
         self.original = OriginalFileEditor(port, self)
         self.original.changed.connect(lambda *_: self.refresh())
         self.original.failed.connect(lambda message: self.status.setText(message))
@@ -108,6 +109,7 @@ class RecentRecordsWidget(QWidget):
         self.original.close()
         self.client.close()
         self.connected = connected
+        self.restore_record_id = None
         self.loaded = False
         self._clear_rows()
         self.status.setText("조회 대기 — 최근 기록을 확인해 주세요." if connected
@@ -141,11 +143,21 @@ class RecentRecordsWidget(QWidget):
         self.button.setEnabled(False)
         self.client.refresh()
 
+    def refresh_after_rule_change(self) -> None:
+        """차단 전 표·본문과 진행 중 조회를 폐기하고 서버가 여전히 제공하는 작업만 복원한다."""
+        row = self.table.currentRow()
+        if 0 <= row < len(self.records):
+            self.restore_record_id = self.records[row].id
+        self.refresh_timer.stop()
+        self._clear_rows()
+        self.refresh(latest=True)
+
     def _show_records(self, records: list[ContextRecord]) -> None:
         """중복 누적 없이 목록을 교체하고 같은 ID가 있으면 선택을 복원한다."""
         self.loaded = True
         row = self.table.currentRow()
-        selected_id = self.records[row].id if 0 <= row < len(self.records) else None
+        selected_id = self.records[row].id if 0 <= row < len(self.records) else self.restore_record_id
+        self.restore_record_id = None
         with QSignalBlocker(self.table):
             self.records = records
             self.table.setRowCount(len(records))

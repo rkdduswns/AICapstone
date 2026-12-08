@@ -5,6 +5,9 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
+from shared.browser import UrlBlockRule
+from shared.browser_values import normalize_http_url
+
 SENSITIVE_PATTERNS = (
     re.compile(
         r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
@@ -24,6 +27,7 @@ class PrivacyPolicy:
     collection_paused: bool = False
     blocked_applications: set[str] = field(default_factory=set)
     redact_sensitive_titles: bool = True
+    blocked_urls: list[UrlBlockRule] = field(default_factory=list)
 
     def is_blocked(self, application: str, process_name: str) -> bool:
         """Check blocked applications without case sensitivity."""
@@ -32,6 +36,25 @@ class PrivacyPolicy:
             application.casefold() in blocked
             or process_name.casefold() in blocked
         )
+
+    def is_blocked_url(self, url: str) -> bool:
+        """원본 URL을 정규화해 도메인·전체 주소·접두 규칙을 일관되게 판정한다."""
+        try:
+            normalized = normalize_http_url(url)
+        except (TypeError, ValueError):
+            # 잘못된 주소는 새 수집과 기존 검색 모두에서 허용하지 않는다.
+            return True
+        parsed = urlsplit(normalized)
+        hostname = (parsed.hostname or "").casefold()
+        for rule in self.blocked_urls:
+            if rule.kind == "domain":
+                if hostname == rule.value or hostname.endswith("." + rule.value):
+                    return True
+            elif rule.kind == "exact" and normalized == rule.value:
+                return True
+            elif rule.kind == "prefix" and normalized.startswith(rule.value):
+                return True
+        return False
 
     def sanitize_title(self, title: str) -> str:
         """Redact common sensitive values from a window title."""

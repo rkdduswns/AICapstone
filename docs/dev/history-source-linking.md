@@ -44,7 +44,7 @@ URL은 기존 Backend 보호 규칙대로 query·fragment를 제거한 값을 �
 최대 100,000 UTF-16 단위까지 전송하며 경계에 걸린 문자는 통째로 제외한다.
 본문을 잘랐으면 `truncated: true`, 전체를 보냈으면 `false`를 본문 요청에 담는다.
 본문 저장이 성공한 뒤 팝업에서 일부만 저장됐는지 알 수 있다.
-본문 정제와 SPA 자동 갱신, URL 차단 규칙 적용은 후속 범위다.
+URL 차단 규칙은 서버가 출처와 본문을 저장하기 전에 확인한다.
 [activeTab 권한](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab)과
 [확장의 교차 출처 요청](https://developer.chrome.com/docs/extensions/develop/concepts/network-requests)을 기준으로 구성했다.
 

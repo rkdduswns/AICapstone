@@ -11,7 +11,9 @@ from shared.search_data import SourceMetadata
 def index_collected_source(store, embedding, policy, metadata, text, context_id,
                            *, document_id=None, browser_source_id=None):
     """모델 로드 전 수집은 텍스트 색인까지만 저장하고 가짜 임베딩으로 성공시키지 않는다."""
-    if policy.collection_paused or policy.is_blocked(metadata.application, metadata.process_name):
+    if (policy.collection_paused or policy.is_blocked(metadata.application, metadata.process_name)
+            or (metadata.browser is not None and metadata.browser.url is not None
+                and policy.is_blocked_url(metadata.browser.url))):
         raise ValueError("Collection is restricted")
     if isinstance(embedding, EmbeddingService):
         chunks = create_document_chunks(text, context_id, metadata, max_chunk_length=1000,
@@ -44,7 +46,7 @@ def prepare_search_index(store, embedding, policy):
         else:
             source = store.get_browser_source_record(source_id)
             body = store.get_browser_content_record(source_id)
-            if source is None or body is None:
+            if source is None or body is None or policy.is_blocked_url(source.url):
                 continue
             text = body.content_text
             location = {"browser": BrowserPage(source.browser, source.page_title, source.url)}

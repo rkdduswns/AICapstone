@@ -37,6 +37,7 @@ class ClipboardCollector:
             self._windows_clipboard_stamp if clipboard_reader is None else None
         )
         self._last_sequence: int | None = None
+        self._pending_read: tuple[tuple[int, int], str, str] | None = None
         self._last_content: tuple[str, str, str] | None = None
         self.reset_baseline()
 
@@ -50,12 +51,14 @@ class ClipboardCollector:
                 # 끄기는 OS 조회 실패와 무관하게 즉시 적용하고 다시 켤 때 새 기준을 읽는다.
                 self._last_sequence = None
                 self._last_content = None
+                self._pending_read = None
             self._enabled = enabled
 
     def reset_baseline(self) -> None:
         """수집·정책 경계의 시퀀스를 기준으로 삼아 비활성 기간에 복사한 내용을 건너뛴다."""
         self._last_sequence = self._stamp()[0] if self._stamp is not None else None
         self._last_content = None
+        self._pending_read = None
 
     @staticmethod
     def _windows_clipboard_stamp() -> tuple[int, int]:
@@ -105,6 +108,8 @@ class ClipboardCollector:
         kernel32.GlobalLock.restype = ctypes.c_void_p
         kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
         kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalSize.restype = ctypes.c_size_t
 
         if not user32.OpenClipboard(None):
             return None
@@ -115,13 +120,24 @@ class ClipboardCollector:
             # CF_UNICODETEXT = 13
             handle = user32.GetClipboardData(13)
             if not handle:
-                return None
+                # Clipboard가 열렸지만 Unicode 텍스트 형식이 없는 경우는 재시도할 필요가 없다.
+                return ""
 
             pointer = kernel32.GlobalLock(handle)
             if not pointer:
                 return None
 
-            return ctypes.wstring_at(pointer)
+            size_bytes = kernel32.GlobalSize(handle)
+            if size_bytes < ctypes.sizeof(ctypes.c_wchar):
+                return None
+            # NUL 종료가 깨진 비정상 클립보드에서도 무제한 메모리를 읽지 않는다.
+            char_count = min(
+                size_bytes // ctypes.sizeof(ctypes.c_wchar),
+                2 * MAX_CLIPBOARD_TEXT_LENGTH + 1,
+            )
+            # UTF-16의 한 문자는 두 코드 단위일 수 있다. 종단 없는 앞부분을 원문으로 저장하지 않는다.
+            data, terminator, _ = ctypes.wstring_at(pointer, char_count).partition("\0")
+            return data if terminator else ""
         finally:
             if pointer:
                 kernel32.GlobalUnlock(handle)
@@ -135,6 +151,8 @@ class ClipboardCollector:
         # 같은 폴링에서 감지한 스냅샷을 재사용해 다른 창의 시작 시각과 섞이지 않게 한다.
         activity = activity or self._activity_tracker.get_current_activity()
         if activity.collection_status != "collecting":
+            # 창을 확인할 수 없는 동안의 이벤트는 본문을 열지 않고 변경 번호만 소비한다.
+            self.reset_baseline()
             return None
 
         window = activity.window
@@ -146,6 +164,7 @@ class ClipboardCollector:
             window.application,
             window.process_name,
         ):
+            self.reset_baseline()
             return None
 
         stamp = self._stamp() if self._stamp is not None else None
@@ -153,26 +172,43 @@ class ClipboardCollector:
             sequence, owner = stamp
             if not sequence or sequence == self._last_sequence:
                 return None
-            self._last_sequence = sequence
-            if owner != window.process_id:
+            pending = self._pending_read
+            if (not activity.record_id or owner != window.process_id
+                    or (pending and pending[0][0] == sequence
+                        and (pending[0] != stamp or pending[1] != activity.record_id))):
+                # 잠금 해제 전 같은 PID의 다른 창으로 옮겼더라도 새 작업에 붙이지 않는다.
+                self._last_sequence = sequence
+                self._pending_read = None
                 return None
+            if not pending or pending[0] != stamp:
+                self._pending_read = (stamp, activity.record_id, self._now().isoformat())
         content = self._clipboard_reader()
         if stamp is not None and self._stamp() != stamp:
             return None  # 읽는 동안 다른 앱이 바꾼 내용을 현재 작업에 연결하지 않는다.
-        if not content or not content.strip() or len(content) > MAX_CLIPBOARD_TEXT_LENGTH:
+        if content is None:
+            # OpenClipboard가 잠겨 일시적으로 읽지 못한 경우 같은 시퀀스를 다음 폴링에서 재시도한다.
+            return None
+        if stamp is not None:
+            # 안정적으로 읽은 이벤트만 소비한다. 빈/민감/과대 텍스트도 재시도하지 않는다.
+            self._last_sequence = stamp[0]
+            captured_at = self._pending_read[2]
+            self._pending_read = None
+        if (not isinstance(content, str) or not content.strip()
+                or len(content) > MAX_CLIPBOARD_TEXT_LENGTH):
             return None
 
         if self._privacy_policy.contains_sensitive_data(content):
             return None
 
         identity = (window.application, timing.started_at, content)
-        if identity == self._last_content:
+        # Windows 시퀀스가 있으면 같은 내용을 다시 복사한 것도 별도 사용자 이벤트다.
+        if stamp is None and identity == self._last_content:
             return None
 
         record_id = self._get_store().save_clipboard_record(
             application=window.application,
             activity_started_at=timing.started_at,
-            captured_at=self._now().isoformat(),
+            captured_at=captured_at if stamp is not None else self._now().isoformat(),
             content=content,
         )
         self._last_content = identity

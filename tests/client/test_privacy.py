@@ -14,13 +14,17 @@ import pytest
 if sys.platform != "win32":
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 
+from client.basic_search_source import BasicSource
 from client.privacy_client import normalize_processes, read_privacy
 from client.window import MainWindow
-from shared.browser import UrlBlockRule
+from shared.browser import BrowserPage, UrlBlockRule
 from shared.privacy import PrivacyResponse, PrivacySettings, PrivacyState, RecordingStatus
 from shared.protocol import HealthResponse, HealthStatus
+from shared.records import ContextRecord
+from shared.search import SearchRequest, SearchResults
+from shared.search_data import DocumentChunk
 
 GOOD = asdict(PrivacyResponse(PrivacyState(PrivacySettings(False, []),
                                          RecordingStatus(True, "allowed"))))
@@ -60,6 +64,8 @@ def server():
                 settings["gets"] += 1
                 self.send_json(settings["body"] or settings["state"],
                                settings["status"], settings["delay"])
+            elif self.path in settings.get("routes", {}):
+                self.send_json({"ok": True, "error": None, "data": settings["routes"][self.path]}, 200, 0)
             else:
                 self.send_error(404)
 
@@ -415,3 +421,141 @@ def test_clipboard_change_requires_confirmation(app, window, server):
     wait_for(app, lambda: "적용 여부 미확인" in privacy.notice.text())
     assert "미확인" in privacy.clipboard_status.text()
     assert not privacy.clipboard_toggle.isEnabled()
+
+
+def choose_block_url(monkeypatch, window, view, row, choose):
+    """우클릭 실제 메뉴에서 URL 명령을 골라 대화창에 전달된 출처로만 선택한다."""
+    class PickingMenu(QMenu):
+        def exec(self, _pos):
+            """실제 QAction의 사용 가능 여부를 확인하고 메뉴의 선택을 돌려준다."""
+            action, = [action for action in self.actions() if action.text().startswith("URL 차단")]
+            assert action.isEnabled()
+            return action
+
+    class Picker:
+        @staticmethod
+        def getItem(_parent, _title, _label, urls, *_):
+            """표시될 URL을 확인하고 테스트에서 지정한 선택을 반환한다."""
+            return choose(urls)
+
+    monkeypatch.setattr("client.window.QMenu", PickingMenu)
+    monkeypatch.setattr("client.window.QInputDialog", Picker)
+    window._record_menu(view, view.visualRect(view.model().index(row, 0)).center())
+
+
+@pytest.mark.parametrize("source_tab", ["recent", "search", "semantic"])
+def test_block_clicked_web_source(app, window, server, monkeypatch, source_tab):
+    """세 목록에서 기존 선택과 제목이 같아도 우클릭 행의 실제 URL만 서버 목록에 병합한다."""
+    settings = server[1]["state"]["data"]["settings"]
+    settings["blocked_urls"] = [{"kind": "domain", "value": "original.test"}]
+    privacy = connect(app, window)
+    privacy.urls.value.setText("draft.test")
+    privacy.urls.add_button.click()
+    # 마지막 폴링 뒤 다른 앱에서 저장한 규칙도 우클릭 시 다시 확인한다.
+    settings["blocked_urls"].append({"kind": "prefix", "value": "https://other.test/private/"})
+    stamp = "2026-05-01T12:00:00+09:00"
+    first, second = "https://source.test/one", "https://source.test/two?a=2#x"
+    records = [
+        ContextRecord(str(i), "Chrome", "chrome.exe", "같은 제목", stamp, stamp, 10, 1,
+                      BrowserPage("chrome", "페이지", url)) for i, url in enumerate((first, second), 1)
+    ]
+    if source_tab == "recent":
+        window.tabs.setCurrentWidget(window.recent)
+        window.recent.client.close()
+        window.recent._show_records(records)
+        view = window.recent.table
+    elif source_tab == "search":
+        window.tabs.setCurrentWidget(window.search)
+        window.search._show_results(SearchResults(SearchRequest(), records, False))
+        view = window.search.table
+    else:
+        window.tabs.setCurrentWidget(window.search)
+        window.search.results.setCurrentWidget(window.semantic)
+        chunks = [
+            DocumentChunk("two", None, 0, "가나다", BasicSource("페이지", "웹", second, None, False)),
+            DocumentChunk("one", None, 0, "가", BasicSource("페이지", "웹", first, None, False)),
+        ]
+        window.semantic._show_results(chunks)
+        window.semantic.result_order.setCurrentIndex(window.semantic.result_order.findData("shortest"))
+        view = window.semantic.table
+    view.selectRow(0)
+
+    def choose(urls):
+        assert urls == [second]
+        return second, True
+
+    choose_block_url(monkeypatch, window, view, 1, choose)
+    wait_for(app, lambda: "URL 차단을 적용" in window.block_notice.text())
+    expected = [UrlBlockRule("domain", "original.test"), UrlBlockRule("exact", second),
+                UrlBlockRule("prefix", "https://other.test/private/")]
+    assert server[1]["writes"] == [("/privacy/blocked-urls", {"blocked_urls": [asdict(rule) for rule in expected]}, "desktop")]
+    assert privacy.state.settings.blocked_urls == expected
+    assert set(privacy.urls.draft) == {*expected, UrlBlockRule("domain", "draft.test")} and privacy.urls.dirty
+    privacy.block_url(second)
+    wait_for(app, lambda: "이미 차단" in window.block_notice.text())
+    assert len(server[1]["writes"]) == 1
+
+
+def test_history_block_uses_matching_materials_and_explicit_choice(app, window, server, monkeypatch):
+    """선택한 작업에 연결된 URL만 제시하고 취소·선택 변경·다른 작업의 자료는 적용하지 않는다."""
+    server[1]["state"]["data"]["settings"]["blocked_urls"] = []
+    stamp = "2026-05-01T12:00:00+09:00"
+    urls = ["https://one.test/post", "https://two.test/page"]
+    rows = [{"id": key, "application": "Chrome", "window_title": "https://title.test/",
+             "started_at": stamp, "last_active_at": stamp, "active_duration_ms": 1, "process_name": "chrome.exe"}
+            for key in (12, 11)]
+    routes = server[1]["routes"] = {
+        "/records/timeline": {"records": rows, "before": None},
+        "/records/12/materials": {"documents": [], "web_pages": [
+            {"context_id": 12, "page_title": "자료", "url": url} for url in [*urls, urls[0]]
+        ]},
+        "/records/11/materials": {"documents": [], "web_pages": [
+            {"context_id": 12, "page_title": "다른 작업", "url": urls[0]}
+        ]},
+    }
+    connect(app, window)
+    history = window.history
+    view = history.activities
+    wait_for(app, lambda: history.material_record_id == 12)
+
+    def cancel(choices):
+        assert choices == urls
+        return "", False
+
+    choose_block_url(monkeypatch, window, view, 0, cancel)
+
+    def switch_record(choices):
+        assert choices == urls
+        view.setCurrentRow(1)
+        return choices[0], True
+
+    choose_block_url(monkeypatch, window, view, 0, switch_record)
+    wait_for(app, lambda: history.material_client.reply is None)
+    assert not history.material_urls and history.material_record_id is None and not server[1]["writes"]
+    routes["/records/11/materials"] = {"documents": [], "web_pages": []}
+    view.setCurrentRow(0)
+    wait_for(app, lambda: history.material_record_id == 12)
+    choose_block_url(monkeypatch, window, view, 0, lambda choices: (choices[1], True))
+    wait_for(app, lambda: "URL 차단을 적용" in window.block_notice.text())
+    assert server[1]["writes"][0][1] == {"blocked_urls": [{"kind": "exact", "value": urls[1]}]}
+
+
+def test_context_block_rejects_unsupported_limit_and_unconfirmed_write(app, window, server):
+    """기능 미지원·규칙 포화는 저장하지 않고 쓰기 결과가 요청과 다르면 성공으로 표시하지 않는다."""
+    settings = server[1]["state"]["data"]["settings"]
+    settings["blocked_urls"] = None
+    privacy = connect(app, window)
+    url = "https://source.test/page"
+    privacy.block_url(url)
+    assert "지원" in window.block_notice.text() and not server[1]["writes"]
+    settings["blocked_urls"] = [{"kind": "domain", "value": f"{i:03}.test"} for i in range(100)]
+    privacy.client.refresh()
+    wait_for(app, lambda: privacy.urls.editable)
+    privacy.block_url(url)
+    wait_for(app, lambda: "최대" in window.block_notice.text())
+    assert not server[1]["writes"]
+    settings["blocked_urls"] = []
+    server[1]["apply"] = False
+    privacy.block_url(url)
+    wait_for(app, lambda: "미확인" in window.block_notice.text())
+    assert len(server[1]["writes"]) == 1 and privacy.state is None and privacy.pending_url is None

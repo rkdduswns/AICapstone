@@ -7,7 +7,9 @@ from fastapi import Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, field_validator
 from starlette.exceptions import HTTPException
 
-from backend.privacy_settings import normalize_blocked_processes
+from backend.privacy_settings import normalize_blocked_processes, read_blocked_urls
+from shared.browser import UrlBlockRule
+from shared.browser_values import url_rules_etag
 from shared.clipboard import (
     CLIPBOARD_ENTRIES_LIMIT,
     RECORD_CLIPBOARD_PATH,
@@ -17,6 +19,7 @@ from shared.clipboard import (
 )
 from shared.privacy import (
     BLOCKED_PROCESSES_PATH,
+    BLOCKED_URLS_PATH,
     CLIPBOARD_SETTING_PATH,
     PAUSED_PATH,
     PRIVACY_PATH,
@@ -41,6 +44,19 @@ class ClipboardSettingRequest(BaseModel):
     clipboard_enabled: bool
 
 
+class BlockedUrlsRequest(BaseModel):
+    """차단 URL 규칙을 엄격하게 검증하고 중복·비정규 입력을 정리한다."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    blocked_urls: list[UrlBlockRule]
+
+    @field_validator("blocked_urls", mode="before")
+    @classmethod
+    def normalize(cls, rules: object) -> list[UrlBlockRule]:
+        """JSON 규칙 객체를 정규형으로 바꾼 뒤 UI와 같은 검증을 적용한다."""
+        return read_blocked_urls(rules)
+
+
 class BlockedProcessesRequest(BaseModel):
     """실행 파일 이름만 정규화하며 경로나 패턴을 차단 규칙으로 해석하지 않는다."""
 
@@ -57,7 +73,7 @@ class BlockedProcessesRequest(BaseModel):
 def install_client_routes(app: FastAPI) -> None:
     """별도 가상 응답 없이 실제 Backend 상태와 저장 내용을 Client 규격으로 반환한다."""
     def state() -> dict:
-        """설정과 같은 정책으로 현재 창을 판정하고 미지원 URL 설정은 None으로 남긴다."""
+        """설정과 같은 정책으로 현재 창을 판정하고 적용된 URL 규칙을 함께 반환한다."""
         policy = app.state.browser_privacy_policy
         activity = app.state.activity_tracker.get_current_activity()
         reason = {
@@ -66,7 +82,7 @@ def install_client_routes(app: FastAPI) -> None:
         }[activity.collection_status]
         return asdict(PrivacyResponse(PrivacyState(
             PrivacySettings(policy.collection_paused, sorted(policy.blocked_applications),
-                            app.state.clipboard_enabled, None),
+                            app.state.clipboard_enabled, list(policy.blocked_urls)),
             RecordingStatus(reason == "allowed", reason),
         )))
 
@@ -132,6 +148,18 @@ def install_client_routes(app: FastAPI) -> None:
     async def change_clipboard(payload: ClipboardSettingRequest):
         """사용 여부를 저장·적용하며 기존 복사 기록은 삭제하지 않는다."""
         app.state.update_privacy_settings({"clipboard_enabled": payload.clipboard_enabled})
+        return state()
+
+    @app.put(BLOCKED_URLS_PATH, dependencies=[Depends(desktop_write)])
+    async def change_blocked_urls(payload: BlockedUrlsRequest, request: Request):
+        """조건부 변경은 클라이언트가 읽은 URL 규칙이 현재 값과 같을 때만 적용한다."""
+        expected = request.headers.get("if-match")
+        if expected is not None and expected != url_rules_etag(app.state.browser_privacy_policy.blocked_urls):
+            raise HTTPException(412, detail="URL block rules changed")
+        # 한 서버 이벤트 루프에서 태그 비교와 설정 저장 사이에 다른 쓰기가 끼어들지 않는다.
+        app.state.update_privacy_settings({
+            "blocked_urls": [asdict(rule) for rule in payload.blocked_urls],
+        })
         return state()
 
     @app.get(RECORD_CLIPBOARD_PATH)

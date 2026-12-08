@@ -1,5 +1,6 @@
 """소스 경로 없이 실제 Windows EXE의 HTTP·문서 추출·Qt 연결을 검증한다."""
 
+import argparse
 import io
 import json
 import os
@@ -58,6 +59,9 @@ def stop(process: subprocess.Popen) -> None:
 
 def main() -> None:
     """빌드 산출물 사본을 한글/공백 경로에서 실행하고 실제 결과만 JSON에 기록한다."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--github-clipboard", action="store_true", help="GitHub 제공 VM에서 실제 Windows 복사를 검사")
+    args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     if sys.platform != "win32":
         raise SystemExit("Windows EXE 검증은 Windows에서 실행해 주세요.")
@@ -120,6 +124,11 @@ def main() -> None:
                 assert request("/activity/current")["ok"] is True
                 assert request("/records/recent?limit=20")["ok"] is True
                 checks["activity_and_sqlite"] = True
+                if args.github_clipboard:
+                    from clipboard_windows_smoke import verify_clipboard
+
+                    verify_clipboard(port, request)
+                    checks["windows_clipboard_to_selected_record"] = True
                 docx = io.BytesIO()
                 document = Document()
                 document.add_paragraph("강써치 DOCX smoke")

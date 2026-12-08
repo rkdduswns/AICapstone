@@ -6,7 +6,7 @@ from backend.activity_store import ActivityStore
 from backend.app import create_app
 from backend.privacy import PrivacyPolicy
 from shared.activity import ActiveWindow
-from shared.browser import BrowserPage
+from shared.browser import BrowserPage, UrlBlockRule
 from shared.document import LocalDocument
 from shared.search_data import DocumentChunk, SourceMetadata
 
@@ -245,6 +245,26 @@ def test_semantic_search_returns_web_url_for_web_source(tmp_path):
     assert hit["record"]["id"] == "web-1"
     assert hit["context_id"] == "1"
     assert hit["record"]["browser"]["url"] == "https://example.com/research"
+
+
+
+def test_semantic_search_excludes_urls_blocked_after_capture(tmp_path):
+    """이미 색인된 웹 본문도 URL 규칙 적용 후 의미 검색과 RAG 후보에서 제외한다."""
+    store = ActivityStore(tmp_path / "blocked-web.db")
+    _add_web(
+        store,
+        text="A relevant article that was captured before the URL was blocked",
+        vector=[1.0] + [0.0] * 383,
+    )
+    policy = PrivacyPolicy(blocked_urls=[UrlBlockRule("domain", "example.com")])
+
+    response = _client(store, FakeEmbeddingService(), policy).post(
+        "/records/semantic-search",
+        json={"query": "relevant article", "source_type": "web"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["hits"] == []
 
 
 def test_semantic_search_excludes_unrelated_similarity(tmp_path):

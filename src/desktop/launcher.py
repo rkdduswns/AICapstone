@@ -3,6 +3,7 @@
 import getpass
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -16,7 +17,7 @@ from PySide6.QtCore import (
     QStandardPaths,
     QTimer,
 )
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtNetwork import QAbstractSocket, QLocalServer, QLocalSocket, QNetworkProxy, QTcpSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from client.backend_client import read_version
@@ -55,6 +56,11 @@ class BackendSupervisor(QObject):
         self.db_path = db_path
         self.state = "new"
         self.process: subprocess.Popen | None = None
+        self.ollama_process: subprocess.Popen | None = None
+        self.ollama_socket = QTcpSocket(self)
+        self.ollama_socket.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self.ollama_socket.connected.connect(self.ollama_socket.disconnectFromHost)
+        self.ollama_socket.errorOccurred.connect(self._start_ollama_if_missing)
         self.control: WindowsStopSignal | None = None
         self.shutdown_clean = True
         self._locked = False
@@ -142,10 +148,40 @@ class BackendSupervisor(QObject):
                 self._fail("서버가 종료되었습니다. 연결 확인을 눌러 다시 시작해 주세요.")
 
     def _connection_changed(self, connected: bool) -> None:
-        """재사용하던 외부 서버와 연결이 끊기면 다음 확인 때 포트를 다시 조사한다."""
+        """연결 성공 시 설치된 로컬 Ollama를 확인하고, 외부 서버 단절은 재시도할 수 있게 한다."""
         if not connected and self.state == "ready_external":
             self.state = "failed"
             self.window.management.button.setEnabled(True)
+        if connected and self.state in {"ready_external", "ready_owned"} and sys.platform == "win32":
+            endpoint = os.environ.get("CONTEXTTRACE_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+            if (endpoint in {"http://127.0.0.1:11434", "http://localhost:11434"}
+                    and self.ollama_socket.state() == QAbstractSocket.SocketState.UnconnectedState):
+                self.ollama_socket.connectToHost("127.0.0.1", 11434)
+
+    def _start_ollama_if_missing(self, error: QAbstractSocket.SocketError) -> None:
+        """기본 포트가 비었을 때만 설치된 Ollama를 시작한다. 설치나 모델 다운로드는 하지 않는다."""
+        if (error != QAbstractSocket.SocketError.ConnectionRefusedError
+                or self.state not in {"ready_external", "ready_owned"}
+                or (self.ollama_process is not None and self.ollama_process.poll() is None)):
+            return
+        executable = shutil.which("ollama.exe")
+        if not executable:
+            for variable, directory in (("LOCALAPPDATA", "Programs/Ollama"), ("ProgramFiles", "Ollama")):
+                root = os.environ.get(variable)
+                if root and (candidate := Path(root) / directory / "ollama.exe").is_file():
+                    executable = str(candidate)
+                    break
+        if not executable:
+            return
+        try:
+            # Ollama는 다른 앱도 사용하는 로컬 서비스다. 강써치가 종료하는 Backend와 구분한다.
+            self.ollama_process = subprocess.Popen(
+                [executable, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                env={**os.environ, "OLLAMA_HOST": "127.0.0.1:11434"},
+            )
+        except OSError:
+            self.ollama_process = None
 
     def _health_received(self, payload: bytes) -> None:
         """같은 API의 엄격한 식별 검증을 사용하고 준비 신호가 없는 worker는 신뢰하지 않는다."""
@@ -292,6 +328,7 @@ class BackendSupervisor(QObject):
 
     def _close_client_connections(self) -> None:
         """읽기 폴링과 Qt의 유휴 연결을 먼저 닫아 같은 포트로 정상 재실행할 수 있게 한다."""
+        self.ollama_socket.abort()
         self.window.management.activity.stop()
         self.window.management.privacy.client.stop()
         for request in self.window.findChildren(_REQUEST_TYPE):
