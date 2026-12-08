@@ -1,5 +1,7 @@
 """개별 작업 기록과 연결 자료를 조회하고 원본 수정·삭제를 제공한다."""
 
+from pathlib import PureWindowsPath
+
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,6 +19,7 @@ from client.json_request import JsonRequest
 from client.material_links import MaterialLinks
 from client.original_file import OriginalFileEditor, SourceOptions
 from client.record_details import RecordDetailsDialog, data_object
+from client.records_client import read_primary_material
 from client.time_values import format_duration, format_timestamp, parse_timestamp
 from shared.activity import ACTIVITY_HISTORY_PATH
 
@@ -123,8 +126,9 @@ class HistoryWidget(QWidget):
             item = self.activities.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == record_id:
                 item.setData(Qt.ItemDataRole.UserRole + 1, path)
-                if item == self.activities.currentItem():
-                    self._show_materials(index)
+                row = item.data(Qt.ItemDataRole.UserRole + 2)
+                self._display_row(item, row | {"original_file_path": path, "primary_material": None})
+                self.refresh()
                 break
 
     def showEvent(self, event):
@@ -187,9 +191,9 @@ class HistoryWidget(QWidget):
                 if replacing:
                     self.activities.clear()
                 for row in rows:
-                    self.activities.addItem(f"{format_timestamp(row['started_at'])} · {row['application']} · {row['window_title']}")
+                    self.activities.addItem("")
                     item = self.activities.item(self.activities.count() - 1)
-                    item.setData(Qt.ItemDataRole.UserRole + 2, row)
+                    self._display_row(item, row)
                     item.setData(Qt.ItemDataRole.UserRole, row["id"])
                     item.setData(Qt.ItemDataRole.UserRole + 1, row.get("original_file_path"))
                     if row["id"] == selected_id:
@@ -208,6 +212,17 @@ class HistoryWidget(QWidget):
             if any(not {"process_name", "active_duration_ms"} <= row.keys()
                    or not (row.get("ended_at") or row.get("last_active_at")) for row in rows[:200]):
                 self.activity_client.get(f"{ACTIVITY_HISTORY_PATH}?limit=200")
+
+    @staticmethod
+    def _display_row(item, row):
+        """목록에서 선택 전에도 실제 등록된 1번 자료를 확인할 수 있게 한다."""
+        text = f"{format_timestamp(row['started_at'])} · {row['application']} · {row['window_title']}"
+        primary = read_primary_material(row.get("primary_material"))
+        if primary:
+            text += f" · 연결 자료 1 · {primary.value}"
+        item.setText(text)
+        item.setToolTip(primary.value if primary else "")
+        item.setData(Qt.ItemDataRole.UserRole + 2, row)
 
     def _activity_received(self, payload):
         """보조 API가 준 식별자·시각·실행 파일명만 검증해 서로 다른 작업의 필드가 섞이지 않게 한다."""
@@ -243,7 +258,10 @@ class HistoryWidget(QWidget):
     @staticmethod
     def _summary(row, path):
         """제공된 시각·실행 파일 정보를 표시하고 구형 또는 오래된 행에서는 누락을 명시한다."""
-        lines = [f"원본 파일 · {path}", ""] if path else []
+        primary = read_primary_material(row.get("primary_material"))
+        lines = [f"연결 자료 1 · {primary.value}"] if primary else []
+        if path and not (primary and primary.kind == "file" and PureWindowsPath(path) == PureWindowsPath(primary.value)):
+            lines.append(f"원본 파일 · {path}")
         lines.append(f"프로그램: {row['application']}")
         process = row.get("process_name") or "서버 미제공"
         if row.get("process_id"):
@@ -263,14 +281,21 @@ class HistoryWidget(QWidget):
         row = self.record_info(item)
         path = item.data(Qt.ItemDataRole.UserRole + 1)
         dialog = RecordDetailsDialog(self.list_client.port, row["id"], self._summary(row, path), self,
-                                     original_path=path)
+                                     original_path=path, primary=read_primary_material(row.get("primary_material")))
         dialog.setProperty("timelineRow", item.data(Qt.ItemDataRole.UserRole + 2))
         dialog.open()
 
     def refresh_materials(self):
-        """차단 상태 변경은 외부 파일 재연결을 유발하지 않고 선택 작업의 연결 자료만 다시 읽는다."""
+        """차단 규칙 변경 직후 옛 대표 URL을 지운 뒤 목록과 현재 작업의 자료를 다시 읽는다."""
         if self.connected:
+            for index in range(self.activities.count()):
+                item = self.activities.item(index)
+                row = item.data(Qt.ItemDataRole.UserRole + 2)
+                if row.get("primary_material") or item.data(Qt.ItemDataRole.UserRole + 1):
+                    self._display_row(item, row | {"primary_material": None, "original_file_path": None})
+                    item.setData(Qt.ItemDataRole.UserRole + 1, None)
             self._show_materials(self.activities.currentRow(), retry_original=False)
+            self.refresh()
 
     def _show_materials(self, index, *, retry_original=True):
         """선택이 바뀌면 옛 요청을 취소하고 원본을 첫 줄에 먼저 표시한다."""
@@ -292,8 +317,10 @@ class HistoryWidget(QWidget):
         path = item.data(Qt.ItemDataRole.UserRole + 1)
         if retry_original:
             self.original.selected(record_id, path)
-        if path:
-            self.materials.show_materials(record_id, path)
+        row = item.data(Qt.ItemDataRole.UserRole + 2)
+        primary = read_primary_material(row.get("primary_material"))
+        if primary or path:
+            self.materials.show_materials(record_id, path, primary=primary)
         self.material_client.get(f"/records/{record_id}/materials")
 
     def _materials_failed(self, *_):
@@ -312,7 +339,14 @@ class HistoryWidget(QWidget):
         record_id = item.data(Qt.ItemDataRole.UserRole)
         try:
             data = data_object(payload)
-            urls = self.materials.show_materials(record_id, path, data["documents"], data["web_pages"])
+            row = item.data(Qt.ItemDataRole.UserRole + 2)
+            path = data.get("original_file_path", path)
+            raw = data.get("primary_material", row.get("primary_material"))
+            primary = read_primary_material(raw)
+            urls = self.materials.show_materials(record_id, path, data["documents"], data["web_pages"], primary=primary)
+            if raw != row.get("primary_material") or path != row.get("original_file_path"):
+                self._display_row(item, row | {"primary_material": raw, "original_file_path": path})
+                item.setData(Qt.ItemDataRole.UserRole + 1, path)
         except (ValueError, KeyError, TypeError):
             self._materials_failed()
             return

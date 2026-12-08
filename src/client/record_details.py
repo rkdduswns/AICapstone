@@ -16,6 +16,7 @@ from client.clipboard_widget import ClipboardWidget
 from client.document_content_client import DocumentContentClient
 from client.json_request import JsonRequest
 from client.material_links import MaterialLinks
+from client.records_client import read_primary_material
 from client.time_values import format_timestamp
 from client.web_content_client import WebContentClient
 from client.window_geometry import fit_window
@@ -33,10 +34,11 @@ def data_object(payload):
 class RecordDetailsDialog(QDialog):
     """더블클릭한 ID에 고정하고 목록 갱신과 독립적으로 필요한 탭만 조회한다."""
 
-    def __init__(self, port, record_id, summary, parent, *, original_path=None, browser=None, document=None):
+    def __init__(self, port, record_id, summary, parent, *, original_path=None, browser=None, document=None, primary=None):
         super().__init__(parent)
         self.record_id = str(record_id)
         self.original_path = original_path
+        self.primary = primary
         self.browser, self.document = browser, document
         self.setWindowTitle(f"강써치 — 작업 #{self.record_id} 상세")
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
@@ -97,8 +99,11 @@ class RecordDetailsDialog(QDialog):
         """서버가 이 작업에 연결한 문서와 웹페이지의 전체 경로와 수집 시각을 표시한다."""
         try:
             data = data_object(payload)
+            if "primary_material" in data:
+                self.primary = read_primary_material(data["primary_material"])
+            self.original_path = data.get("original_file_path", self.original_path)
             self.materials.show_materials(
-                self.record_id, self.original_path, data["documents"], data["web_pages"], detailed=True,
+                self.record_id, self.original_path, data["documents"], data["web_pages"], primary=self.primary, detailed=True,
             )
         except (ValueError, TypeError, KeyError):
             self._failed(self.materials, "연결 자료 응답을 읽을 수 없습니다.")

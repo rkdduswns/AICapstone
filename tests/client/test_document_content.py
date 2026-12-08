@@ -252,8 +252,9 @@ def test_lazy_plain_text_file_path_refresh_and_empty(app, window, server):
     """파일 목록·상세·본문의 출처를 유지하고 지연 조회·일부 본문·빈 결과를 구분한다."""
     widget = open_records(app, window)
     assert server[1]["requests"] == [] and PDF.file_path in window.recent.detail.toPlainText()
-    assert window.recent.table.item(0, 4).text() == PDF.file_path
-    assert window.recent.table.item(0, 4).toolTip() == PDF.file_path
+    # 문서 본문과 출처 경로가 있어도 서버가 대표 자료를 지정하기 전에는 목록의 1번은 비어 있다.
+    assert window.recent.table.item(0, 4).text() == "—"
+    assert PDF.file_path not in window.recent.table.item(0, 4).toolTip()
     window.recent.detail_tabs.setCurrentWidget(widget)
     wait_for(app, lambda: widget.loaded)
     assert widget.text.toPlainText() == TEXT and widget.text.isReadOnly()

@@ -1,6 +1,9 @@
 """최근 저장 기록 목록과 새로고침 화면. DB를 직접 읽거나 쓰지 않는다."""
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer
+from pathlib import PureWindowsPath
+
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -24,6 +27,7 @@ from client.record_details import RecordDetailsDialog
 from client.records_client import RecordsClient
 from client.time_values import format_duration, format_timestamp
 from client.web_content_widget import WebContentWidget
+from shared.browser_values import normalize_http_url
 from shared.records import RECENT_RECORDS_LIMIT, ContextRecord
 
 
@@ -67,7 +71,7 @@ class RecentRecordsWidget(QWidget):
         layout.addWidget(self.manual_button)
         layout.addWidget(self.sources)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["프로그램", "창 제목", "마지막 활성", "활성 시간", "연결 자료"])
+        self.table.setHorizontalHeaderLabels(["프로그램", "창 제목", "마지막 활성", "활성 시간", "연결 자료 1"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -88,7 +92,7 @@ class RecentRecordsWidget(QWidget):
         self.open_file_button = QPushButton("파일 열기")
         self.open_file_button.clicked.connect(self._open_selected_file)
         self.open_url_button = QPushButton("URL 열기")
-        self.open_url_button.clicked.connect(lambda: self.web_content.open_button.click())
+        self.open_url_button.clicked.connect(self._open_selected_url)
         for button in (self.open_file_button, self.open_url_button):
             button.setEnabled(False)
             selected.addWidget(button)
@@ -179,8 +183,7 @@ class RecentRecordsWidget(QWidget):
                 values = (record.application, record.window_title or "(제목 없음)",
                           format_timestamp(record.last_active_at),
                           format_duration(record.active_duration_ms),
-                          record.original_file_path or (record.document.file_path if record.document else None)
-                          or (record.browser.url if record.browser else None) or "—")
+                          record.primary_material.value if record.primary_material else "—")
                 for column, value in enumerate(values):
                     # 기본 표 항목은 문자열을 HTML로 해석하지 않는다. 원문은 아래 상세란에 보존한다.
                     item = QTableWidgetItem(value)
@@ -232,7 +235,7 @@ class RecentRecordsWidget(QWidget):
         self.original.selected(int(record.id) if editable else None, record.original_file_path)
         self.clipboard.set_record(record.id)
         self.web_content.set_record(record)
-        self.open_url_button.setEnabled(self.web_content.open_button.isEnabled())
+        self.open_url_button.setEnabled(bool(self._selected_url()))
         path = self._selected_file()
         self.open_file_button.setEnabled(path is not None)
         self.open_file_button.setText(file_action(path) if path else "파일 열기")
@@ -247,6 +250,9 @@ class RecentRecordsWidget(QWidget):
         row = self.table.currentRow()
         if self.connected and 0 <= row < len(self.records):
             record = self.records[row]
+            primary = record.primary_material
+            if primary and primary.kind == "file":
+                return local_material(primary.value)
             return local_material(record.original_file_path or (record.document.file_path if record.document else None))
         return None
 
@@ -256,28 +262,64 @@ class RecentRecordsWidget(QWidget):
         if path:
             open_local_material(self, path)
 
+    def _selected_url(self):
+        """첫 번째 자료가 웹 주소이면 최신 수집 페이지보다 그 주소를 먼저 연다."""
+        row = self.table.currentRow()
+        if self.connected and 0 <= row < len(self.records):
+            record = self.records[row]
+            primary = record.primary_material
+            if primary and primary.kind == "web":
+                return primary.value
+            return record.browser.url if record.browser else None
+        return None
+
+    def _open_selected_url(self):
+        """사용자가 클릭한 시점에도 선택한 작업의 실제 주소를 다시 확인한다."""
+        address = self._selected_url()
+        if address and not QDesktopServices.openUrl(QUrl(normalize_http_url(address))):
+            self.status.setText("기본 브라우저에서 주소를 열 수 없습니다.")
+
     @staticmethod
     def _summary(record):
-        """목록 상세와 별도 창에 같은 원본 경로·창 제목·시간을 표시한다."""
-        browser_text = "\n브라우저 출처: 없음 / 서버 미제공"
-        if record.browser is not None:
+        """첫 번째 자료를 맨 위에 두고 같은 위치를 반복하지 않으면서 수집 당시 정보도 표시한다."""
+        lines, seen = [], set()
+
+        def add_location(kind, value, label):
+            key = (kind, PureWindowsPath(value) if kind == "file" else normalize_http_url(value))
+            if key not in seen:
+                seen.add(key)
+                lines.append(f"{label}{value}")
+
+        primary = record.primary_material
+        if primary:
+            add_location(primary.kind, primary.value, "연결 자료 1 · ")
+        if record.original_file_path:
+            add_location("file", record.original_file_path, "원본 파일 · ")
+        if lines:
+            lines.append("")
+        lines.extend((
+            f"프로그램: {record.application} · 프로세스: {record.process_name}",
+            f"시작: {format_timestamp(record.started_at)}",
+            f"마지막 활성: {format_timestamp(record.last_active_at)}",
+            f"활성 시간: {format_duration(record.active_duration_ms)}",
+            f"창 제목: {record.window_title or '(제목 없음)'}",
+        ))
+        if record.browser:
             page = record.browser
-            browser_name = "Google Chrome" if page.browser == "chrome" else "Microsoft Edge"
-            browser_text = (f"\n브라우저: {browser_name}\n페이지 제목: {page.page_title or '(제목 없음)'}"
-                            f"\nURL: {page.url or '없음 (새 탭·내부 페이지 등)'}")
-        document_text = "\n파일 출처: 없음 / 서버 미제공"
-        if record.document is not None:
-            document_text = (f"\n문서 유형: {record.document.file_type.upper()}"
-                             f"\n본문 추출 당시 경로: {record.document.file_path}")
-        # 작업의 실제 원본 위치를 다른 연결 자료보다 먼저 보여준다.
-        original = record.original_file_path
-        return (
-            (f"연결 자료\n원본 파일 · {original}\n\n" if original else "") +
-            f"프로그램: {record.application} · 프로세스: {record.process_name}\n"
-            f"시작: {format_timestamp(record.started_at)}\n"
-            f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
-            f"활성 시간: {format_duration(record.active_duration_ms)}\n"
-            f"창 제목: {record.window_title or '(제목 없음)'}" + browser_text + document_text)
+            name = "Google Chrome" if page.browser == "chrome" else "Microsoft Edge"
+            lines.extend((f"브라우저: {name}", f"페이지 제목: {page.page_title or '(제목 없음)'}"))
+            if page.url:
+                add_location("web", page.url, "URL: ")
+            else:
+                lines.append("URL: 없음 (새 탭·내부 페이지 등)")
+        else:
+            lines.append("브라우저 출처: 없음 / 서버 미제공")
+        if record.document:
+            lines.append(f"문서 유형: {record.document.file_type.upper()}")
+            add_location("file", record.document.file_path, "본문 추출 당시 경로: ")
+        else:
+            lines.append("파일 출처: 없음 / 서버 미제공")
+        return "\n".join(lines)
 
     def _open_details(self, row, _column):
         """더블클릭한 행의 원본 값을 복사해 목록 새로고침과 분리한다."""
@@ -285,7 +327,7 @@ class RecentRecordsWidget(QWidget):
             record = self.records[row]
             dialog = RecordDetailsDialog(self.client.port, record.id, self._summary(record), self,
                                          original_path=record.original_file_path,
-                                         browser=record.browser, document=record.document)
+                                         browser=record.browser, document=record.document, primary=record.primary_material)
             dialog.open()
 
     def _attach_document(self) -> None:

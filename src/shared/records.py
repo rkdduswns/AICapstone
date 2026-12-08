@@ -1,6 +1,8 @@
 """Phase 4 저장 기록 조회 계약. DB 형식과 저장 로직은 Backend에서 결정한다."""
 
+import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from shared.browser import BrowserPage
@@ -9,6 +11,35 @@ from shared.protocol import API_VERSION, SERVICE_NAME
 
 RECENT_RECORDS_PATH = "/records/recent"
 RECENT_RECORDS_LIMIT = 20
+
+
+def valid_primary_path(value: object) -> bool:
+    """저장된 절대 파일 경로의 형식만 확인한다. 파일 시스템이나 UNC 서버에는 접근하지 않는다."""
+    if (not isinstance(value, str) or not value or value.replace("/", "\\").split("\\")[-1] in ("", ".", "..")
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+        return False
+    path = PureWindowsPath(value)
+    if path.is_absolute():
+        if (not path.name or value.replace("/", "\\").startswith(("\\\\?\\", "\\\\.\\"))
+                or not (re.fullmatch("[A-Za-z]:", path.drive) or path.drive.startswith("\\\\"))):
+            return False
+        parts = path.parts[1:]
+        if path.drive.startswith("\\\\"):
+            parts = tuple(path.drive[2:].split("\\")) + parts
+        return all(part not in (".", "..") and not part.endswith((" ", "."))
+                   and not any(c in '<>:"|?*' for c in part) and not PureWindowsPath(part).is_reserved()
+                   for part in parts)
+    # POSIX 환경에서 기록된 파일은 경로를 표시하고 Windows용 실행기로 넘기지 않는다.
+    posix = PurePosixPath(value)
+    return (posix.is_absolute() and not value.startswith("//") and bool(posix.name)
+            and ".." not in posix.parts and not value.endswith("/."))
+
+
+@dataclass(frozen=True)
+class PrimaryMaterial:
+    """해당 작업에서 첫 번째로 표시할 원본 파일 또는 웹 주소."""
+    kind: Literal["file", "web"]
+    value: str
 
 
 @dataclass(frozen=True)
@@ -28,6 +59,7 @@ class ContextRecord:
     # 생략/null은 문서 출처 없음이다. 창 제목에서 경로를 추정하지 않는다.
     document: LocalDocument | None = None
     original_file_path: str | None = None
+    primary_material: PrimaryMaterial | None = None
 
 
 @dataclass(frozen=True)

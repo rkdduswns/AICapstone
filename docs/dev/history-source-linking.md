@@ -56,7 +56,8 @@ URL 차단 규칙은 서버가 출처와 본문을 저장하기 전에 확인한
 | `POST /browser/source` | Bearer 토큰과 선택적 `record_id`를 받는다. ID가 있으면 현재 브라우저 프로세스·작업을 대조한다. 응답 `activity_record_id`가 최종 연결 ID다. |
 | `POST /browser/content` | 확장은 출처 ID·본문·`truncated`를 보낸다. PR #16의 Backend는 출처 ID와 본문을 사용한다. 연결된 출처는 같은 작업이 계속 활성 상태이고 최신 출처일 때만 저장한다. 재전송은 같은 본문 행을 갱신한다. |
 | `POST /documents` | multipart `file`, 선택적 `record_id`, `file_path`. 연결 요청은 desktop 헤더·Origin 부재·존재하는 작업·Windows 절대 경로·파일 이름 일치를 검사한다. |
-| `GET /records/recent` | 실제 FK로 연결된 최신 `browser`·`document`만 투영한다. |
+| `GET /records/recent` | 최신 `browser`·`document`와 작업의 첫 번째 연결 자료 `primary_material`을 반환한다. |
+| `GET /records/timeline` · `GET /records/{id}/materials` | 목록과 상세에서 같은 `primary_material`을 반환한다. 형태는 `{"kind":"web","value":"https://example.test/notes"}` 또는 `{"kind":"file","value":"C:\\자료\\보고서.pdf"}`이며, 확인된 자료가 없으면 null이다. |
 | `GET /records/web-content?record_id=…` | 작업에 연결된 출처와 저장 웹 본문을 반환한다. |
 | `GET /records/document-content?record_id=…` | 작업에 연결된 파일 경로와 저장 문서 본문을 반환한다. |
 
@@ -68,7 +69,7 @@ URL 차단 규칙은 서버가 출처와 본문을 저장하기 전에 확인한
 
 SQLite의 새 `record_browser_sources`·`record_document_sources` 테이블은 작업과 출처에 외래 키를 둔다.
 출처 저장과 연결 삽입은 같은 트랜잭션이며 기존 DB의 작업·출처 행은 보존한다.
-한 작업의 여러 연결은 보존하되 현재 상세 화면은 최신 출처 하나를 표시한다.
+웹 작업의 1번 자료는 그 작업에 연결한 첫 번째 허용 URL이다. 파일 작업의 1번은 작업에 저장한 원본 경로다. 웹 수집이나 원본 경로 확인만으로 등록되며, 본문 추출이나 색인 완료를 기다리지 않는다. 원본 경로를 고치면 1번에도 수정한 경로가 표시된다. 웹 본문과 문서 본문 탭은 최신 출처의 본문을 표시한다.
 같은 창 제목이라도 정제된 URL이 달라지면 새 작업을 시작해 이전 방문을 보존한다. 이때 서버는 HTTP 409와 `Retry-After: 2`, `X-ContextTrace-Visit-Start`를 반환한다. 확장은 기다렸다가 같은 탭·주소가 여전히 활성 상태이고 작업 시작 시각도 일치할 때만 새 ID로 한 번 다시 연결한다.
 query/fragment만 다른 URL은 기존 정제 정책상 같은 URL이다.
 기존 요청에서 작업 ID를 생략하면 자료만 저장하며 기존 데이터에 연결을 임의로 보충하지 않는다.

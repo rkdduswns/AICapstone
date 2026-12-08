@@ -16,7 +16,7 @@ from shared.document import (
     RecordDocumentContentResponse,
     read_document,
 )
-from shared.records import ContextRecord
+from shared.records import ContextRecord, PrimaryMaterial
 from shared.web_content import (
     MAX_WEB_CONTENT_LENGTH,
     RECORD_WEB_CONTENT_PATH,
@@ -26,19 +26,28 @@ from shared.web_content import (
 )
 
 
-def context_record(store: ActivityStore, record, privacy_policy=None) -> ContextRecord:
-    """제목/시간 근접도로 추측하지 않고 저장된 외래 키에 연결된 출처만 목록에 넣는다."""
-    page = store.get_record_browser(record.id)
-    if page is not None and privacy_policy is not None and privacy_policy.is_blocked_url(page.url):
-        page = None
-    document = store.get_record_document(record.id)
+def context_record(store: ActivityStore, record, privacy_policy, primary_material: PrimaryMaterial | None) -> ContextRecord:
+    """실제 작업에 연결된 최신 본문 출처와 첫 연결 자료를 구분한다."""
+    blocked = privacy_policy.is_blocked(record.application, record.process_name)
+    page = None if blocked else store.get_record_browser(record.id)
+    browser = None
+    if page:
+        safe_url = privacy_policy.visible_browser_url(page.browser, page.url)
+        if safe_url:
+            browser = BrowserPage(page.browser, privacy_policy.sanitize_title(page.page_title), safe_url)
+    document = None
+    linked_document = None if blocked else store.get_record_document(record.id)
+    if linked_document and not privacy_policy.contains_sensitive_data(linked_document.file_path):
+        try:
+            document = read_document({"file_path": linked_document.file_path, "file_type": linked_document.file_type[1:]})
+        except ValueError:
+            # 구형 문서 행의 잘못된 경로가 이 작업과 나머지 최근 기록까지 가리지 않도록 한다.
+            document = None
     return ContextRecord(
         str(record.id), record.application, record.process_name, record.window_title,
         record.started_at, record.ended_at, record.active_duration_ms, 1,
-        BrowserPage(page.browser, page.page_title, page.url) if page else None,
-        read_document({"file_path": document.file_path, "file_type": document.file_type[1:]})
-        if document else None,
-        record.original_file_path or (document.original_file_path if document else None),
+        browser, document, None if blocked else privacy_policy.visible_original_path(record.original_file_path),
+        primary_material=primary_material,
     )
 
 
@@ -81,8 +90,11 @@ def install_source_routes(app: FastAPI) -> None:
     def store_and_record(record_id: int):
         """존재하지 않는 작업과 본문이 아직 없는 작업을 구분한다."""
         store = app.state.activity_tracker.store
-        if store.get_record(record_id) is None:
+        record = store.get_record(record_id)
+        if record is None:
             raise HTTPException(404)
+        if app.state.browser_privacy_policy.is_blocked(record.application, record.process_name):
+            raise HTTPException(403)
         return store
 
     @app.get(RECORD_WEB_CONTENT_PATH)
@@ -90,11 +102,13 @@ def install_source_routes(app: FastAPI) -> None:
         """작업의 최신 출처와 그 출처에 속한 본문만 같은 응답으로 반환한다."""
         store = store_and_record(record_id)
         page = store.get_record_browser(record_id)
-        if page is not None and app.state.browser_privacy_policy.is_blocked_url(page.url):
+        policy = app.state.browser_privacy_policy
+        safe_url = policy.visible_browser_url(page.browser, page.url) if page else None
+        if page is not None and safe_url is None:
             raise HTTPException(403)
         body = store.get_browser_content_record(page.id) if page else None
         content = WebContent(
-            BrowserPage(page.browser, page.page_title, page.url), body.captured_at,
+            BrowserPage(page.browser, policy.sanitize_title(page.page_title), safe_url), body.captured_at,
             body.content_text[:MAX_WEB_CONTENT_LENGTH],
             store.browser_content_truncated(page.id) or len(body.content_text) > MAX_WEB_CONTENT_LENGTH,
         ) if body else None
@@ -107,6 +121,8 @@ def install_source_routes(app: FastAPI) -> None:
         row = store.get_record_document(record_id)
         content = None
         if row:
+            if app.state.browser_privacy_policy.contains_sensitive_data(row.file_path):
+                raise HTTPException(403)
             document = read_document({"file_path": row.file_path, "file_type": row.file_type[1:]})
             content = DocumentContent(document, row.captured_at,
                                       row.extracted_text[:MAX_DOCUMENT_CONTENT_LENGTH],

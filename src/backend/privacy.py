@@ -7,6 +7,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from shared.browser import UrlBlockRule
 from shared.browser_values import normalize_http_url
+from shared.records import valid_primary_path
 
 SENSITIVE_PATTERNS = (
     re.compile(
@@ -55,6 +56,21 @@ class PrivacyPolicy:
             elif rule.kind == "prefix" and normalized.startswith(rule.value):
                 return True
         return False
+
+    def visible_original_path(self, path: str | None) -> str | None:
+        """실제 원본 경로 필드에 남은 값만 검증한다. 조회를 위해 파일을 열지는 않는다."""
+        return path if valid_primary_path(path) and not self.contains_sensitive_data(path) else None
+
+    def visible_browser_url(self, browser: str, url: str) -> str | None:
+        """예전 웹 자료도 수집 때와 같은 프로그램·원문 URL·정제 URL 규칙으로 확인한다."""
+        apps = {"chrome": ("Google Chrome", "chrome.exe"), "edge": ("Microsoft Edge", "msedge.exe")}
+        if browser not in apps or self.is_blocked(*apps[browser]) or self.is_blocked_url(url):
+            return None
+        try:
+            safe_url = self.sanitize_browser_url(url)
+        except ValueError:
+            return None
+        return None if safe_url != url and self.is_blocked_url(safe_url) else safe_url
 
     def sanitize_title(self, title: str) -> str:
         """Redact common sensitive values from a window title."""

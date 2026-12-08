@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QMessageBox, QTextBrowser
 
 from client.time_values import format_timestamp
 from shared.browser_values import normalize_http_url
+from shared.records import valid_primary_path
 
 # 문서·미디어는 기본 앱으로 열고 실행 파일·바로가기 등은 폴더만 연다.
 _VIEWABLE = {
@@ -21,16 +22,10 @@ _VIEWABLE = {
 
 def local_material(path):
     """드라이브가 명시된 Windows 파일 경로만 사용하며 조회 중에는 디스크에 접근하지 않는다."""
-    if not isinstance(path, str) or not path or any(ord(c) < 32 or ord(c) == 127 for c in path):
+    if not valid_primary_path(path):
         return None
     location = PureWindowsPath(path)
-    if not re.fullmatch("[A-Za-z]:", location.drive) or not location.is_absolute() or not location.name:
-        return None
-    for part in location.parts[1:]:
-        if (part == ".." or part.endswith((" ", ".")) or any(c in '<>:"|?*' for c in part)
-                or PureWindowsPath(part).is_reserved()):
-            return None
-    return location
+    return location if re.fullmatch("[A-Za-z]:", location.drive) else None
 
 
 def file_action(path):
@@ -61,8 +56,8 @@ class MaterialLinks(QTextBrowser):
         self.document().contentsChanged.connect(self.targets.clear)
         self.anchorClicked.connect(self._open)
 
-    def show_materials(self, record_id, original, documents=(), web_pages=(), *, detailed=False):
-        """작업 ID를 대조한 뒤 원본 파일부터 표시하고 차단 메뉴에도 같은 URL 집합을 돌려준다."""
+    def show_materials(self, record_id, original, documents=(), web_pages=(), *, primary=None, detailed=False):
+        """대표 출처를 먼저 놓고, 같은 주소·경로의 수집 정보는 해당 자료 아래에 모은다."""
         self.clear()
         if not isinstance(documents, (list, tuple)) or not isinstance(web_pages, (list, tuple)):
             raise ValueError("잘못된 자료 목록입니다.")
@@ -70,49 +65,55 @@ class MaterialLinks(QTextBrowser):
             if (not isinstance(row, dict) or type(row.get("context_id")) is not int
                     or str(row["context_id"]) != str(record_id)):
                 raise ValueError("다른 작업의 자료입니다.")
-        targets, urls, lines = {}, [], []
+        entries, targets, urls = {}, {}, []
 
-        def link(url, label, path=None):
-            targets[url] = path
-            address = escape(bytes(url.toEncoded()).decode("ascii"))
-            return f'<a href="{address}">{escape(label)}</a>'
-
-        def file_link(value):
+        def add(kind, value, heading, note=None):
             if not isinstance(value, str):
-                raise ValueError("잘못된 파일 경로입니다.")
-            path = local_material(value)
-            if path is None:
-                return escape(value)
-            label = value if path.suffix.lower() in _VIEWABLE else f"{value} (폴더 열기)"
-            return link(QUrl.fromLocalFile(path.as_posix()), label, path)
+                raise ValueError("잘못된 자료 위치입니다.")
+            label, url, path = value, None, None
+            if kind == "file":
+                key = (kind, PureWindowsPath(value))
+                path = local_material(value)
+                if path:
+                    url = QUrl.fromLocalFile(path.as_posix())
+                    if path.suffix.lower() not in _VIEWABLE:
+                        label += " (폴더 열기)"
+            else:
+                try:
+                    address = normalize_http_url(value)
+                    key = (kind, address)
+                    url = QUrl(address)
+                    urls.append(address)
+                except ValueError:
+                    key, label = (kind, value), "열 수 없는 주소"
+            if key not in entries:
+                address_html = escape(label)
+                if url is not None:
+                    targets[url] = path
+                    href = escape(bytes(url.toEncoded()).decode("ascii"))
+                    address_html = f'<a href="{href}">{address_html}</a>'
+                entries[key] = [escape(heading), address_html]
+            elif heading != "원본 파일" and escape(heading) not in entries[key]:
+                entries[key].append(escape(heading))
+            if note and escape(note) not in entries[key]:
+                entries[key].append(escape(note))
 
+        if primary:
+            add(primary.kind, primary.value, "연결 자료 1 · " + ("원본 파일" if primary.kind == "file" else "웹"))
         if original:
-            lines.append("원본 파일 · " + file_link(original))
+            add("file", original, "원본 파일")
         for row in documents:
             path = row.get("original_file_path") or row["file_path"]
-            entry = escape(f"문서 · {row['file_name']}") + "<br>" + file_link(path)
-            if detailed:
-                entry += "<br>" + escape(format_timestamp(row["captured_at"]))
-            lines.append(entry)
+            note = format_timestamp(row["captured_at"]) if detailed else None
+            add("file", path, f"문서 · {row['file_name']}", note)
         for row in web_pages:
-            if not isinstance(row.get("url"), str):
-                raise ValueError("잘못된 웹 주소입니다.")
-            # 구형 자료에 열 수 없는 주소가 있어도 같은 작업의 유효한 파일과 링크는 유지한다.
-            try:
-                address = normalize_http_url(row["url"])
-            except ValueError:
-                address_html = "열 수 없는 주소"
-            else:
-                urls.append(address)
-                address_html = link(QUrl(address), row["url"])
             browser = {"chrome": "Chrome", "edge": "Edge"}.get(row.get("browser"), "웹")
-            entry = escape(f"{browser} · {row['page_title']}") + "<br>" + address_html
+            note = None
             if detailed:
                 body = "저장된 본문 있음" if row["has_content"] else "저장된 본문 없음"
-                entry += "<br>" + escape(f"{format_timestamp(row['captured_at'])} · {body}")
-            lines.append(entry)
-
-        self.setHtml("<br><br>".join(lines) or "연결된 자료가 없습니다.")
+                note = f"{format_timestamp(row['captured_at'])} · {body}"
+            add("web", row["url"], f"{browser} · {row['page_title']}", note)
+        self.setHtml("<br><br>".join("<br>".join(lines) for lines in entries.values()) or "연결된 자료가 없습니다.")
         self.targets.update(targets)
         return tuple(dict.fromkeys(urls))
 

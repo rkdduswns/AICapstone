@@ -10,7 +10,7 @@ import tempfile
 import unicodedata
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path, PureWindowsPath
@@ -437,13 +437,19 @@ def create_app(
         return store
 
     def visible_materials(materials: dict) -> dict:
-        """URL 차단 규칙이 적용된 페이지는 기존 작업/세션 자료 목록에서도 숨긴다."""
+        """연결 자료에도 현재 URL·프로그램 차단과 과거 주소 정제를 적용한다."""
+        pages = []
+        for page in materials.get("web_pages", []):
+            url = policy.visible_browser_url(page["browser"], page["url"])
+            if url:
+                pages.append({**page, "url": url, "page_title": policy.sanitize_title(page["page_title"])})
         return {
-            **materials,
-            "web_pages": [
-                page for page in materials.get("web_pages", [])
-                if not policy.is_blocked_url(page.get("url", ""))
+            "documents": [
+                doc for doc in materials["documents"]
+                if not policy.contains_sensitive_data(doc["file_path"])
+                and not policy.contains_sensitive_data(doc["original_file_path"] or "")
             ],
+            "web_pages": pages,
         }
 
     def check_browser_collection(browser: str, url: str) -> tuple[str, str]:
@@ -540,6 +546,8 @@ def create_app(
         limit: int = Query(default=RECENT_RECORDS_LIMIT, ge=1, le=RECENT_RECORDS_LIMIT),
     ):
         records = app.state.activity_tracker.get_recent_records(limit)
+        store = get_store()
+        primary = store.primary_materials([record.id for record in records], policy)
 
         return {
             "ok": True,
@@ -547,7 +555,7 @@ def create_app(
                 "service": SERVICE_NAME,
                 "api_version": API_VERSION,
                 "records": [
-                    asdict(context_record(get_store(), record, policy))
+                    asdict(context_record(store, record, policy, primary.get(record.id)))
                     for record in records
                 ],
             },
@@ -557,15 +565,32 @@ def create_app(
     @app.get("/records/timeline")
     async def record_timeline(before: int | None = Query(None, ge=1, le=2**63 - 1)):
         """그룹 없이 개별 작업 목록을 페이지 단위로 반환한다."""
-        return {"ok": True, "data": get_store().history_page(before), "error": None}
+        store = get_store()
+        data = store.history_page(before)
+        primary = store.primary_materials([row["id"] for row in data["records"]], policy)
+        for row in data["records"]:
+            material = primary.get(row["id"])
+            row["primary_material"] = asdict(material) if material else None
+            row["original_file_path"] = (
+                None if policy.is_blocked(row["application"], row["process_name"])
+                else policy.visible_original_path(row["original_file_path"])
+            )
+        return {"ok": True, "data": data, "error": None}
 
     @app.get("/records/{record_id}/materials")
     async def record_materials(record_id: int):
         """선택한 작업의 원본과 함께 표시할 관련 자료만 조회한다."""
         store = get_store()
-        if not 0 < record_id < 2**63 or store.get_record(record_id) is None:
+        record = store.get_record(record_id) if 0 < record_id < 2**63 else None
+        if record is None:
             raise HTTPException(404)
-        materials = visible_materials(store.get_record_materials(record_id))
+        if policy.is_blocked(record.application, record.process_name):
+            materials = {"documents": [], "web_pages": [], "original_file_path": None}
+        else:
+            materials = visible_materials(store.get_record_materials(record_id))
+            materials["original_file_path"] = policy.visible_original_path(record.original_file_path)
+        primary = store.primary_materials([record_id], policy).get(record_id)
+        materials["primary_material"] = asdict(primary) if primary else None
         return {"ok": True, "data": materials, "error": None}
 
     @app.get(SESSIONS_PATH)
@@ -760,6 +785,9 @@ def create_app(
             limit=limit,
             privacy_policy=app.state.browser_privacy_policy,
         )
+        # 조건에 맞은 페이지가 최초 URL과 달라도 작업을 열 때의 첫 자료는 동일하다.
+        primary = store.primary_materials([int(r.id) for r in records if r.id.isdecimal()], policy)
+        records = [replace(r, primary_material=primary.get(int(r.id))) if r.id.isdecimal() else r for r in records]
         response = SearchResponse(
             data=SearchResults(
                 request=request_data,

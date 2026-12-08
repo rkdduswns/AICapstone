@@ -232,8 +232,13 @@ class MainWindow(QWidget):
         if row >= len(records):
             return None
         record = records[row]
-        url = record.browser.url if record.browser else None
-        return record.id, record.process_name, (url,) if url else ()
+        # 표시 중인 첫 번째 웹 자료와 최신 페이지가 다르면 각각 선택해서 차단할 수 있다.
+        urls = []
+        if record.primary_material and record.primary_material.kind == "web":
+            urls.append(record.primary_material.value)
+        if record.browser and record.browser.url and record.browser.url not in urls:
+            urls.append(record.browser.url)
+        return record.id, record.process_name, tuple(urls)
 
     def _block_lookup_done(self, result):
         """제목·시간이 겹쳐도 같은 ID에서 확인된 실행 파일만 차단한다."""

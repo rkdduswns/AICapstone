@@ -21,7 +21,7 @@ from shared.activity import (
 )
 from shared.browser import BrowserPage
 from shared.document import LocalDocument
-from shared.records import ContextRecord
+from shared.records import ContextRecord, PrimaryMaterial
 from shared.search_data import (
     MAX_CHUNK_TEXT_LENGTH,
     DocumentChunk,
@@ -854,7 +854,7 @@ class ActivityStore(ActivityDeletionMixin):
         connection = self._connect()
         try:
             rows = connection.execute(
-                "SELECT id, application, window_title, started_at, original_file_path FROM activity_records "
+                "SELECT id, application, process_name, window_title, started_at, original_file_path FROM activity_records "
                 "WHERE id<=? ORDER BY id DESC LIMIT ?", ((before - 1) if before else 2**63-1, limit + 1),
             ).fetchall()
             return {"records": [dict(r) for r in rows[:limit]],
@@ -994,6 +994,51 @@ class ActivityStore(ActivityDeletionMixin):
             )
             for row in rows
         ]
+
+    def primary_materials(self, record_ids: list[int], privacy_policy) -> dict[int, PrimaryMaterial]:
+        """작업 생성 때 보존한 원본과 실제 웹 연결로만 첫 자료를 정한다. 본문·색인은 조회하지 않는다."""
+        if not record_ids:
+            return {}
+        parameters = ",".join("?" for _ in record_ids)
+        connection = self._connect()
+        try:
+            # 브라우저에서 확인된 방문 URL, 작업의 현재 원본 경로, 그 밖의 명시적 웹 연결 순이다.
+            # 같은 작업에 웹 출처가 추가돼도 최초 허용 출처의 저장 ID는 바뀌지 않는다.
+            rows = connection.execute(
+                f"""
+                WITH owners AS (
+                    SELECT id, application, process_name, original_file_path FROM activity_records
+                    WHERE id IN ({parameters})
+                )
+                SELECT a.id, a.application, a.process_name, a.original_file_path AS value,
+                       NULL AS browser, 1 AS priority, 0 AS source_id
+                FROM owners a WHERE a.original_file_path IS NOT NULL
+                UNION ALL
+                SELECT a.id, a.application, a.process_name, b.url, b.browser,
+                       CASE WHEN (lower(a.process_name) = 'chrome.exe' AND b.browser = 'chrome')
+                              OR (lower(a.process_name) = 'msedge.exe' AND b.browser = 'edge')
+                            THEN 0 ELSE 2 END, b.id
+                FROM owners a JOIN record_browser_sources l ON l.record_id = a.id
+                JOIN browser_source_records b ON b.id = l.source_id
+                ORDER BY id, priority, source_id
+                """, record_ids,
+            )
+            result = {}
+            for row in rows:
+                record_id, value = row["id"], row["value"]
+                if record_id in result or privacy_policy.is_blocked(row["application"], row["process_name"]):
+                    continue
+                if row["browser"] is None:
+                    path = privacy_policy.visible_original_path(value)
+                    if path:
+                        result[record_id] = PrimaryMaterial("file", path)
+                else:
+                    url = privacy_policy.visible_browser_url(row["browser"], value)
+                    if url:
+                        result[record_id] = PrimaryMaterial("web", url)
+            return result
+        finally:
+            connection.close()
 
     def get_session_materials(self, session_id):
         """기존 버전이 저장한 세션 ID의 자료만 조회한다."""
@@ -2089,16 +2134,9 @@ class ActivityStore(ActivityDeletionMixin):
                     )
                     page_title = row["page_title"]
                     if privacy_policy:
-                        if privacy_policy.is_blocked(browser_app, browser_process) or privacy_policy.is_blocked_url(url):
+                        url = privacy_policy.visible_browser_url(browser, url)
+                        if url is None:
                             continue
-                        # 이전 DB의 주소에도 수집 시점과 같은 정제·차단 규칙을 적용한다.
-                        try:
-                            safe_url = privacy_policy.sanitize_browser_url(url)
-                        except ValueError:
-                            continue
-                        if safe_url != url and privacy_policy.is_blocked_url(safe_url):
-                            continue
-                        url = safe_url
                         page_title = privacy_policy.sanitize_title(page_title)
                     page = BrowserPage(browser, page_title, url)
                     if standalone:
@@ -2137,7 +2175,8 @@ class ActivityStore(ActivityDeletionMixin):
                     started_at=row["captured_at"] if standalone else row["started_at"],
                     last_active_at=last_active, active_duration_ms=row["active_duration_ms"] or 0,
                     foreground_count=1, browser=page, document=document,
-                    original_file_path=row["original_file_path"],
+                    original_file_path=(privacy_policy.visible_original_path(row["original_file_path"])
+                                        if privacy_policy else row["original_file_path"]),
                 )
                 results.append((record, instant))
         finally:
