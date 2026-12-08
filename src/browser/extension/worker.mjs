@@ -1,31 +1,29 @@
 import {captureErrorMessage} from "./capture.mjs";
 import {linkActiveSource} from "./automatic.mjs";
 
-/** 브라우저 이벤트가 겹치면 마지막 활성 탭을 한 번 더 확인한다. 실패한 전송은 쌓지 않는다. */
-let running = false, changed = false;
-async function update() {
-  changed = true;
-  if (running) return;
-  running = true;
-  try {
-    do {
-      changed = false;
-      // 최근에 시도한 결과 한 건만 브라우저 세션 동안 표시한다. 주소·작업 ID·본문은 넣지 않는다.
-      let notice;
-      try {
-        const result = await linkActiveSource(chrome, /Edg\//.test(navigator.userAgent) ? "edge" : "chrome");
-        if (result) notice = result.hasText ? "URL과 본문을 연결했습니다." : "URL을 연결했습니다.";
-      } catch (error) {
-        notice = captureErrorMessage(error);
-      }
-      if (notice) await chrome.storage.session.set({automaticNotice: notice});
-    } while (changed);
-  } finally { running = false; }
+/** 탭·창이 바뀌면 앞선 전송을 취소하고, 마지막 변화 후 2초 머문 페이지 한 건만 확인한다. */
+let timer, revision = 0;
+function update() {
+  const visit = ++revision;
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const current = () => visit === revision;
+    let notice;
+    try {
+      const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
+      const result = await linkActiveSource(chrome, browser, fetch, current);
+      if (result) notice = result.hasText ? "URL과 본문을 연결했습니다." : "URL을 연결했습니다.";
+    } catch (error) {
+      notice = captureErrorMessage(error);
+    }
+    // 이미 떠난 탭의 실패나 주소·작업 ID·본문을 세션에 남기지 않는다.
+    if (current() && notice) await chrome.storage.session.set({automaticNotice: notice});
+  }, 2000);
 }
 chrome.tabs.onActivated.addListener(update);
 chrome.tabs.onUpdated.addListener((_id, change, tab) => {
   // 문서 재로드 없는 페이지 이동도 새 URL로 연결한다.
-  if (tab.active && (change.url || change.status === "complete")) update();
+  if (tab.active && (change.url || change.status)) update();
 });
 chrome.windows.onFocusChanged.addListener(update);
 // 상태를 팝업에 전달하기 위한 세션 저장은 새 캡처를 일으키지 않는다.

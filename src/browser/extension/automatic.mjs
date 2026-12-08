@@ -1,8 +1,9 @@
 import {CaptureError, capturePage} from "./capture.mjs";
 
 /** 기존 사이트 허용은 URL·제목에만 적용하고, 본문은 별도로 허용한 사이트에서만 읽는다. */
-export async function linkActiveSource(api, browser, fetcher = fetch) {
+export async function linkActiveSource(api, browser, fetcher = fetch, isCurrent = () => true) {
   async function active() {
+    if (!isCurrent()) return;
     const win = await api.windows.getLastFocused();
     if (!win.focused || win.incognito) return;
     const [tab] = await api.tabs.query({windowId: win.id, active: true});
@@ -14,6 +15,7 @@ export async function linkActiveSource(api, browser, fetcher = fetch) {
     if (!await api.permissions.contains({origins: [url.protocol + "//" + url.hostname + "/*"]})) {
       throw new CaptureError("브라우저에서 사이트 권한이 해제되었습니다. 이 사이트 자동 연결을 다시 켜 주세요.");
     }
+    if (!isCurrent()) return;
     return {tab, includeBody: bodySites.includes(url.origin)};
   }
   const first = await active();

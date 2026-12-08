@@ -375,6 +375,8 @@ def test_restored_clipboard_enable_resets_baseline_and_skips_old_copy(tmp_path):
     with closing(TestClient(execution.app)) as client:
         assert client.get("/activity/current").status_code == 200
         assert store.get_recent_clipboard_records() == []
+        execution.state.tick = 2
+        assert client.get("/activity/current").json()["data"]["record_id"]
         execution.state.sequence = 3
         execution.state.text = "복원 이후 새 복사"
         assert client.get("/activity/current").status_code == 200
@@ -396,8 +398,9 @@ def test_failed_clipboard_baseline_recovers_without_saving_old_copy(tmp_path):
 
     with closing(TestClient(execution.app, raise_server_exceptions=False)) as client:
         assert client.get("/privacy").status_code == 200
-        first_record = store.get_recent_records()[0]
         execution.state.tick = 2
+        assert client.get("/activity/current").json()["data"]["record_id"]
+        first_record = store.get_recent_records()[0]
         collector._stamp = unavailable_stamp
         response = client.put(
             "/privacy/clipboard", headers=HEADERS, json={"clipboard_enabled": True},
@@ -416,10 +419,13 @@ def test_failed_clipboard_baseline_recovers_without_saving_old_copy(tmp_path):
         recovered = response.json()["data"]
         # 오류로 수집을 중단한 시간은 이전 기록이나 새 활성 구간에 누적하지 않는다.
         assert store.get_record(first_record.id).active_duration_ms == 2000
-        assert recovered["record_id"] != str(first_record.id)
+        assert recovered["record_id"] is None
         assert recovered["timing"]["active_duration_ms"] == 0
         assert store.get_recent_clipboard_records() == []
 
+        execution.state.tick += 2
+        record_id = client.get("/activity/current").json()["data"]["record_id"]
+        assert record_id and record_id != str(first_record.id)
         execution.state.sequence = 3
         execution.state.text = "기준점 복원 이후 새 복사"
         assert client.get("/activity/current").status_code == 200

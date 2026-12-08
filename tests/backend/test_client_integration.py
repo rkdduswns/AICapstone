@@ -42,11 +42,21 @@ def runtime(tmp_path):
     return TestClient(app), clock, store, tracker
 
 
+def confirm_window(client, clock):
+    """가상 전경 창이 기준 시간을 채워 실제 작업 ID를 받은 뒤 해당 ID를 사용한다."""
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    clock.tick += 2
+    record_id = client.get("/activity/current").json()["data"]["record_id"]
+    assert record_id
+    return record_id
+
+
 def test_settings_control_actual_collection_and_preserve_other_fields(runtime):
     """API에서 적용한 정책이 감지·저장에도 쓰이며 일시정지 시간은 작업 시간에 섞이지 않는다."""
     client, clock, store, tracker = runtime
     assert client.get("/activity/current").json()["data"]["collection_status"] == "collecting"
     clock.tick = 2
+    assert client.get("/activity/current").json()["data"]["record_id"]
     response = client.put("/privacy/paused", json={"paused": True}, headers=HEADERS)
     assert response.json()["data"]["recording"] == {"allowed": False, "reason": "paused"}
     reads = clock.reads
@@ -68,9 +78,10 @@ def test_settings_control_actual_collection_and_preserve_other_fields(runtime):
     assert client.get("/activity/current").json()["data"]["collection_status"] == "blocked"
     assert len(store.get_recent_records()) == 1
     client.put("/privacy/blocked-processes", json={"blocked_processes": []}, headers=HEADERS)
-    clock.tick = 101
+    confirm_window(client, clock)
+    clock.tick = 103
     tracker.finish()
-    assert store.get_recent_records()[0].active_duration_ms == 1000
+    assert store.get_recent_records()[0].active_duration_ms == 3000
 
 
 @pytest.mark.parametrize("body", [{"paused": "false"}, {"paused": 1},
@@ -102,10 +113,9 @@ def test_clipboard_uses_same_store_and_session_only(runtime):
     client, clock, store, _ = runtime
     assert client.get("/privacy").json()["data"]["settings"]["clipboard_enabled"] is False
     client.put("/privacy/clipboard", json={"clipboard_enabled": True}, headers=HEADERS)
-    clock.tick = 1
-    client.get("/activity/current")
-    clock.process, clock.tick = "word.exe", 2
-    client.get("/activity/current")
+    confirm_window(client, clock)
+    clock.process = "word.exe"
+    confirm_window(client, clock)
     records = client.get("/records/recent").json()["data"]["records"]
     assert len(records) == 2  # 현재 진행 중인 Word 세션도 같은 고정 ID로 조회된다.
     record_id = next(row["id"] for row in records if row["process_name"] == "chrome.exe")
@@ -127,15 +137,14 @@ def test_sensitive_or_oversized_clipboard_is_not_stored(runtime, content):
     client, clock, store, _ = runtime
     client.put("/privacy/clipboard", json={"clipboard_enabled": True}, headers=HEADERS)
     clock.text = content
-    client.get("/activity/current")
+    confirm_window(client, clock)
     assert store.get_recent_clipboard_records() == []
 
 
 def test_clipboard_limit_and_missing_record_distinguish_empty(runtime):
     """초과 항목 표시와 빈 결과, 삭제된 작업을 서로 구분한다."""
     client, clock, store, tracker = runtime
-    client.get("/activity/current")
-    clock.tick = 1
+    confirm_window(client, clock)
     tracker.finish()
     record = store.get_recent_records()[0]
     assert client.get(f"/records/clipboard?record_id={record.id}").json()["data"]["entries"] == []
@@ -153,7 +162,7 @@ def test_shutdown_flushes_last_session(runtime):
     """창 전환이 없어도 Backend 정상 종료가 마지막 작업을 저장한다."""
     client, clock, store, _ = runtime
     with client:
-        client.get("/activity/current")
+        confirm_window(client, clock)
         clock.tick = 3
     assert store.get_recent_records()[0].active_duration_ms == 3000
 
@@ -169,9 +178,40 @@ def test_pause_blocks_browser_ingestion(runtime):
     assert store.get_recent_browser_source_records() == []
 
 
+def test_copy_before_dwell_is_not_read_or_replayed(runtime):
+    """최초 2초 안에 관측한 복사 내용은 읽지 않고 작업 확정 뒤의 새 복사만 저장한다."""
+    _, clock, store, tracker = runtime
+    state = SimpleNamespace(sequence=1, text="확정 전 복사")
+    reads = []
+
+    def read():
+        reads.append(state.text)
+        return state.text
+
+    collector = ClipboardCollector(tracker, clipboard_reader=read,
+                                   clipboard_stamp=lambda: (state.sequence, 42))
+    collector.set_enabled(True)
+    assert collector.collect_once() is None
+    clock.tick = 1
+    state.sequence += 1
+    assert collector.collect_once() is None
+    assert not store.get_recent_records()
+    clock.tick = 2
+    assert collector.collect_once() is None
+    assert len(store.get_recent_records()) == 1
+    assert not reads and not store.get_recent_clipboard_records()
+
+    state.sequence += 1
+    state.text = "확정 뒤 복사"
+    assert collector.collect_once() is not None
+    assert reads == [state.text]
+    assert [row.content for row in store.get_recent_clipboard_records()] == [state.text]
+
+
 def test_clipboard_sequence_and_owner_prevent_stale_association(runtime):
     """네이티브 경로와 같은 변경 번호·소유자 검증을 주입하여 오래된 내용을 제외한다."""
-    _, _, store, tracker = runtime
+    client, clock, store, tracker = runtime
+    confirm_window(client, clock)
     stamp = SimpleNamespace(sequence=1, owner=42, text="가상 복사")
     collector = ClipboardCollector(tracker, clipboard_reader=lambda: stamp.text,
                                    clipboard_stamp=lambda: (stamp.sequence, stamp.owner))
@@ -190,7 +230,8 @@ def test_clipboard_sequence_and_owner_prevent_stale_association(runtime):
 
 def test_clipboard_retries_when_clipboard_is_temporarily_unavailable(runtime):
     """Windows 클립보드 잠금으로 한 번 읽지 못해도 같은 변경 번호를 다음 폴링에서 재시도한다."""
-    _, _, store, tracker = runtime
+    client, clock, store, tracker = runtime
+    confirm_window(client, clock)
     state = SimpleNamespace(sequence=1, owner=42, attempts=0, time=0)
 
     def read():
@@ -217,7 +258,8 @@ def test_clipboard_retries_when_clipboard_is_temporarily_unavailable(runtime):
 
 def test_locked_clipboard_is_not_reassigned_to_another_window_of_same_process(runtime, monkeypatch):
     """프로세스·제목·시각이 같은 다른 창이라도 저장 ID가 달라지면 대기 중인 복사를 버린다."""
-    _, _, store, tracker = runtime
+    client, clock, store, tracker = runtime
+    confirm_window(client, clock)
     state = SimpleNamespace(sequence=1, handle=1, reads=0)
     monkeypatch.setattr(tracker._detector, "get_active_window_handle", lambda: state.handle)
 
@@ -233,6 +275,9 @@ def test_locked_clipboard_is_not_reassigned_to_another_window_of_same_process(ru
     assert collector.collect_once() is None
     state.handle = 2
     assert collector.collect_once() is None
+    assert len(store.get_recent_records()) == 1
+    clock.tick += 2
+    assert collector.collect_once() is None
     assert len(store.get_recent_records()) == 2
     assert store.get_recent_clipboard_records() == [] and state.reads == 1
     state.sequence = 3
@@ -241,7 +286,8 @@ def test_locked_clipboard_is_not_reassigned_to_another_window_of_same_process(ru
 
 def test_clipboard_records_repeated_copy_events_with_same_text(runtime):
     """Windows 변경 번호가 다르면 같은 텍스트를 다시 복사한 이벤트도 각각 보존한다."""
-    _, _, store, tracker = runtime
+    client, clock, store, tracker = runtime
+    confirm_window(client, clock)
     state = SimpleNamespace(sequence=1, owner=42)
     collector = ClipboardCollector(
         tracker, clipboard_reader=lambda: "같은 문장을 다시 복사",
@@ -260,8 +306,7 @@ def test_clipboard_records_repeated_copy_events_with_same_text(runtime):
 def test_ambiguous_legacy_session_does_not_mix_clipboard(runtime):
     """과거 스키마의 세션 키가 충돌하면 다른 작업의 복사 내용을 추측해서 반환하지 않는다."""
     client, clock, store, tracker = runtime
-    client.get("/activity/current")
-    clock.tick = 1
+    confirm_window(client, clock)
     tracker.finish()
     first = store.get_recent_records()[0]
     from shared.activity import ActiveWindow
@@ -276,7 +321,7 @@ def test_ambiguous_legacy_session_does_not_mix_clipboard(runtime):
 def test_reopened_backend_reads_persisted_records(runtime):
     """새 Backend와 저장소 인스턴스를 만들어도 같은 DB의 저장 기록을 조회한다."""
     client, clock, store, tracker = runtime
-    client.get("/activity/current")
+    confirm_window(client, clock)
     clock.tick = 4
     tracker.finish()
     expected = client.get("/records/recent").json()["data"]["records"]
@@ -482,7 +527,7 @@ def test_self_focus_retains_display_only_and_resumes_detection(runtime):
                              "record_id": int(previous.record_id)}).status_code == 409
     clock.process, clock.title = "notepad.exe", "새 문서"
     after = read_activity(client.get("/activity/current").content)
-    assert after.window.window_title == "새 문서" and after.record_id != previous.record_id
+    assert after.window.window_title == "새 문서" and after.record_id is None
     assert after.timing.active_duration_ms == 0
 
 
@@ -490,7 +535,7 @@ def test_self_focus_retains_display_only_and_resumes_detection(runtime):
 def test_self_focus_does_not_restore_private_or_deleted_activity(runtime, boundary):
     """정책 변경·삭제는 표시 전용 직전 창도 무효화한다."""
     client, clock, _, tracker = runtime
-    record_id = client.get("/activity/current").json()["data"]["record_id"]
+    record_id = confirm_window(client, clock)
     clock.process = "강써치-Client.exe"
     assert client.get("/activity/current").json()["data"]["window"] is not None
     if boundary == "delete":

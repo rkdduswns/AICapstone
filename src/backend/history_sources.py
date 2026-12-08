@@ -6,7 +6,7 @@ from fastapi import FastAPI, Query
 from starlette.exceptions import HTTPException
 
 from backend.activity_store import ActivityStore
-from backend.activity_tracker import ActivityTracker
+from backend.activity_tracker import MINIMUM_ACTIVE_SECONDS, ActivityTracker
 from shared.browser import BrowserPage
 from shared.document import (
     MAX_DOCUMENT_CONTENT_LENGTH,
@@ -59,10 +59,15 @@ def save_linked_browser(tracker: ActivityTracker, record_id: int, browser: str,
     store = tracker.store
     previous = store.get_record_browser(record_id)
     if previous and (previous.browser, previous.url) != (browser, url):
-        tracker.finish()
-        activity = tracker.get_current_activity()
+        activity = tracker.restart_browser_visit(record_id)
+        if activity is None or activity.timing is None:
+            raise HTTPException(409, detail="Active browser activity changed")
         if activity.record_id is None:
-            raise HTTPException(409)
+            # 같은 탭의 새 방문만 재시도할 수 있도록 시작 시각을 식별자로 돌려준다.
+            raise HTTPException(409, detail="Browser visit is pending", headers={
+                "Retry-After": str(MINIMUM_ACTIVE_SECONDS),
+                "X-ContextTrace-Visit-Start": activity.timing.started_at,
+            })
         record_id = int(activity.record_id)
         require_browser_activity(tracker, record_id, browser)
     elif previous and previous.page_title == title:

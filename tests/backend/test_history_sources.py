@@ -36,7 +36,11 @@ def runtime(tmp_path):
         now=lambda: datetime(2026, 10, 22, tzinfo=timezone.utc) + timedelta(seconds=state.tick))
     app = create_app(activity_tracker=tracker, activity_store=store, collection_interval=None,
                      browser_token="example-test-token", clipboard_reader=lambda: None)
-    return TestClient(app), state, store, tracker
+    client = TestClient(app)
+    # 첫 관측부터 같은 창을 2초 유지한 상태에서 출처 연결을 시작한다.
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    state.tick = 2
+    return client, state, store, tracker
 
 
 def source(client, record_id, url="https://example.test/a", browser="chrome"):
@@ -71,7 +75,10 @@ def test_stable_record_id_updates_and_survives_restart(runtime):
 def test_link_browser_and_read_through_actual_client_parsers(runtime, browser, process):
     """Chrome/Edge 출처와 본문을 저장하고 기존 Client 파서가 같은 작업으로 읽는지 확인한다."""
     client, state, store, _ = runtime
-    state.process = process
+    if state.process != process:
+        state.process = process
+        assert client.get("/activity/current").json()["data"]["record_id"] is None
+        state.tick += 2
     rid = client.get("/activity/current").json()["data"]["record_id"]
     response = source(client, rid, browser=browser)
     assert response.status_code == 200
@@ -98,7 +105,24 @@ def test_url_change_with_same_title_keeps_distinct_history(runtime):
     client.post("/browser/content", headers=AUTH,
                 json={"browser_source_id": first["id"], "content_text": "첫 본문"})
     state.tick = 4
-    second = source(client, old_id, "https://example.test/b").json()["data"]
+    origin = "chrome-extension://" + "a" * 32
+    # 현재 작업 조회에는 인증이 필요 없고, 연결 요청에만 토큰을 보낸다.
+    current = client.get("/activity/current", headers={"Origin": origin, "Accept": "application/json"})
+    assert current.headers["Access-Control-Allow-Origin"] == origin
+    assert current.json()["data"]["record_id"] == old_id
+    pending = client.post("/browser/source", headers={**AUTH, "Origin": origin}, json={
+        "browser": "chrome", "record_id": old_id, "url": "https://example.test/b", "page_title": "가상 페이지",
+    })
+    assert pending.status_code == 409 and pending.headers["Access-Control-Allow-Origin"] == origin
+    exposed = {item.strip().lower() for item in pending.headers["Access-Control-Expose-Headers"].split(",")}
+    assert {"retry-after", "x-contexttrace-visit-start"} <= exposed
+    assert pending.headers["Retry-After"] == "2"
+    assert pending.headers["X-ContextTrace-Visit-Start"] == client.get("/activity/current").json()["data"]["timing"]["started_at"]
+    assert len(store.get_recent_browser_source_records()) == 1
+    state.tick += 2
+    new_id = client.get("/activity/current").json()["data"]["record_id"]
+    assert new_id and new_id != old_id
+    second = source(client, new_id, "https://example.test/b").json()["data"]
     assert str(second["activity_record_id"]) != old_id
     assert len(store.get_recent_records()) == 2
     rows = read_recent_records(client.get("/records/recent").content)

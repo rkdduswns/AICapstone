@@ -34,12 +34,24 @@
     return parts.join(" ").slice(0, 100000).replace(/[\uD800-\uDBFF]$/u, "");
   }
 
+  // 대기 중 탭이나 창을 한 번이라도 떠났으면 같은 주소에 돌아와도 앞선 요청을 버린다.
+  const visitUrl = location.href;
+  let stayed = document.visibilityState === "visible";
+  const leftPage = () => { stayed = false; };
+  document.addEventListener("visibilitychange", leftPage, {once: true});
+  window.addEventListener("blur", leftPage, {once: true});
+  window.addEventListener("pagehide", leftPage, {once: true});
+  const sameView = () => stayed && location.href === visitUrl && document.visibilityState === "visible";
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "confirm_view") sendResponse(sameView());
+  });
+
   // 차단·시크릿·비활성 창은 페이지 제목과 본문을 읽기 전에 중단한다.
   async function sendSnapshot() {
     if (chrome.extension.inIncognitoContext || document.visibilityState !== "visible") return;
     const url = location.href;
     const recordId = await chrome.runtime.sendMessage({type: "can_capture"});
-    if (!recordId || location.href !== url) return;
+    if (!recordId || !sameView()) return;
     const text = collectVisibleText();
     if (!text) return;
     await chrome.runtime.sendMessage({

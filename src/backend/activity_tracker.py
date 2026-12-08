@@ -1,9 +1,10 @@
 
-"""활성 창을 추적하고 진행 중인 세션도 같은 작업 ID로 지속 저장한다."""
+"""같은 활성 창을 2초 이상 관측하면 작업 ID를 만들고 머문 시간을 갱신한다."""
 
 import logging
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -18,9 +19,11 @@ from shared.activity import (
 
 logger = logging.getLogger(__name__)
 
+MINIMUM_ACTIVE_SECONDS = 2
+
 
 class ActivityTracker:
-    """활성 창·누적 시간을 수집하고 샘플 갱신과 세션 종료에 같은 저장 행을 사용한다."""
+    """최초 관측 시각과 마지막으로 확인한 원본 경로를 작업 단위로 관리한다."""
 
     def __init__(
         self,
@@ -34,8 +37,7 @@ class ActivityTracker:
         self._clock = clock
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._store = store
-        self._identity: tuple[str, str, int, str, str | None] | None = None
-        self._handle = None
+        self._identity: tuple[int, int, str, str] | None = None
         self._window: ActiveWindow | None = None
         self._started_at: str | None = None
         self._start_tick: float | None = None
@@ -100,29 +102,35 @@ class ActivityTracker:
 
     def _finish_current(self) -> None:
         """현재 세션의 마지막 시각·누적 시간을 갱신한 뒤 추적 상태를 비운다."""
-        if (
-            self._window is None
-            or self._started_at is None
-            or self._start_tick is None
-        ):
-            self._reset()
-            return
-
-        window = self._window
-        started_at = self._started_at
-        duration_ms = max(0, int((self._clock() - self._start_tick) * 1000))
-        ended_at = self._now().isoformat()
-
         try:
-            self._persist(window, started_at, ended_at, duration_ms)
+            # 다른 창이 관측된 순간에는 이전 창이 언제 사라졌는지 알 수 없다.
+            # 같은 창에서 시간을 확인해 ID를 발급한 작업만 마지막으로 갱신한다.
+            if self._record_id is not None:
+                duration_ms = max(0, int((self._clock() - self._start_tick) * 1000))
+                self._get_store().update_record(self._record_id, self._now().isoformat(), duration_ms)
         except Exception as exc:
             logger.warning("Activity persistence failed (%s)", type(exc).__name__)
         finally:
             self._reset()
 
+    def _begin(self, identity, window: ActiveWindow, tick: float, now: str) -> None:
+        """이전 작업을 마치고 새 창의 실제 시작 시각만 메모리에 보관한다."""
+        self._finish_current()
+        self._identity, self._window = identity, window
+        self._start_tick, self._started_at = tick, now
+
+    def restart_browser_visit(self, record_id: int) -> CurrentActivity | None:
+        """동일 브라우저 창에서 URL이 바뀐 경우 새 방문의 관측 시간을 시작한다."""
+        if self._record_id != record_id:
+            return None
+        identity = self._identity
+        self.finish()
+        activity = self.get_current_activity()
+        return activity if identity == self._identity else None
+
     def _persist(self, window: ActiveWindow, started_at: str, ended_at: str,
                  duration_ms: int) -> None:
-        """최초 감지에만 ID를 만들고 이후 샘플·종료는 같은 행을 갱신한다."""
+        """최소 관측 시간이 지나면 ID를 만들고 이후 샘플은 같은 행을 갱신한다."""
         store = self._get_store()
         if self._record_id is None:
             self._record_id = store.save_record(window, started_at, ended_at, duration_ms)
@@ -176,62 +184,47 @@ class ActivityTracker:
             if not title or not title.strip():
                 return self._empty_activity("no_active_window")
 
-            # 차단 앱과 민감 제목은 원본 경로 조회에서도 제외한다.
-            path = None
-            resolver = getattr(detector, "get_original_path", None)
-            if resolver and not self._privacy_policy.contains_sensitive_data(title):
-                path = resolver(handle, process_name, title, self._privacy_policy)
-                if path and self._privacy_policy.contains_sensitive_data(path):
-                    path = None
-            title = self._privacy_policy.sanitize_title(title)
+            safe_title = self._privacy_policy.sanitize_title(title)
+            window = ActiveWindow(application, process_name, process_id, safe_title)
+            identity = (handle, process_id, process_name, safe_title)
+            tick, now = self._clock(), self._now().isoformat()
+            if identity != self._identity:
+                self._begin(identity, window, tick, now)
+            elapsed = max(0.0, tick - self._start_tick)
 
-            window = ActiveWindow(
-                application=application,
-                process_name=process_name,
-                process_id=process_id,
-                window_title=title,
-                original_file_path=path,
-            )
-            identity = (
-                window.application,
-                window.process_name,
-                window.process_id,
-                window.window_title,
-                path,
-            )
+            if elapsed >= MINIMUM_ACTIVE_SECONDS:
+                # 잠깐 나타난 창은 파일 경로를 찾거나 문서를 열지 않는다.
+                path = None
+                resolver = getattr(detector, "get_original_path", None)
+                if resolver and not self._privacy_policy.contains_sensitive_data(title):
+                    path = resolver(handle, process_name, title, self._privacy_policy)
+                    if path and self._privacy_policy.contains_sensitive_data(path):
+                        path = None
+                window = replace(window, original_file_path=path)
+                previous_path = self._window.original_file_path
+                if previous_path and path and path != previous_path:
+                    # 같은 창에서도 다른 원본을 확인하면 그때부터 다시 시간을 잰다.
+                    self._begin(identity, window, tick, now)
+                    window = replace(window, original_file_path=None)
+                    elapsed = 0.0
+                elif previous_path is None or path or self._record_id is not None:
+                    # 같은 제목에서 원본 교체를 감지한 후보는 새 경로를 다시 확인해야 확정한다.
+                    # 이미 확정한 작업에서 경로 조회가 일시적으로 실패해도 새 기록을 만들지 않는다.
+                    if path and previous_path is None and self._record_id is not None:
+                        self._get_store().fill_original_file(self._record_id, path)
+                    if path or self._record_id is None:
+                        self._window = window
+                    self._persist(window, self._started_at, now, int(elapsed * 1000))
 
-            # 같은 활성 창에서 처음 전체 경로를 확인하면 기존 작업 ID에 채운다.
-            if (path and self._identity and self._identity[:-1] == identity[:-1]
-                    and self._identity[-1] is None and self._record_id is not None
-                    and self._handle == handle):
-                self._get_store().fill_original_file(self._record_id, path)
-                self._identity, self._window = identity, window
-            if identity != self._identity or self._handle != handle:
-                self._finish_current()
-                self._handle = handle
-                self._identity = identity
-                self._window = window
-                self._started_at = self._now().isoformat()
-                self._start_tick = self._clock()
-
-            assert self._started_at is not None
-            assert self._start_tick is not None
-
-            elapsed_ms = max(
-                0,
-                int((self._clock() - self._start_tick) * 1000),
-            )
-            self._persist(window, self._started_at, self._now().isoformat(), elapsed_ms)
-            self._last_sample = CurrentActivity(
+            activity = CurrentActivity(
                 collection_status="collecting",
                 window=window,
-                timing=ActivityTiming(
-                    started_at=self._started_at,
-                    active_duration_ms=elapsed_ms,
-                ),
-                record_id=str(self._record_id),
+                timing=ActivityTiming(started_at=self._started_at, active_duration_ms=int(elapsed * 1000)),
+                record_id=str(self._record_id) if self._record_id is not None else None,
             )
-            return self._last_sample
+            if self._record_id is not None:
+                self._last_sample = activity
+            return activity
         except Exception:
             logger.exception("Failed to collect current activity")
             return self._empty_activity("error")

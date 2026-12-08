@@ -189,7 +189,11 @@ def test_app_shutdown_flushes_current_activity_once(tmp_path):
     with TestClient(app) as client:
         response = client.get("/activity/current")
         assert response.status_code == 200
-        clock[0] += 90.0
+        assert response.json()["data"]["record_id"] is None
+        clock[0] += 2.0
+        current_time[0] = datetime(2026, 11, 26, 8, 0, 2, tzinfo=timezone.utc)
+        assert client.get("/activity/current").json()["data"]["record_id"]
+        clock[0] += 88.0
         current_time[0] = datetime(2026, 11, 26, 8, 1, 30, tzinfo=timezone.utc)
 
     records = store.get_recent_records()

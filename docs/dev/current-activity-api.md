@@ -1,8 +1,8 @@
 # Phase 2 현재 창 API 계약
 
 상태: 실제 Backend 감지·저장 API와 Client가 연결됐다. Windows 수동 검증은 남아 있다.
-2026-10-22 통합 확장: 선택적 `data.record_id`는 수집 중인 실제 SQLite 작업 ID의 양의 십진 문자열이다.
-같은 세션의 샘플·종료는 ID를 유지하며 비수집 상태에서는 null이다. 생략한 구형 응답도 표시할 수 있다.
+같은 전경 작업을 2초 이상 확인하면 Backend가 작업을 저장하고 `data.record_id`에 실제 SQLite ID를 문자열로 반환한다.
+처음 2초 동안은 `collection_status: "collecting"`과 현재 창·시간을 표시할 수 있지만 `record_id`는 null이다. 이때는 파일 경로·본문·클립보드를 수집하지 않는다. 확인 전에 창이 바뀌면 작업 목록에도 남지 않는다. 작업을 저장한 뒤에는 처음 감지한 시각과 같은 ID를 유지한다. 구형 응답은 ID가 생략돼도 표시할 수 있다.
 [이력 연결 계약](history-source-linking.md)을 따른다. Phase 1 `/health` 계약은 유지한다.
 
 ## 책임과 요청

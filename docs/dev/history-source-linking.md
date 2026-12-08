@@ -52,7 +52,7 @@ URL 차단 규칙은 서버가 출처와 본문을 저장하기 전에 확인한
 
 | 경로 | 연결 계약 |
 |---|---|
-| `GET /activity/current` | 수집 중 `data.record_id`에 실제 SQLite 작업 ID를 문자열로 반환한다. 같은 작업이 활성 상태인 동안 ID를 유지한다. |
+| `GET /activity/current` | 같은 전경 작업을 2초 이상 확인한 뒤 `data.record_id`에 실제 작업 ID를 반환한다. 그전에는 ID가 null이다. |
 | `POST /browser/source` | Bearer 토큰과 선택적 `record_id`를 받는다. ID가 있으면 현재 브라우저 프로세스·작업을 대조한다. 응답 `activity_record_id`가 최종 연결 ID다. |
 | `POST /browser/content` | 확장은 출처 ID·본문·`truncated`를 보낸다. PR #16의 Backend는 출처 ID와 본문을 사용한다. 연결된 출처는 같은 작업이 계속 활성 상태이고 최신 출처일 때만 저장한다. 재전송은 같은 본문 행을 갱신한다. |
 | `POST /documents` | multipart `file`, 선택적 `record_id`, `file_path`. 연결 요청은 desktop 헤더·Origin 부재·존재하는 작업·Windows 절대 경로·파일 이름 일치를 검사한다. |
@@ -69,7 +69,7 @@ URL 차단 규칙은 서버가 출처와 본문을 저장하기 전에 확인한
 SQLite의 새 `record_browser_sources`·`record_document_sources` 테이블은 작업과 출처에 외래 키를 둔다.
 출처 저장과 연결 삽입은 같은 트랜잭션이며 기존 DB의 작업·출처 행은 보존한다.
 한 작업의 여러 연결은 보존하되 현재 상세 화면은 최신 출처 하나를 표시한다.
-같은 창 제목이라도 정제된 URL이 달라지면 새 작업을 시작해 이전 방문을 보존한다.
+같은 창 제목이라도 정제된 URL이 달라지면 새 작업을 시작해 이전 방문을 보존한다. 이때 서버는 HTTP 409와 `Retry-After: 2`, `X-ContextTrace-Visit-Start`를 반환한다. 확장은 기다렸다가 같은 탭·주소가 여전히 활성 상태이고 작업 시작 시각도 일치할 때만 새 ID로 한 번 다시 연결한다.
 query/fragment만 다른 URL은 기존 정제 정책상 같은 URL이다.
 기존 요청에서 작업 ID를 생략하면 자료만 저장하며 기존 데이터에 연결을 임의로 보충하지 않는다.
 

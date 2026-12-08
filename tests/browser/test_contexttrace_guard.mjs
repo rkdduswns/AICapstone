@@ -15,24 +15,36 @@ function fixture() {
   const activity = {record_id: "14", collection_status: "collecting", window: {process_name: "chrome.exe"}};
   const chrome = {
     windows: {getLastFocused: async () => win},
-    tabs: {onRemoved: {addListener() {}}},
+    tabs: {onRemoved: {addListener() {}}, sendMessage: async (_tab, _message, target) =>
+      target.documentId === sender.documentId && state.sameView},
     runtime: {
       onMessage: {addListener(fn) { handler = fn; }},
       onInstalled: {addListener() {}},
       sendNativeMessage(_host, _request, cb) { cb({ok: true, token: "fixture"}); }
     }
   };
-  const state = {sourceReply: {id: 5, activity_record_id: "14"}, afterWrite: () => {}};
+  const state = {sourceReply: {id: 5, activity_record_id: "14"}, afterWrite: () => {},
+    onWait: () => {}, splitStart: null, sameView: true};
   const fetch = async (url, options) => {
     let data = activity;
     if (options.method === "POST") {
       writes.push(JSON.parse(options.body));
+      if (url.endsWith("/browser/source") && state.splitStart) {
+        const start = state.splitStart;
+        state.splitStart = null;
+        return {ok: false, status: 409, headers: {get: () => start},
+          json: async () => ({detail: "Browser visit is pending"})};
+      }
       state.afterWrite();
       data = url.endsWith("/browser/source") ? state.sourceReply : {id: 6};
     }
     return {ok: true, json: async () => ({ok: true, error: null, data})};
   };
-  runInNewContext(worker, {chrome, fetch, AbortSignal});
+  runInNewContext(worker, {chrome, fetch, AbortSignal, setTimeout(resolve, delay) {
+    assert.equal(delay, 2000);
+    state.onWait();
+    resolve();
+  }});
   const send = message => new Promise(resolve => handler(message, sender, resolve));
   const capture = (recordId = "14") => send({type: "capture_page", recordId, url: tab.url,
     page_title: "가상 제목", content_text: "가상 본문"});
@@ -90,4 +102,33 @@ test("작업 ID를 확인할 수 없는 서버에는 독립 출처로 재시도�
   assert.equal(await f.capture(), false);
   assert.equal(f.writes.length, 1);
   assert.equal(f.writes[0].record_id, "14");
+});
+
+
+test("대기 중 같은 작업이 확정된 경우에만 페이지 본문 읽기를 허용한다", async () => {
+  for (const changed of [false, true]) {
+    const f = fixture();
+    f.activity.record_id = null;
+    f.activity.timing = {started_at: "first", active_duration_ms: 0};
+    f.state.onWait = () => {
+      f.activity.record_id = "15";
+      if (changed) f.activity.timing.started_at = "replacement";
+    };
+    assert.equal(await f.send({type: "can_capture"}), changed ? null : "15");
+  }
+});
+
+test("분리된 방문을 기다리는 동안 원래 문서를 떠났으면 재전송하지 않는다", async () => {
+  for (const same of [true, false]) {
+    const f = fixture();
+    f.state.splitStart = "split";
+    f.state.onWait = () => {
+      f.activity.record_id = "15";
+      f.activity.timing = {started_at: "split"};
+      f.state.sourceReply.activity_record_id = "15";
+      f.state.sameView = same;
+    };
+    assert.equal(await f.capture(), same);
+    assert.deepEqual(f.writes.map(write => write.record_id || "body"), same ? ["14", "15", "body"] : ["14"]);
+  }
 });

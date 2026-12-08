@@ -49,7 +49,7 @@ class CurrentActivity:
     service: str = SERVICE_NAME
     api_version: int = API_VERSION
     timing: ActivityTiming | None = None
-    # 수집 중에도 유지되는 실제 저장 ID. 구형 응답과 비수집 상태에서는 None이다.
+    # 같은 작업을 2초 이상 확인해 저장한 뒤에만 ID를 제공한다. 대기 중이거나 구형 응답이면 None이다.
     record_id: str | None = None
 
 

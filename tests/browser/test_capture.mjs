@@ -194,3 +194,73 @@ test("활성 사이트에서 본문까지 별도 허용하면 같은 작업의 �
   assert.equal(f.state.scriptReads, 1);
   assert.deepEqual(f.calls.map(c => new URL(c.url).pathname), ["/activity/current", "/browser/source", "/browser/content"]);
 });
+
+test("작업 ID 대기 중에는 DOM을 읽지 않고 같은 방문이 확정된 뒤 한 번만 저장한다", async t => {
+  for (const sameVisit of [true, false]) {
+    const f = fixture();
+    let pending = true;
+    const fetcher = (url, options) => {
+      if (!url.endsWith("/activity/current")) return f.fetcher(url, options);
+      return {ok: true, json: async () => ({ok: true, error: null, data: {
+        collection_status: "collecting", record_id: pending ? null : "12", window: {process_name: "chrome.exe"},
+        timing: {started_at: pending || sameVisit ? "first" : "other", active_duration_ms: pending ? 450 : 2000},
+      }})};
+    };
+    t.mock.method(globalThis, "setTimeout", (resume, delay) => {
+      assert.equal(delay, 1550);
+      assert.equal(f.state.scriptReads, 0);
+      pending = false;
+      resume();
+    });
+    const result = capturePage(f.api, settings, fetcher);
+    if (sameVisit) assert.equal((await result).recordId, "12");
+    else await assert.rejects(result, /활성 작업이 바뀌었습니다/);
+    assert.equal(f.state.scriptReads, Number(sameVisit));
+    t.mock.restoreAll();
+  }
+});
+
+test("서버가 같은 제목의 URL 전환으로 시작한 방문만 다시 연결한다", async t => {
+  for (const sameVisit of [true, false]) {
+    const f = fixture();
+    const posts = [];
+    let split = false;
+    const fetcher = async (url, options) => {
+      if (url.endsWith("/browser/source")) {
+        posts.push(JSON.parse(options.body).record_id);
+        if (!split) {
+          split = true;
+          return {ok: false, status: 409, headers: {get: () => "split"},
+            json: async () => ({detail: "Browser visit is pending"})};
+        }
+      }
+      if (url.endsWith("/activity/current") && split) {
+        return {ok: true, json: async () => ({ok: true, error: null, data: {
+          collection_status: "collecting", record_id: "15", window: {process_name: "chrome.exe"},
+          timing: {started_at: sameVisit ? "split" : "unrelated", active_duration_ms: 2000},
+        }})};
+      }
+      return f.fetcher(url, options);
+    };
+    t.mock.method(globalThis, "setTimeout", (resume, delay) => { assert.equal(delay, 2000); resume(); });
+    const result = capturePage(f.api, settings, fetcher, "chrome", {includeBody: false});
+    if (sameVisit) await result;
+    else await assert.rejects(result, /활성 작업이 바뀌었습니다/);
+    assert.deepEqual(posts, sameVisit ? ["12", "15"] : ["12"]);
+    t.mock.restoreAll();
+  }
+});
+
+
+test("수동 연결도 이미 열린 브라우저 창에서 방금 바뀐 탭은 2초 뒤 확인한다", async t => {
+  const f = fixture();
+  t.mock.method(globalThis, "setTimeout", (resume, delay) => {
+    assert.equal(delay, 2000);
+    assert.equal(f.state.scriptReads, 0);
+    f.setTab({id: 8, url: "https://example.test/new"});
+    resume();
+  });
+  await assert.rejects(capturePage(f.api, settings, f.fetcher, "chrome", {waitForPage: true}), /이동/);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.state.scriptReads, 0);
+});

@@ -100,7 +100,9 @@ def verify_clipboard(port, request):
             current = api("/activity/current")
             window = current.get("window") or {}
             if (current["collection_status"] == "collecting" and window.get("window_title") == title
-                    and window.get("process_id") == os.getpid()):
+                    and window.get("process_id") == os.getpid() and current["record_id"]):
+                # 실제 Windows 창에도 최소 관측 시간을 채운 뒤에만 작업 ID를 발급한다.
+                assert current["timing"]["active_duration_ms"] >= 2000
                 return current["record_id"]
 
         def entries(record_id):

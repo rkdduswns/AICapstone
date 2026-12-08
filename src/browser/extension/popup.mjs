@@ -41,7 +41,7 @@ async function connectPage(includeBody) {
   try {
     const saved = await chrome.storage.local.get({port: 8765, token: ""});
     const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
-    const result = await capturePage(chrome, saved, fetch, browser, {includeBody});
+    const result = await capturePage(chrome, saved, fetch, browser, {includeBody, waitForPage: true});
     const linked = result.hasText ? "출처와 본문을" : "출처를";
     const note = result.truncated ? " 길이 제한으로 웹 본문의 일부만 저장했습니다." : "";
     status.textContent = `작업 #${result.recordId}에 ${linked} 연결했습니다.${note}`;

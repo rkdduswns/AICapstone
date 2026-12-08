@@ -69,6 +69,11 @@ def live_backend(tmp_path):
             assert time.monotonic() < deadline
             time.sleep(0.005)
         try:
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+                # 실제 API로 첫 관측과 수집 시점을 구분한 뒤 Qt 목록을 연다.
+                assert client.get("/activity/current").json()["data"]["record_id"] is None
+                state.tick = 2.0
+                assert client.get("/activity/current").json()["data"]["record_id"]
             yield port, state, store
         finally:
             server.should_exit = True

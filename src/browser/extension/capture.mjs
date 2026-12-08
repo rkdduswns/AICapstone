@@ -1,5 +1,12 @@
 /** 페이지 주소·제목 등이 들어갈 수 있는 브라우저 예외는 그대로 표시하거나 보관하지 않는다. */
 export class CaptureError extends Error {}
+class PendingVisit extends Error {
+  constructor(startedAt) {
+    super("Browser visit is pending");
+    this.startedAt = startedAt;
+  }
+}
+const MIN_VIEW_MS = 2000;
 export function captureErrorMessage(error) {
   return error instanceof CaptureError ? error.message : "Backend 연결과 현재 탭의 확장 권한을 확인해 주세요.";
 }
@@ -47,7 +54,8 @@ function readPage(expectedUrl) {
 }
 
 /** 현재 페이지를 명시적인 작업 ID에 연결한다. 토큰·본문을 로그에 남기지 않는다. */
-export async function capturePage(api, settings, fetcher = fetch, browser = "chrome", {includeBody = true, activeTab} = {}) {
+export async function capturePage(api, settings, fetcher = fetch, browser = "chrome",
+    {includeBody = true, activeTab, waitForPage = false} = {}) {
   const port = Number(settings.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535 || !settings.token?.trim()) {
     throw new CaptureError("Backend 포트와 연결 토큰을 먼저 저장해 주세요.");
@@ -59,10 +67,17 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
       method: payload ? "POST" : "GET",
       redirect: "error",
       signal: AbortSignal.timeout(10000),
-      headers: {"Content-Type": "application/json", Authorization: `Bearer ${settings.token}`},
+      headers: payload ? {"Content-Type": "application/json", Authorization: `Bearer ${settings.token}`}
+                       : {Accept: "application/json"},
       ...(payload ? {body: JSON.stringify(payload)} : {}),
     });
     if (!response.ok) {
+      // URL 이동으로 서버가 방금 시작한 작업만 다시 확인한다. 일반 충돌은 재시도하지 않는다.
+      const startedAt = response.headers?.get("X-ContextTrace-Visit-Start");
+      if (path === "/browser/source" && response.status === 409 && startedAt
+          && (await response.json()).detail === "Browser visit is pending") {
+        throw new PendingVisit(startedAt);
+      }
       throw new CaptureError(({
         401: "연결 토큰을 확인해 주세요.",
         403: "일시정지 또는 개인정보 보호 정책으로 저장이 거부됐습니다.",
@@ -89,12 +104,39 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
     }
     return current;
   }
-  const activity = await request("/activity/current");
-  if (activity.collection_status === "paused") throw new CaptureError("기록이 일시정지되어 있습니다.");
-  if (activity.collection_status === "blocked") throw new CaptureError("이 브라우저는 프로그램 차단 대상입니다.");
   const process = browser === "edge" ? "msedge.exe" : "chrome.exe";
-  if (activity.collection_status !== "collecting" || activity.window?.process_name?.toLowerCase() !== process
-      || !/^[1-9]\d*$/.test(activity.record_id || "")) {
+  async function currentActivity() {
+    const activity = await request("/activity/current");
+    if (activity.collection_status === "paused") throw new CaptureError("기록이 일시정지되어 있습니다.");
+    if (activity.collection_status === "blocked") throw new CaptureError("이 브라우저는 프로그램 차단 대상입니다.");
+    if (activity.collection_status !== "collecting" || activity.window?.process_name?.toLowerCase() !== process) {
+      throw new CaptureError("현재 활성 브라우저 작업을 확인할 수 없습니다. 해당 탭으로 돌아가 다시 시도해 주세요.");
+    }
+    return activity;
+  }
+  let activity = await currentActivity();
+  const expectedWindow = activity.window;
+  /** 대기 중 창을 바꿨다가 돌아와도 새 작업에는 이전 페이지를 붙이지 않는다. */
+  async function waitForVisit(startedAt, remaining, knownId) {
+    await new Promise(resolve => setTimeout(resolve, remaining));
+    await confirmTab();
+    const current = await currentActivity();
+    if ((startedAt && current.timing?.started_at !== startedAt) || (knownId && current.record_id !== knownId)
+        || current.window.process_id !== expectedWindow.process_id || current.window.window_title !== expectedWindow.window_title
+        || !/^[1-9]\d*$/.test(current.record_id || "")) {
+      throw new CaptureError("활성 작업이 바뀌었습니다. 원래 브라우저 창에서 다시 연결해 주세요.");
+    }
+    return current;
+  }
+  const timing = activity.timing;
+  if (activity.record_id === null && timing?.started_at && Number.isInteger(timing.active_duration_ms)
+      && timing.active_duration_ms >= 0 && timing.active_duration_ms < MIN_VIEW_MS) {
+    activity = await waitForVisit(timing.started_at, waitForPage ? MIN_VIEW_MS : MIN_VIEW_MS - timing.active_duration_ms);
+  } else if (waitForPage && /^[1-9]\d*$/.test(activity.record_id || "")) {
+    // 팝업은 서비스 워커의 마지막 탭 전환 시각을 모르므로 클릭한 탭에서도 체류를 확인한다.
+    activity = await waitForVisit(timing?.started_at, MIN_VIEW_MS, activity.record_id);
+  }
+  if (!/^[1-9]\d*$/.test(activity.record_id || "")) {
     throw new CaptureError("현재 활성 브라우저 작업을 확인할 수 없습니다. 해당 탭으로 돌아가 다시 시도해 주세요.");
   }
   let snapshot = await confirmTab();
@@ -108,10 +150,19 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
     snapshot = result;
     await confirmTab();
   }
-  const source = await request("/browser/source", {
+  const saveSource = recordId => request("/browser/source", {
     browser, url: snapshot.url, page_title: (snapshot.title || tab.title || "웹페이지").slice(0, 500),
-    record_id: activity.record_id,
+    record_id: recordId,
   });
+  let source;
+  try {
+    source = await saveSource(activity.record_id);
+  } catch (error) {
+    if (!(error instanceof PendingVisit)) throw error;
+    const next = await waitForVisit(error.startedAt, MIN_VIEW_MS);
+    await confirmTab();
+    source = await saveSource(next.record_id);
+  }
   if (!Number.isSafeInteger(source.id) || source.id < 1 || !source.activity_record_id) {
     throw new CaptureError("출처 연결 결과를 확인할 수 없습니다. 최근 기록을 새로고침해 주세요.");
   }

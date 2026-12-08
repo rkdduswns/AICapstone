@@ -150,8 +150,8 @@ class ClipboardCollector:
 
         # 같은 폴링에서 감지한 스냅샷을 재사용해 다른 창의 시작 시각과 섞이지 않게 한다.
         activity = activity or self._activity_tracker.get_current_activity()
-        if activity.collection_status != "collecting":
-            # 창을 확인할 수 없는 동안의 이벤트는 본문을 열지 않고 변경 번호만 소비한다.
+        if activity.collection_status != "collecting" or activity.record_id is None:
+            # 2초 대기 중이거나 수집 대상이 아닌 창에서는 본문을 열지 않고 변경 번호만 소비한다.
             self.reset_baseline()
             return None
 
@@ -173,7 +173,7 @@ class ClipboardCollector:
             if not sequence or sequence == self._last_sequence:
                 return None
             pending = self._pending_read
-            if (not activity.record_id or owner != window.process_id
+            if (owner != window.process_id
                     or (pending and pending[0][0] == sequence
                         and (pending[0] != stamp or pending[1] != activity.record_id))):
                 # 잠금 해제 전 같은 PID의 다른 창으로 옮겼더라도 새 작업에 붙이지 않는다.

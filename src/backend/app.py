@@ -338,10 +338,14 @@ def create_app(
         nonlocal last_document_record
         activity = tracker.get_current_activity()
         current_document = None
-        if activity.collection_status == "collecting":
+        if activity.collection_status == "collecting" and activity.record_id:
             path = activity.window.original_file_path
+            record_id = int(activity.record_id)
             if path and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
-                current_document = (int(activity.record_id), path)
+                current_document = (record_id, path)
+            elif path is None and last_document_record and last_document_record[0] == record_id:
+                # 같은 작업에서 경로를 잠시 확인하지 못해도 문서 전환으로 처리하지 않는다.
+                current_document = last_document_record
         if last_document_record != current_document:
             # 이전 창에서 마지막으로 저장한 수정분과 새로 들어간 창의 본문을 각각 그 작업에 연결한다.
             if last_document_record and not policy.collection_paused:
@@ -417,7 +421,8 @@ def create_app(
     app.add_middleware(
         CORSMiddleware, allow_origins=[], allow_origin_regex=r"chrome-extension://[a-p]{32}",
         allow_methods=["POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"],
-        allow_credentials=False,
+        # 확장이 같은 방문을 다시 확인할 수 있도록 대기 시간과 시작 시각을 제공한다.
+        expose_headers=["Retry-After", "X-ContextTrace-Visit-Start"], allow_credentials=False,
     )
     app.state.activity_store = activity_store
     app.state.browser_privacy_policy = policy
