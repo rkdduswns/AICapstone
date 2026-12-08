@@ -166,14 +166,17 @@ def install_client_routes(app: FastAPI) -> None:
     async def record_clipboard(
         record_id: int = Query(ge=1, le=2**63 - 1),
         limit: int = Query(default=CLIPBOARD_ENTRIES_LIMIT, ge=1, le=CLIPBOARD_ENTRIES_LIMIT),
+        cursor: int | None = Query(default=None, ge=1, le=2**63 - 1),
     ):
         """작업이 없으면 404, 연결된 항목이 없으면 빈 배열로 구분하고 초과 여부를 제공한다."""
         store = app.state.activity_tracker.store
         record = store.get_record(record_id)
         if record is None:
             raise HTTPException(404)
-        entries = store.get_record_clipboard(record, limit + 1)
+        entries = store.get_record_clipboard(record, limit + 1, cursor)
+        has_more = len(entries) > limit
         return asdict(RecordClipboardResponse(RecordClipboard(
             str(record_id), [ClipboardEntry(str(row.id), row.captured_at, row.content)
-                             for row in entries[:limit]], len(entries) > limit,
+                             for row in entries[:limit]], has_more,
+            next_cursor=str(entries[limit - 1].id) if has_more else None,
         )))

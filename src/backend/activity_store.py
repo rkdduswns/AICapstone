@@ -80,6 +80,8 @@ class ActivityStore(ActivityDeletionMixin):
         connection = self._connect()
         try:
             with connection:
+                # 열 추가와 기존 행 연결을 한 번에 커밋하고, 동시 시작한 서버의 마이그레이션을 직렬화한다.
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS activity_records (
@@ -152,12 +154,33 @@ class ActivityStore(ActivityDeletionMixin):
                     """
                     CREATE TABLE IF NOT EXISTS clipboard_records (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        activity_record_id INTEGER REFERENCES activity_records(id) ON DELETE CASCADE,
                         application TEXT NOT NULL,
                         activity_started_at TEXT NOT NULL,
                         captured_at TEXT NOT NULL,
                         content TEXT NOT NULL
                     )
                     """
+                )
+                clipboard_columns = {row["name"] for row in connection.execute("PRAGMA table_info(clipboard_records)")}
+                if "activity_record_id" not in clipboard_columns:
+                    connection.execute(
+                        "ALTER TABLE clipboard_records ADD COLUMN activity_record_id INTEGER "
+                        "REFERENCES activity_records(id) ON DELETE CASCADE"
+                    )
+                    # 과거 키가 단 하나의 작업을 가리킬 때만 연결한다. 나중에 충돌 작업이
+                    # 삭제되어도 당시에 모호했던 복사 항목을 남은 작업에 다시 배정하지 않는다.
+                    connection.execute("""
+                        WITH unique_activities AS (
+                            SELECT application, started_at, MIN(id) AS record_id
+                            FROM activity_records GROUP BY application, started_at HAVING COUNT(*) = 1
+                        )
+                        UPDATE clipboard_records AS clip SET activity_record_id = unique_activities.record_id
+                        FROM unique_activities WHERE unique_activities.application = clip.application
+                            AND unique_activities.started_at = clip.activity_started_at
+                    """)
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_clipboard_activity ON clipboard_records(activity_record_id)"
                 )
                 connection.execute(
                     """
@@ -1258,25 +1281,30 @@ class ActivityStore(ActivityDeletionMixin):
             connection.close()
         return ActivityRecord(**{name: row[name] for name in ActivityRecord.__dataclass_fields__}) if row else None
 
-    def get_record_clipboard(self, record: ActivityRecord, limit: int) -> list[ClipboardRecord]:
-        """기존 DB의 애플리케이션·세션 시작 키로 연결된 복사 항목만 조회한다.
-
-        과거 스키마에 작업 외래 키가 없으므로 동일 키의 작업이 여러 개면 연결을 추측하지
-        않는다. 제목이나 단순한 시간 근접도로 다른 작업의 텍스트를 가져오지 않는다.
-        """
+    def get_record_clipboard(
+        self, record: ActivityRecord, limit: int, cursor: int | None = None,
+    ) -> list[ClipboardRecord]:
+        """선택한 작업 안에서 복사 시각 내림차순·동시각 문자열 ID 오름차순으로 이어 읽는다."""
         connection = self._connect()
         try:
-            count = connection.execute(
-                "SELECT count(*) FROM activity_records WHERE application = ? AND started_at = ?",
-                (record.application, record.started_at),
-            ).fetchone()[0]
-            if count != 1:
-                return []
-            rows = connection.execute(
-                "SELECT * FROM clipboard_records WHERE application = ? AND activity_started_at = ? "
-                "ORDER BY julianday(captured_at) DESC, id DESC LIMIT ?",
-                (record.application, record.started_at, limit),
-            ).fetchall()
+            connection.create_function("activity_time_key", 1, _activity_time_key, deterministic=True)
+            # 두 페이지 사이에 새 복사가 추가돼도 이미 본 이벤트를 기준으로 계속한다.
+            # 다른 작업의 커서와 삭제된 커서는 같은 작업 안의 anchor를 찾지 못한다.
+            after_cursor = "" if cursor is None else """
+                JOIN copies AS anchor ON anchor.id = :cursor
+                WHERE entry.copy_time < anchor.copy_time OR
+                      (entry.copy_time = anchor.copy_time AND entry.sort_id > anchor.sort_id)
+            """
+            rows = connection.execute(f"""
+                WITH copies AS (
+                    SELECT *, COALESCE(activity_time_key(captured_at), '') AS copy_time,
+                              CAST(id AS TEXT) AS sort_id
+                    FROM clipboard_records WHERE activity_record_id = :record_id
+                )
+                SELECT entry.id, entry.application, entry.activity_started_at, entry.captured_at, entry.content
+                FROM copies AS entry {after_cursor}
+                ORDER BY entry.copy_time DESC, entry.sort_id ASC LIMIT :limit
+            """, {"record_id": record.id, "cursor": cursor, "limit": limit}).fetchall()
         finally:
             connection.close()
         return [ClipboardRecord(**dict(row)) for row in rows]
@@ -1287,8 +1315,9 @@ class ActivityStore(ActivityDeletionMixin):
         activity_started_at: str,
         captured_at: str,
         content: str,
+        activity_record_id: int | None = None,
     ) -> int:
-        """Save one clipboard record and return its database ID."""
+        """복사 이벤트와 작업 ID를 같은 행에 쓴다. 구형 호출은 정확히 하나인 과거 키만 연결한다."""
         if not content.strip():
             raise ValueError("content must not be empty")
 
@@ -1298,19 +1327,19 @@ class ActivityStore(ActivityDeletionMixin):
                 cursor = connection.execute(
                     """
                     INSERT INTO clipboard_records (
+                        activity_record_id,
                         application,
                         activity_started_at,
                         captured_at,
                         content
                     )
-                    VALUES (?, ?, ?, ?)
+                    VALUES (COALESCE(:record_id, (
+                        SELECT MIN(id) FROM activity_records
+                        WHERE application = :application AND started_at = :started_at HAVING COUNT(*) = 1
+                    )), :application, :started_at, :captured_at, :content)
                     """,
-                    (
-                        application,
-                        activity_started_at,
-                        captured_at,
-                        content,
-                    ),
+                    {"record_id": activity_record_id, "application": application, "started_at": activity_started_at,
+                     "captured_at": captured_at, "content": content},
                 )
                 return int(cursor.lastrowid)
         finally:

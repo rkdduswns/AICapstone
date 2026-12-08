@@ -159,6 +159,8 @@ def verify_clipboard(port, request):
                     assert recent.clipboard.text.toPlainText() == marker
                 else:
                     assert recent.clipboard.entries == [] and recent.clipboard.text.toPlainText() == ""
+            # 같은 DB로 서버를 다시 띄운 뒤 원래 작업과 복사 항목이 그대로인지 대조한다.
+            return first_id, saved
         finally:
             if recent is not None:
                 recent.set_connected(False)

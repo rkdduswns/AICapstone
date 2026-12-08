@@ -127,7 +127,7 @@ def main() -> None:
                 if args.github_clipboard:
                     from clipboard_windows_smoke import verify_clipboard
 
-                    verify_clipboard(port, request)
+                    clipboard_task, saved_copies = verify_clipboard(port, request)
                     checks["windows_clipboard_to_selected_record"] = True
                 docx = io.BytesIO()
                 document = Document()
@@ -166,6 +166,10 @@ def main() -> None:
                 assert request("/privacy")["data"]["settings"]["paused"] is True
                 assert len(request("/documents")["data"]["documents"]) == 2
                 checks["privacy_restart_persistence"] = True
+                if args.github_clipboard:
+                    copies = request(f"/records/clipboard?record_id={clipboard_task}")["data"]
+                    assert copies["record_id"] == clipboard_task and copies["entries"] == saved_copies
+                    checks["clipboard_restart_persistence"] = True
                 result_path = work / "client-result.json"
                 client = subprocess.Popen([str(work / "강써치-Client.exe"), "--port", str(port),
                                            "--smoke-test-result", str(result_path)], cwd=work,

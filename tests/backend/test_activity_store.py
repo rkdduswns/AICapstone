@@ -1170,6 +1170,39 @@ def test_delete_activity_cascades_dependent_data_and_retains_other_record(store,
         connection.close()
 
 
+def test_legacy_clipboard_migration_only_binds_unambiguous_rows_once(store):
+    """최초 마이그레이션에서 미연결로 둔 행은 충돌 작업을 삭제하고 다시 열어도 그대로 둔다."""
+    start = "2026-11-19T09:00:00+00:00"
+    other_start = "2026-11-19T10:00:00+00:00"
+    unique_id = _save_timed_activity(store, start, start)
+    ambiguous_a = _save_timed_activity(store, other_start, other_start)
+    ambiguous_b = _save_timed_activity(store, other_start, other_start)
+    application = store.get_record(unique_id).application
+    with sqlite3.connect(store._db_path) as connection:
+        connection.execute("DROP TABLE clipboard_records")
+        connection.execute("""
+            CREATE TABLE clipboard_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, application TEXT NOT NULL,
+                activity_started_at TEXT NOT NULL, captured_at TEXT NOT NULL, content TEXT NOT NULL
+            )
+        """)
+        connection.executemany("INSERT INTO clipboard_records VALUES(NULL, ?, ?, ?, ?)", [
+            (application, start, start, "유일한 연결"),
+            (application, other_start, other_start, "모호한 연결"),
+            ("누락된 작업", start, start, "연결 없음"),
+        ])
+    migrated = ActivityStore(store._db_path)
+    copies = migrated.get_record_clipboard(migrated.get_record(unique_id), 20)
+    assert [row.content for row in copies] == ["유일한 연결"]
+    for record_id in (ambiguous_a, ambiguous_b):
+        assert migrated.get_record_clipboard(migrated.get_record(record_id), 20) == []
+    migrated.delete_activity_record(ambiguous_a)
+    migrated.delete_activity_record(unique_id)
+    reopened = ActivityStore(store._db_path)
+    assert reopened.get_record_clipboard(reopened.get_record(ambiguous_b), 20) == []
+    assert {row.content for row in reopened.get_recent_clipboard_records()} == {"모호한 연결", "연결 없음"}
+
+
 def test_delete_all_records_clears_every_data_table_and_keeps_schema(store):
     activity_id = _save_timed_activity(
         store,

@@ -158,6 +158,68 @@ def test_clipboard_limit_and_missing_record_distinguish_empty(runtime):
     assert client.get("/records/recent?limit=21").status_code == 422
 
 
+def test_clipboard_pages_keep_the_copied_activity_after_restart(runtime):
+    """구형 키가 같은 두 작업에서도 실제 수집 시의 ID와 페이지 순서를 재시작 뒤 유지한다."""
+    client, clock, store, tracker = runtime
+    record_id = int(confirm_window(client, clock))
+    activity = tracker.get_current_activity()
+    other_id = store.save_record(activity.window, activity.timing.started_at, activity.timing.started_at, 2000)
+    instant = datetime(2026, 10, 21, 5, tzinfo=timezone.utc)
+    sequence = SimpleNamespace(value=1)
+    collector = ClipboardCollector(
+        tracker, enabled=True, clipboard_reader=lambda: "테스트 복사",
+        clipboard_stamp=lambda: (sequence.value, activity.window.process_id), now=lambda: instant,
+    )
+    collected_ids = []
+    for _ in range(24):
+        sequence.value += 1
+        collected_ids.append(str(collector.collect_once(activity)))
+    other_copy = store.save_clipboard_record(activity.window.application, activity.timing.started_at,
+                                             instant.isoformat(), "다른 작업", activity_record_id=other_id)
+    reopened = ActivityStore(store._db_path)
+    reader = TestClient(create_app(activity_store=reopened, collection_interval=None))
+    query = {"record_id": record_id}
+    first = reader.get("/records/clipboard", params=query).json()["data"]
+    assert [row["id"] for row in first["entries"]] == sorted(collected_ids)[:20]
+    assert first["has_more"] and first["next_cursor"] == first["entries"][-1]["id"]
+    # 첫 페이지를 읽은 뒤 더 최근의 복사가 들어와도 이전 페이지를 반복하지 않는다.
+    store.save_clipboard_record(activity.window.application, activity.timing.started_at,
+                                (instant + timedelta(microseconds=1)).isoformat(), "새 복사", record_id)
+    second = reader.get("/records/clipboard", params={**query, "cursor": first["next_cursor"]}).json()["data"]
+    assert [row["id"] for row in second["entries"]] == sorted(collected_ids)[20:]
+    assert not second["has_more"] and second["next_cursor"] is None
+    assert reader.get("/records/clipboard", params={**query, "cursor": other_copy}).json()["data"]["entries"] == []
+    assert reader.get("/records/clipboard", params={**query, "cursor": "invalid"}).status_code == 422
+    reopened.delete_activity_record(record_id)
+    assert [row.id for row in reopened.get_recent_clipboard_records()] == [other_copy]
+
+
+def test_clipboard_retries_database_failure_with_original_activity_and_timestamp(runtime, monkeypatch):
+    """일시적으로 DB에 쓸 수 없으면 같은 변경 번호를 성공할 때까지 소비하지 않는다."""
+    client, clock, store, tracker = runtime
+    confirm_window(client, clock)
+    activity = tracker.get_current_activity()
+    instant = datetime(2026, 10, 21, 5, tzinfo=timezone.utc)
+    state = SimpleNamespace(sequence=1, instant=instant)
+    collector = ClipboardCollector(
+        tracker, enabled=True, clipboard_reader=lambda: "재시도",
+        clipboard_stamp=lambda: (state.sequence, activity.window.process_id), now=lambda: state.instant,
+    )
+    state.sequence += 1
+    with monkeypatch.context() as patch:
+        def unavailable(**_):
+            raise OSError("test write failure")
+
+        patch.setattr(store, "save_clipboard_record", unavailable)
+        with pytest.raises(OSError):
+            collector.collect_once(activity)
+    state.instant += timedelta(seconds=3)
+    assert collector.collect_once(activity) is not None
+    assert collector.collect_once(activity) is None
+    copies = store.get_record_clipboard(store.get_record(int(activity.record_id)), 20)
+    assert [row.captured_at for row in copies] == [instant.isoformat()]
+
+
 def test_shutdown_flushes_last_session(runtime):
     """창 전환이 없어도 Backend 정상 종료가 마지막 작업을 저장한다."""
     client, clock, store, _ = runtime

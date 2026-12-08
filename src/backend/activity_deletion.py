@@ -67,30 +67,18 @@ class ActivityDeletionMixin:
             connection.close()
 
     def delete_activity_record(self, activity_id: int) -> bool:
-        """Delete an activity and its clipboard, document, and search records.
-
-        Documents and semantic chunks cascade through the existing foreign-key
-        relationships. Clipboard records use the historical timestamp/app
-        relationship, so those are explicitly removed here. Session boundaries
-        are recalculated from remaining activities, and empty sessions vanish.
-        """
+        """복사 항목 등 종속 행은 실제 외래 키로 지우고 남은 작업의 세션 경계를 갱신한다."""
         self._validate_record_id(activity_id, "activity_id")
         connection = self._connect()
         try:
             with connection:
                 row = connection.execute(
-                    """SELECT application, started_at, session_id
-                    FROM activity_records WHERE id = ?""",
+                    "SELECT session_id FROM activity_records WHERE id = ?",
                     (activity_id,),
                 ).fetchone()
                 if row is None:
                     return False
 
-                connection.execute(
-                    """DELETE FROM clipboard_records
-                    WHERE application = ? AND activity_started_at = ?""",
-                    (row["application"], row["started_at"]),
-                )
                 linked_browser_sources = connection.execute(
                     "SELECT source_id AS browser_source_id FROM record_browser_sources WHERE record_id=? "
                     "UNION SELECT browser_source_id FROM search_sources WHERE context_id=? "

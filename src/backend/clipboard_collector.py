@@ -38,7 +38,7 @@ class ClipboardCollector:
         )
         self._last_sequence: int | None = None
         self._pending_read: tuple[tuple[int, int], str, str] | None = None
-        self._last_content: tuple[str, str, str] | None = None
+        self._last_content: tuple[str, str] | None = None
         self.reset_baseline()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -188,28 +188,29 @@ class ClipboardCollector:
         if content is None:
             # OpenClipboard가 잠겨 일시적으로 읽지 못한 경우 같은 시퀀스를 다음 폴링에서 재시도한다.
             return None
-        if stamp is not None:
-            # 안정적으로 읽은 이벤트만 소비한다. 빈/민감/과대 텍스트도 재시도하지 않는다.
-            self._last_sequence = stamp[0]
-            captured_at = self._pending_read[2]
-            self._pending_read = None
         if (not isinstance(content, str) or not content.strip()
-                or len(content) > MAX_CLIPBOARD_TEXT_LENGTH):
+                or len(content) > MAX_CLIPBOARD_TEXT_LENGTH
+                or self._privacy_policy.contains_sensitive_data(content)):
+            if stamp is not None:
+                self._last_sequence = stamp[0]
+                self._pending_read = None
             return None
 
-        if self._privacy_policy.contains_sensitive_data(content):
-            return None
-
-        identity = (window.application, timing.started_at, content)
+        identity = (activity.record_id, content)
         # Windows 시퀀스가 있으면 같은 내용을 다시 복사한 것도 별도 사용자 이벤트다.
         if stamp is None and identity == self._last_content:
             return None
 
         record_id = self._get_store().save_clipboard_record(
+            activity_record_id=int(activity.record_id),
             application=window.application,
             activity_started_at=timing.started_at,
-            captured_at=captured_at if stamp is not None else self._now().isoformat(),
+            captured_at=self._pending_read[2] if stamp is not None else self._now().isoformat(),
             content=content,
         )
+        # DB 쓰기 실패 시에는 같은 작업·같은 변경 번호일 때만 원래 복사 시각으로 다시 시도한다.
+        if stamp is not None:
+            self._last_sequence = stamp[0]
+            self._pending_read = None
         self._last_content = identity
         return record_id

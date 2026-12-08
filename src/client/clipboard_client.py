@@ -31,6 +31,10 @@ def read_record_clipboard(payload: bytes, record_id: str) -> RecordClipboard:
     rows = data.get("entries")
     if not isinstance(rows, list) or len(rows) > CLIPBOARD_ENTRIES_LIMIT:
         raise ValueError("Invalid clipboard list")
+    cursor = data.get("next_cursor")
+    if cursor is not None and (not isinstance(cursor, str) or not cursor.strip()
+                               or not rows or not data["has_more"]):
+        raise ValueError("Invalid clipboard cursor")
     entries, identifiers = [], set()
     for row in rows:
         if not isinstance(row, dict):
@@ -46,7 +50,7 @@ def read_record_clipboard(payload: bytes, record_id: str) -> RecordClipboard:
         entries.append(ClipboardEntry(identifier, row["copied_at"], value))
     entries.sort(key=lambda entry: entry.id)
     entries.sort(key=lambda entry: parse_timestamp(entry.copied_at), reverse=True)
-    return RecordClipboard(record_id, entries, data["has_more"])
+    return RecordClipboard(record_id, entries, data["has_more"], next_cursor=cursor)
 
 
 class ClipboardClient(JsonRequest):
@@ -62,12 +66,15 @@ class ClipboardClient(JsonRequest):
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
-    def fetch(self, record_id: str) -> None:
-        """작업 ID를 쿼리 값으로 인코딩해 경로나 추가 파라미터로 해석하지 않는다."""
+    def fetch(self, record_id: str, cursor: str | None = None) -> None:
+        """작업 ID와 서버가 준 다음 페이지 위치를 각각 쿼리 값으로 인코딩한다."""
         self.close()
         self.record_id = record_id
-        self.get(f"{RECORD_CLIPBOARD_PATH}?record_id={quote(record_id, safe='')}"
-                 f"&limit={CLIPBOARD_ENTRIES_LIMIT}")
+        path = (f"{RECORD_CLIPBOARD_PATH}?record_id={quote(record_id, safe='')}"
+                f"&limit={CLIPBOARD_ENTRIES_LIMIT}")
+        if cursor is not None:
+            path += f"&cursor={quote(cursor, safe='')}"
+        self.get(path)
 
     def _received(self, payload: bytes) -> None:
         """불완전하거나 다른 작업의 항목은 일부라도 표시하지 않는다."""

@@ -54,7 +54,7 @@ def wait_for(app, predicate, timeout=4):
 def server():
     """작업별 응답을 지연할 수 있어 빠른 선택 전환과 늦은 응답을 재현한다."""
     settings = {"requests": [], "delay": {}, "status": 200, "override": None,
-                "entries": ENTRIES, "has_more": False}
+                "entries": ENTRIES, "has_more": False, "pages": {}}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -75,8 +75,9 @@ def server():
                 settings["requests"].append(query)
                 entries = (settings["entries"] if identifier == "one" else [
                     ClipboardEntry("special-copy", "2026-10-08T09:01:00+09:00", "다른 작업의 복사")])
-                body = asdict(RecordClipboardResponse(RecordClipboard(
-                    identifier, entries, settings["has_more"])))
+                page = settings["pages"].get((identifier, query.get("cursor", [None])[0]))
+                body = asdict(RecordClipboardResponse(
+                    page or RecordClipboard(identifier, entries, settings["has_more"])))
                 if settings["override"] is not None:
                     body = settings["override"]
                 delay, status = settings["delay"].get(identifier, 0), settings["status"]
@@ -202,6 +203,7 @@ def test_lazy_detail_display_refresh_and_empty(app, window, server):
     clipboard.button.click()
     wait_for(app, lambda: clipboard.loaded)
     assert "없습니다" in clipboard.status.text() and clipboard.text.toPlainText() == ""
+    assert "개인정보 설정에서 클립보드 기록을 켠 뒤" in clipboard.status.text()
 
 
 def test_selection_change_cancels_old_response_and_encodes_id(app, window, server):
@@ -226,6 +228,40 @@ def test_selection_change_cancels_old_response_and_encodes_id(app, window, serve
     wait_for(app, lambda: clipboard.text.toPlainText() == refreshed.text)
     assert clipboard.record_id == SPECIAL_ID
     assert server[1]["requests"][-1] == {"record_id": [SPECIAL_ID], "limit": ["20"]}
+
+
+def test_read_older_copies_then_change_records(app, window, server):
+    """20건 뒤의 본문에 접근하며 새로고침과 작업 전환 시 과거 페이지를 비운다."""
+    cursor = "가상/cursor+1"
+    entries = [ClipboardEntry(str(i), f"2026-10-08T09:00:{30 - i:02d}Z", f"복사 {i}")
+               for i in range(23)]
+    server[1]["pages"] = {
+        ("one", None): RecordClipboard("one", entries[:20], True, next_cursor=cursor),
+        ("one", cursor): RecordClipboard("one", entries[20:], False),
+    }
+    clipboard = open_records(app, window)
+    window.recent.detail_tabs.setCurrentWidget(clipboard)
+    wait_for(app, lambda: clipboard.loaded)
+    assert clipboard.more_button.isVisible() and clipboard.selector.count() == 20
+    clipboard.more_button.click()
+    wait_for(app, lambda: clipboard.selector.count() == 23)
+    assert clipboard.text.toPlainText() == "복사 20"
+    assert server[1]["requests"][-1]["cursor"] == [cursor]
+    assert not clipboard.more_button.isVisible()
+    clipboard.selector.setCurrentIndex(22)
+    assert clipboard.text.toPlainText() == "복사 22"
+    clipboard.button.click()
+    wait_for(app, lambda: clipboard.loaded)
+    assert clipboard.text.toPlainText() == "복사 0" and clipboard.selector.count() == 20
+    # 늦은 다음 페이지 응답이 다른 작업으로 섞이지 않아야 한다.
+    server[1]["delay"]["one"] = 0.2
+    clipboard.more_button.click()
+    wait_for(app, lambda: len(server[1]["requests"]) == 4)
+    window.recent.table.selectRow(1)
+    wait_for(app, lambda: clipboard.loaded)
+    assert clipboard.record_id == SPECIAL_ID and clipboard.selector.count() == 1
+    assert clipboard.text.toPlainText() == "다른 작업의 복사"
+    assert not clipboard.more_button.isVisible()
 
 
 @pytest.mark.parametrize("status,body", [(404, None), (500, None), (200, b"bad json"),
