@@ -24,8 +24,10 @@ jobs:
         run: python tools/build_windows.py
       - name: Check source and packaged setup scripts in Windows PowerShell
         shell: powershell
+        env:
+          PACKAGED_SETUP_SCRIPT: dist/강써치-Windows-x64/setup_ollama_windows.ps1
         run: |
-          foreach ($script in @('tools/setup_windows.ps1', 'dist/강써치-Windows-x64/setup_ollama_windows.ps1')) {
+          foreach ($script in @('tools/setup_windows.ps1', $env:PACKAGED_SETUP_SCRIPT)) {
             $errorsFound = $null
             $tokens = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errorsFound)
