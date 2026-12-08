@@ -4,6 +4,7 @@ from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_widget import DocumentContentWidget
+from client.material_links import file_action, local_material, open_local_material
 from client.original_file import OriginalFileEditor, SourceOptions
 from client.record_details import RecordDetailsDialog
 from client.records_client import RecordsClient
@@ -81,7 +83,16 @@ class RecentRecordsWidget(QWidget):
         self.table.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
         layout.addWidget(self.table, 1)
         self.selection_label = QLabel("선택한 작업 없음")
-        layout.addWidget(self.selection_label)
+        selected = QHBoxLayout()
+        selected.addWidget(self.selection_label, 1)
+        self.open_file_button = QPushButton("파일 열기")
+        self.open_file_button.clicked.connect(self._open_selected_file)
+        self.open_url_button = QPushButton("URL 열기")
+        self.open_url_button.clicked.connect(lambda: self.web_content.open_button.click())
+        for button in (self.open_file_button, self.open_url_button):
+            button.setEnabled(False)
+            selected.addWidget(button)
+        layout.addLayout(selected)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
         self.detail.setTabChangesFocus(True)
@@ -196,6 +207,8 @@ class RecentRecordsWidget(QWidget):
         페이지 제목과 Windows 창 제목은 다른 출처이므로 구분한다. URL을 HTML 링크로
         해석하거나 자동 실행하지 않아 긴 주소와 태그 모양의 제목도 그대로 확인할 수 있다.
         """
+        self.open_file_button.setEnabled(False)
+        self.open_url_button.setEnabled(False)
         row = self.table.currentRow()
         if not 0 <= row < len(self.records):
             self.selection_label.setText("선택한 작업 없음")
@@ -219,11 +232,29 @@ class RecentRecordsWidget(QWidget):
         self.original.selected(int(record.id) if editable else None, record.original_file_path)
         self.clipboard.set_record(record.id)
         self.web_content.set_record(record)
+        self.open_url_button.setEnabled(self.web_content.open_button.isEnabled())
+        path = self._selected_file()
+        self.open_file_button.setEnabled(path is not None)
+        self.open_file_button.setText(file_action(path) if path else "파일 열기")
         self.web_content.load_if_needed()
         self.document_content.set_record(record)
         if self.detail_tabs.currentWidget() is not self.web_content:
             self._detail_tab_changed(self.detail_tabs.currentIndex())
         self.detail.setPlainText(self._summary(record))
+
+    def _selected_file(self):
+        """버튼 클릭 시에도 현재 행의 경로를 사용한다."""
+        row = self.table.currentRow()
+        if self.connected and 0 <= row < len(self.records):
+            record = self.records[row]
+            return local_material(record.original_file_path or (record.document.file_path if record.document else None))
+        return None
+
+    def _open_selected_file(self):
+        """파일 열기는 사용자 클릭만 처리한다."""
+        path = self._selected_file()
+        if path:
+            open_local_material(self, path)
 
     @staticmethod
     def _summary(record):
@@ -239,7 +270,7 @@ class RecentRecordsWidget(QWidget):
             document_text = (f"\n문서 유형: {record.document.file_type.upper()}"
                              f"\n본문 추출 당시 경로: {record.document.file_path}")
         # 작업의 실제 원본 위치를 다른 연결 자료보다 먼저 보여준다.
-        original = record.original_file_path or (record.document.file_path if record.document else None)
+        original = record.original_file_path
         return (
             (f"연결 자료\n원본 파일 · {original}\n\n" if original else "") +
             f"프로그램: {record.application} · 프로세스: {record.process_name}\n"
@@ -275,6 +306,8 @@ class RecentRecordsWidget(QWidget):
 
     def _clear_rows(self) -> None:
         """이전 응답과 선택된 상세 내용이 새 결과에 섞이지 않도록 비운다."""
+        self.open_file_button.setEnabled(False)
+        self.open_url_button.setEnabled(False)
         self.records = []
         self.selection_label.setText("선택한 작업 없음")
         self.sources.setEnabled(False)

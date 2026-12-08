@@ -1,5 +1,6 @@
 """일반 실행의 작은 검색 창과 기존 관리 화면 사이의 연결을 검증한다."""
 
+import json
 import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -106,6 +107,11 @@ def test_normal_start_is_small_and_opens_empty_results_manually(app, shell):
     assert shell.search.window() is shell
     assert shell.management.window() is shell
     assert not shell.search.search_button.isEnabled()
+    shell.search.query.setText("   ")
+    assert not shell.search.search_button.isEnabled()
+    shell.search.query.setText(QUERY)
+    assert shell.search.search_button.isEnabled()
+    shell.search.query.clear()
 
     shell.search.result_view_action.trigger()
     app.processEvents()
@@ -114,6 +120,57 @@ def test_normal_start_is_small_and_opens_empty_results_manually(app, shell):
     shell.search.result_view_action.trigger()
     app.processEvents()
     assert shell.size() == initial
+
+
+def test_history_refreshes_on_show_and_activation_without_losing_selection(app, shell, monkeypatch):
+    """다시 열린 전체 목록은 한 번만 갱신하고 뒤쪽 페이지에 있는 선택도 복원한다."""
+    history = shell.management.history
+    ids = [3, 2, 1]
+    requests = []
+    stamp = "2026-11-01T03:00:00Z"
+
+    def timeline(path):
+        """작은 페이지로 새 기록이 생길 때의 실제 ID 커서 이동을 재현한다."""
+        requests.append(path)
+        cursor = path.partition("?before=")[2]
+        page = [key for key in ids if not cursor or key < int(cursor)]
+        rows = [{"id": key, "application": "편집기", "process_name": "editor.exe", "window_title": str(key),
+                 "started_at": stamp, "ended_at": stamp, "active_duration_ms": 2000} for key in page[:2]]
+        data = {"records": rows, "before": page[1] if len(page) > 2 else None}
+        history.list_client.received.emit(json.dumps({"ok": True, "error": None, "data": data}).encode())
+
+    monkeypatch.setattr(history.list_client, "get", timeline)
+    monkeypatch.setattr(history.material_client, "get", lambda path: None)
+    monkeypatch.setattr(history.original.retry, "post", lambda *args: None)
+    history.set_connected(True)
+    shell.show_management()
+    app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+    app.processEvents()
+    assert requests == ["/records/timeline"]
+    history.next_button.click()
+    history.activities.setCurrentRow(2)
+    assert history.activities.currentItem().data(Qt.ItemDataRole.UserRole) == 1
+
+    ids[:0] = [5, 4]
+    requests.clear()
+    app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+    app.processEvents()
+    assert requests == ["/records/timeline", "/records/timeline?before=4", "/records/timeline?before=2"]
+    assert history.activities.currentItem().data(Qt.ItemDataRole.UserRole) == 1
+    assert history.activities.item(0).data(Qt.ItemDataRole.UserRole) == 5
+
+    for hide, show in ((shell.show_search, shell.show_management),
+                       (lambda: shell.management.tabs.setCurrentWidget(shell.management.search),
+                        lambda: shell.management.tabs.setCurrentWidget(history))):
+        requests.clear()
+        hide()
+        app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+        app.processEvents()
+        assert not requests
+        show()
+        app.processEvents()
+        assert requests.count("/records/timeline") == 1
+        assert history.activities.currentItem().data(Qt.ItemDataRole.UserRole) == 1
 
 
 def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):

@@ -1,23 +1,23 @@
 """개별 작업 기록과 연결 자료를 조회하고 원본 수정·삭제를 제공한다."""
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from client.json_request import JsonRequest
+from client.material_links import MaterialLinks
 from client.original_file import OriginalFileEditor, SourceOptions
 from client.record_details import RecordDetailsDialog, data_object
 from client.time_values import format_duration, format_timestamp, parse_timestamp
-from client.url_values import normalize_rule
 from shared.activity import ACTIVITY_HISTORY_PATH
 
 
@@ -30,7 +30,11 @@ class HistoryWidget(QWidget):
     def __init__(self, port, parent=None):
         """목록·상세·삭제 요청을 분리해 선택 전환 시 늦은 응답을 취소한다."""
         super().__init__(parent)
-        self.connected = self.loaded = False
+        self.connected = False
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self._refresh_visible)
+        QApplication.instance().applicationStateChanged.connect(self._application_state_changed)
         self.refresh_rows = None
         self.before = None
         self.list_client, self.delete_client = JsonRequest(port, self), JsonRequest(port, self)
@@ -69,8 +73,7 @@ class HistoryWidget(QWidget):
         layout.addWidget(self.sources)
         self.activities = QListWidget()
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.materials = QPlainTextEdit()
-        self.materials.setReadOnly(True)
+        self.materials = MaterialLinks()
         self.activities.itemDoubleClicked.connect(self._open_details)
         self.activities.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
         self.activities.currentRowChanged.connect(self._show_materials)
@@ -91,7 +94,8 @@ class HistoryWidget(QWidget):
         for client in (self.list_client, self.delete_client, self.activity_client):
             client.close()
         self.activity_details.clear()
-        self.connected, self.loaded, self.before = connected, False, None
+        self.refresh_timer.stop()
+        self.connected, self.before = connected, None
         self.refresh_rows = None
         self.activities.clear()
         self.selection_label.setText("선택한 작업 없음")
@@ -104,6 +108,8 @@ class HistoryWidget(QWidget):
         self.delete_all_button.setEnabled(connected)
         self.delete_button.setEnabled(False)
         self.next_button.setEnabled(False)
+        if connected and self.isVisible():
+            self.refresh_timer.start(0)
 
     def _choose_original(self):
         """과거 페이지에 있는 작업도 실제 ID를 대상으로 수정한다."""
@@ -121,15 +127,25 @@ class HistoryWidget(QWidget):
                     self._show_materials(index)
                 break
 
-    def load_if_needed(self):
-        """처음에는 목록을, 다시 열면 선택 작업의 최신 자료를 조회한다."""
-        if not self.loaded:
+    def showEvent(self, event):
+        """탭 진입과 작은 검색창에서 관리 화면으로 돌아오는 경우 모두 갱신한다."""
+        super().showEvent(event)
+        if self.connected:
+            self.refresh_timer.start(0)
+
+    def _application_state_changed(self, state):
+        """다른 앱에서 전체 기록 화면으로 돌아오면 최신 작업을 다시 조회한다."""
+        if state == Qt.ApplicationState.ApplicationActive and self.connected and self.isVisible():
+            self.refresh_timer.start(0)
+
+    def _refresh_visible(self):
+        """탭 표시와 앱 활성화가 겹치면 이벤트 처리 후 보이는 목록만 한 번 읽는다."""
+        if self.isVisible():
             self.refresh()
-        elif self.connected:
-            self._show_materials(self.activities.currentRow())
 
     def refresh(self):
         """진행 중인 페이지 요청을 취소하고 최근 작업부터 다시 조회한다."""
+        self.refresh_timer.stop()
         if self.connected:
             self.list_client.close()
             self.activity_client.close()
@@ -159,7 +175,11 @@ class HistoryWidget(QWidget):
             replacing = self.refresh_rows is not None
             if replacing:
                 self.refresh_rows.extend(rows)
-                if selected_id and before is not None and before > selected_id:
+                # 여러 페이지를 펼친 상태라면 기존 분량과 선택한 작업까지 다시 읽는다.
+                if before is not None and (
+                    len(self.refresh_rows) < self.activities.count() or
+                    (selected_id is not None and before > selected_id)
+                ):
                     self.list_client.get(f"/records/timeline?before={before}")
                     return
                 rows, self.refresh_rows = self.refresh_rows, None
@@ -179,7 +199,7 @@ class HistoryWidget(QWidget):
         except (ValueError, KeyError, TypeError):
             self._error("작업 기록을 확인할 수 없습니다.")
             return
-        self.before, self.loaded = before, True
+        self.before = before
         self.next_button.setEnabled(before is not None)
         self.status.setText(f"작업 {self.activities.count()}건")
         if replacing:
@@ -273,7 +293,7 @@ class HistoryWidget(QWidget):
         if retry_original:
             self.original.selected(record_id, path)
         if path:
-            self.materials.setPlainText(f"원본 파일 · {path}")
+            self.materials.show_materials(record_id, path)
         self.material_client.get(f"/records/{record_id}/materials")
 
     def _materials_failed(self, *_):
@@ -289,28 +309,16 @@ class HistoryWidget(QWidget):
         if not item:
             return
         path = item.data(Qt.ItemDataRole.UserRole + 1)
-        lines = [f"원본 파일 · {path}"] if path else []
+        record_id = item.data(Qt.ItemDataRole.UserRole)
         try:
             data = data_object(payload)
-            for row in data["documents"]:
-                location = row.get("original_file_path") or row["file_path"]
-                lines.append(f"문서 · {row['file_name']}\n{location}")
-            record_id = item.data(Qt.ItemDataRole.UserRole)
-            urls = []
-            if not isinstance(data["web_pages"], list):
-                raise ValueError
-            for row in data["web_pages"]:
-                if type(row["context_id"]) is not int or row["context_id"] != record_id:
-                    raise ValueError
-                lines.append(f"웹 · {row['page_title']}\n{row['url']}")
-                urls.append(normalize_rule("exact", row["url"]).value)
+            urls = self.materials.show_materials(record_id, path, data["documents"], data["web_pages"])
         except (ValueError, KeyError, TypeError):
             self._materials_failed()
             return
         self.material_record_id = record_id
-        self.material_urls = tuple(dict.fromkeys(urls))
+        self.material_urls = urls
         self.material_urls_changed.emit()
-        self.materials.setPlainText("\n\n".join(lines) or "연결된 자료가 없습니다.")
 
     def delete_selected(self):
         """선택 ID를 사용자에게 확인한 후에만 삭제한다. 취소하면 요청하지 않는다."""

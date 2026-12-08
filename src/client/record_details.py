@@ -1,27 +1,24 @@
 """목록에서 연 작업 하나의 정보와 저장된 자료를 독립된 창에 표시한다."""
 
 import json
-from html import escape
 from urllib.parse import quote
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QDesktopServices, QTextOption
+from PySide6.QtGui import QTextOption
 from PySide6.QtWidgets import (
     QDialog,
-    QMessageBox,
     QPlainTextEdit,
     QTabWidget,
-    QTextBrowser,
     QVBoxLayout,
 )
 
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_client import DocumentContentClient
 from client.json_request import JsonRequest
+from client.material_links import MaterialLinks
 from client.time_values import format_timestamp
 from client.web_content_client import WebContentClient
 from client.window_geometry import fit_window
-from shared.browser_values import normalize_http_url
 
 
 def data_object(payload):
@@ -49,11 +46,7 @@ class RecordDetailsDialog(QDialog):
         layout.addWidget(self.tabs)
         self.info = self._text_tab("작업 정보")
         self.info.setPlainText(summary)
-        # 서버에서 확인한 웹 출처만 링크로 만들고 파일 경로·제목 등은 텍스트로 유지한다.
-        self.materials = QTextBrowser()
-        self.materials.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        self.materials.setOpenLinks(False)
-        self.materials.anchorClicked.connect(self._open_url)
+        self.materials = MaterialLinks()
         self.tabs.addTab(self.materials, "연결 자료")
         self.web = self._text_tab("최신 웹 본문")
         self.doc = self._text_tab("최신 문서 본문")
@@ -104,33 +97,11 @@ class RecordDetailsDialog(QDialog):
         """서버가 이 작업에 연결한 문서와 웹페이지의 전체 경로와 수집 시각을 표시한다."""
         try:
             data = data_object(payload)
-            lines = [escape(f"원본 파일 · {self.original_path}")] if self.original_path else []
-            for row in data["documents"]:
-                path = row.get("original_file_path") or row["file_path"]
-                lines.append(escape(f"문서 · {row['file_name']}\n{path}\n{format_timestamp(row['captured_at'])}"))
-            for row in data["web_pages"]:
-                browser = {"chrome": "Chrome", "edge": "Edge"}.get(row["browser"], row["browser"])
-                body = "저장된 본문 있음" if row["has_content"] else "저장된 본문 없음"
-                address = row["url"]
-                if not isinstance(address, str):
-                    raise ValueError("Invalid source URL")
-                try:
-                    link = escape(normalize_http_url(address))
-                    address_html = f'<a href="{link}">{escape(address)}</a>'
-                except ValueError:
-                    address_html = escape(address)
-                lines.append(escape(f"{browser} · {row['page_title']}") + "\n" + address_html + "\n"
-                             + escape(f"{format_timestamp(row['captured_at'])} · {body}"))
+            self.materials.show_materials(
+                self.record_id, self.original_path, data["documents"], data["web_pages"], detailed=True,
+            )
         except (ValueError, TypeError, KeyError):
             self._failed(self.materials, "연결 자료 응답을 읽을 수 없습니다.")
-            return
-        self.materials.setHtml("<br><br>".join(line.replace("\n", "<br>") for line in lines)
-                               or "연결된 문서·웹 자료가 없습니다.")
-
-    def _open_url(self, url):
-        """저장된 웹 주소를 사용자가 선택한 경우에만 기본 브라우저로 넘긴다."""
-        if url.scheme() in ("http", "https") and url.host() and not QDesktopServices.openUrl(url):
-            QMessageBox.warning(self, "URL 열기", "기본 브라우저에서 주소를 열 수 없습니다.")
 
     def _web_received(self, result):
         """본문 조회 결과에 포함된 실제 웹 출처를 함께 표시한다."""

@@ -285,13 +285,11 @@ class MainWindow(QWidget):
         else:
             self._clear_activity("수신 중단 — Backend 연결을 확인해 주세요.")
 
-    def _tab_changed(self, index: int) -> None:
-        """최근 기록 탭을 사용할 때 조회하며 현재 창 폴링과 분리한다."""
+    def _tab_changed(self, _index: int) -> None:
+        """탭을 바꾸면 같은 작업의 빈 원본 경로도 다시 확인할 수 있게 한다."""
         # 같은 작업도 탭을 다시 열면 빈 경로를 한 번 더 확인한다.
         self.recent.original.selected()
         self.history.original.selected()
-        if self.tabs.widget(index) is self.history:
-            self.history.load_if_needed()
 
     def _records_changed(self) -> None:
         """삭제 후 목록과 이전 검색 결과를 무효화한다."""

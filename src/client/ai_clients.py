@@ -115,10 +115,17 @@ class RAGClient(JsonRequest):
 
     def _failed(self, reason: str, status: int) -> None:
         """모델 미설치·Ollama 중지·통신 실패를 성공한 가상 답변으로 바꾸지 않는다."""
-        message = ("검색 모델 또는 Ollama를 사용할 수 없습니다. Backend 설정을 확인해 주세요."
-                   if status == 503 else "답변 요청이 거부됐습니다." if status in (403, 422)
-                   else "답변 대기 시간이 초과됐습니다." if reason == "timeout"
-                   else "Backend에서 답변을 받지 못했습니다.")
+        if status == 503:
+            message = ("답변을 만들 수 없습니다. E5 검색 모델과 Ollama 실행 상태를 확인해 주세요. "
+                       "Windows 배포판에서 답변 모델을 처음 설치할 때는 setup_ollama_windows.ps1을 실행하세요.")
+        elif status in (404, 405):
+            message = "이 서버는 AI 질문을 지원하지 않습니다. 배포판에 포함된 서버로 연결해 주세요."
+        elif status in (403, 422):
+            message = "답변 요청이 거부됐습니다."
+        elif reason == "timeout":
+            message = "답변 대기 시간이 초과됐습니다."
+        else:
+            message = "서버에서 답변을 받지 못했습니다. 강써치의 연결 상태를 확인해 주세요."
         self.answer_failed.emit(self.request_id, message)
 
 

@@ -52,6 +52,17 @@ def test_malformed_evidence_is_never_completed_with_placeholder_metadata(change)
         source_chunk(row)
 
 
+@pytest.mark.parametrize(("status", "hint"), [(404, "지원하지 않습니다"), (503, "setup_ollama_windows.ps1")])
+def test_answer_error_explains_missing_endpoint_or_model_setup(app, status, hint):
+    """구형 서버와 모델 실행 실패에서 사용자가 확인할 대상을 구분한다."""
+    client = RAGClient(8765)
+    failures = []
+    client.answer_failed.connect(lambda _, message: failures.append(message))
+    client._failed("http", status)
+    assert len(failures) == 1 and hint in failures[0]
+    client.close()
+
+
 def test_answer_confirms_query_and_preserves_actual_source_times(app, monkeypatch):
     """POST 조건을 확인하고 확보 시각을 작업 열람 시각으로 바꾸지 않는다."""
     client = RAGClient(8765)

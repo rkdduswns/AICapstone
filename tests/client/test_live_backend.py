@@ -306,7 +306,7 @@ def test_browser_capture_reaches_recent_web_detail(app, window, live_backend, mo
 
     # 더블클릭 창은 실제 열기 동작도 저장된 주소를 명시적으로 누른 경우에만 수행한다.
     opened = []
-    monkeypatch.setattr("client.record_details.QDesktopServices.openUrl",
+    monkeypatch.setattr("client.material_links.QDesktopServices.openUrl",
                         lambda url: opened.append(url.toString()) or True)
     window.recent.table.cellDoubleClicked.emit(index, 0)
     dialog = window.recent.findChild(RecordDetailsDialog)
