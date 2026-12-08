@@ -259,7 +259,9 @@ def test_canonical_upload_separates_backend_copy_and_original(runtime, tmp_path)
     original = str(file.resolve()) if sys.platform == "win32" else r"C:\검증 자료\통합 자료.docx"
     # 데스크톱의 원본 교체와 별개인 기존 표준 업로드 API의 관리 복사본 계약도 보존한다.
     with file.open("rb") as stream:
+        # DOCX 추출·보관·색인을 마친 응답에는 데스크톱 업로드와 같은 30초를 허용한다.
         response = httpx.post(f"http://127.0.0.1:{port}/documents", trust_env=False,
+                              timeout=httpx.Timeout(5.0, read=30.0),
                               data={"context_id": str(record_id), "original_file_path": original},
                               files={"file": (file.name, stream)}, headers={"X-ContextTrace-Client": "desktop"})
     assert response.status_code == 201
