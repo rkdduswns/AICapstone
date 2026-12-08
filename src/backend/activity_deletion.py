@@ -109,39 +109,8 @@ class ActivityDeletionMixin:
                     (activity_id,),
                 )
 
-                session_id = row["session_id"]
-                if session_id is not None:
-                    remaining = connection.execute(
-                        """SELECT started_at, ended_at
-                        FROM activity_records WHERE session_id = ?""",
-                        (session_id,),
-                    ).fetchall()
-                    if not remaining:
-                        connection.execute(
-                            "DELETE FROM sessions WHERE id = ?",
-                            (session_id,),
-                        )
-                    else:
-                        parsed_starts = [
-                            (self._session_timestamp(item["started_at"]), item["started_at"])
-                            for item in remaining
-                        ]
-                        parsed_ends = [
-                            (self._session_timestamp(item["ended_at"]), item["ended_at"])
-                            for item in remaining
-                        ]
-                        valid_starts = [item for item in parsed_starts if item[0] is not None]
-                        valid_ends = [item for item in parsed_ends if item[0] is not None]
-                        if valid_starts and valid_ends:
-                            session_start = min(valid_starts, key=lambda item: item[0])[1]
-                            session_end = max(valid_ends, key=lambda item: item[0])[1]
-                        else:
-                            session_start = min(item[1] for item in parsed_starts)
-                            session_end = max(item[1] for item in parsed_ends)
-                        connection.execute(
-                            "UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?",
-                            (session_start, session_end, session_id),
-                        )
+                # 삭제로 인해 하나의 세션이 두 구간으로 나뉘는 경우도 반영한다.
+                self._rebuild_sessions(connection)
                 return True
         finally:
             connection.close()

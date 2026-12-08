@@ -6,7 +6,7 @@ import math
 import sqlite3
 import uuid
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
 from backend.activity_deletion import ActivityDeletionMixin
@@ -441,6 +441,9 @@ class ActivityStore(ActivityDeletionMixin):
                 ):
                     connection.execute(f"CREATE TRIGGER IF NOT EXISTS {name} AFTER UPDATE OF {columns} "
                         f"ON {table} BEGIN DELETE FROM search_sources WHERE {predicate}; END")
+
+                # 기존 데이터베이스의 활동 기록도 세션으로 이관한다.
+                self._rebuild_sessions(connection)
         finally:
             connection.close()
 
@@ -777,6 +780,103 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
+    def _rebuild_sessions(self, connection: sqlite3.Connection) -> None:
+        """활동 기록의 실제 시간순으로 30분 비활성 기준 세션을 재구성한다.
+
+        기존 세션 ID는 가능한 한 유지하고, 뒤늦게 들어온 기록이 두 세션을
+        연결하면 하나로 병합한다. 파싱할 수 없는 시간은 서로 다른 세션으로
+        격리하며 원본 타임스탬프 문자열은 수정하지 않는다.
+        """
+        inactivity_threshold = timedelta(minutes=30)
+        rows = connection.execute(
+            "SELECT id, started_at, ended_at, session_id FROM activity_records"
+        ).fetchall()
+
+        if not rows:
+            connection.execute("DELETE FROM sessions")
+            return
+
+        valid_rows = []
+        invalid_rows = []
+        for row in rows:
+            start = self._session_timestamp(row["started_at"])
+            end = self._session_timestamp(row["ended_at"])
+            if start is None or end is None or end < start:
+                invalid_rows.append(row)
+            else:
+                valid_rows.append((start, end, row))
+
+        valid_rows.sort(key=lambda item: (item[0], item[1], int(item[2]["id"])))
+
+        groups: list[list[tuple[datetime | None, datetime | None, sqlite3.Row]]] = []
+        group_end: datetime | None = None
+        for item in valid_rows:
+            start, end, _ = item
+            if not groups or group_end is None or start - group_end > inactivity_threshold:
+                groups.append([item])
+                group_end = end
+            else:
+                groups[-1].append(item)
+                if end > group_end:
+                    group_end = end
+
+        # 잘못된 타임스탬프는 각각 독립 세션으로 보존한다.
+        groups.extend([[(None, None, row)] for row in invalid_rows])
+
+        retained_session_ids: set[int] = set()
+        for group in groups:
+            group_rows = [item[2] for item in group]
+            existing_ids = sorted({
+                int(row["session_id"])
+                for row in group_rows
+                if row["session_id"] is not None
+            })
+            session_id = next(
+                (item for item in existing_ids if item not in retained_session_ids),
+                None,
+            )
+
+            valid_items = [item for item in group if item[0] is not None]
+            if valid_items:
+                first = min(valid_items, key=lambda item: item[0])
+                last = max(valid_items, key=lambda item: item[1])
+                session_started_at = str(first[2]["started_at"])
+                session_ended_at = str(last[2]["ended_at"])
+            else:
+                session_started_at = str(group_rows[0]["started_at"])
+                session_ended_at = str(group_rows[0]["ended_at"])
+
+            if session_id is None:
+                cursor = connection.execute(
+                    "INSERT INTO sessions (started_at, ended_at, created_at) VALUES (?, ?, ?)",
+                    (
+                        session_started_at,
+                        session_ended_at,
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+                session_id = int(cursor.lastrowid)
+            else:
+                connection.execute(
+                    "UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?",
+                    (session_started_at, session_ended_at, session_id),
+                )
+
+            retained_session_ids.add(session_id)
+            connection.executemany(
+                "UPDATE activity_records SET session_id = ? WHERE id = ?",
+                [(session_id, int(row["id"])) for row in group_rows],
+            )
+
+        if retained_session_ids:
+            placeholders = ",".join("?" for _ in retained_session_ids)
+            connection.execute(
+                f"DELETE FROM sessions WHERE id NOT IN ({placeholders})",
+                tuple(sorted(retained_session_ids)),
+            )
+        else:
+            connection.execute("DELETE FROM sessions")
+
     @staticmethod
     def _session_timestamp(value: str) -> datetime | None:
         """Parse an ISO timestamp for session grouping.
@@ -833,7 +933,9 @@ class ActivityStore(ActivityDeletionMixin):
                         window.original_file_path,
                     ),
                 )
-                return int(cursor.lastrowid)
+                record_id = int(cursor.lastrowid)
+                self._rebuild_sessions(connection)
+                return record_id
         finally:
             connection.close()
 
@@ -1143,6 +1245,7 @@ class ActivityStore(ActivityDeletionMixin):
                 )
                 if cursor.rowcount != 1:
                     raise ValueError("Activity record not found")
+                self._rebuild_sessions(connection)
         finally:
             connection.close()
 
@@ -2118,6 +2221,8 @@ class ActivityStore(ActivityDeletionMixin):
                         or not url.lower().startswith(("http://", "https://"))
                     ):
                         continue
+                    if privacy_policy is not None and privacy_policy.is_blocked_url(url):
+                        continue
                     browser_name = row["browser"]
                     application = (
                         "Google Chrome" if browser_name == "chrome"
@@ -2453,6 +2558,8 @@ class ActivityStore(ActivityDeletionMixin):
                         if browser_name not in {"chrome", "edge"}:
                             continue
                         if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+                            continue
+                        if privacy_policy is not None and privacy_policy.is_blocked_url(url):
                             continue
                         if not isinstance(page_title, str):
                             continue

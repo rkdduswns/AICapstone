@@ -6,6 +6,7 @@ from backend.activity_store import ActivityStore
 from backend.app import create_app
 from backend.privacy import PrivacyPolicy
 from shared.activity import ActiveWindow
+from shared.browser import UrlBlockRule
 
 
 def _save_activity(store: ActivityStore, *, title: str, ended_at: str) -> int:
@@ -58,6 +59,45 @@ def test_search_returns_activity_and_web_metadata(tmp_path):
         "web-1",
     }
     assert all("content" not in record for record in payload["data"]["records"])
+
+
+
+def test_web_filter_returns_browser_records_without_activity_records(tmp_path):
+    """웹 출처 필터는 브라우저 페이지 메타데이터만 반환하고 일반 Chrome 작업을 섞지 않는다."""
+    store = ActivityStore(tmp_path / "web-filter.db")
+    _save_activity(
+        store, title="Chrome window without page URL",
+        ended_at="2026-10-15T08:02:00+00:00",
+    )
+    store.save_browser_source_record(
+        browser="chrome", url="https://example.com/page", page_title="Web page",
+        captured_at="2026-10-15T08:03:00+00:00",
+    )
+
+    response = _client(store).get("/records/search", params={"source_type": "web"})
+
+    assert response.status_code == 200
+    rows = response.json()["data"]["records"]
+    assert len(rows) == 1
+    assert rows[0]["id"] == "web-1"
+    assert rows[0]["browser"]["url"] == "https://example.com/page"
+    assert rows[0]["document"] is None
+
+
+
+def test_web_search_excludes_urls_blocked_after_capture(tmp_path):
+    """이미 저장된 웹 기록도 URL 차단 적용 후 조건 검색 결과에 노출하지 않는다."""
+    store = ActivityStore(tmp_path / "blocked-web-search.db")
+    store.save_browser_source_record(
+        browser="chrome", url="https://private.example.com/page", page_title="Private page",
+        captured_at="2026-10-15T08:03:00+00:00",
+    )
+    policy = PrivacyPolicy(blocked_urls=[UrlBlockRule("domain", "example.com")])
+
+    response = _client(store, policy).get("/records/search", params={"source_type": "web"})
+
+    assert response.status_code == 200
+    assert response.json()["data"]["records"] == []
 
 
 def test_search_applies_keyword_process_and_time_as_and_filters(tmp_path):

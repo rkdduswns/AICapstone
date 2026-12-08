@@ -3,9 +3,11 @@
 import getpass
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import time
+from http.client import HTTPConnection
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -55,6 +57,7 @@ class BackendSupervisor(QObject):
         self.db_path = db_path
         self.state = "new"
         self.process: subprocess.Popen | None = None
+        self.ollama_process: subprocess.Popen | None = None
         self.control: WindowsStopSignal | None = None
         self.shutdown_clean = True
         self._locked = False
@@ -205,7 +208,45 @@ class BackendSupervisor(QObject):
         if not owned:
             self.poll_timer.stop()
         self.window.management.button.setEnabled(True)
+        self._ensure_ollama_server()
         self._original_check()
+
+    def _ensure_ollama_server(self) -> None:
+        """설치된 기본 Ollama 서버만 필요할 때 백그라운드로 시작한다. 모델 설치는 setup 스크립트 책임이다."""
+        if sys.platform != "win32":
+            return
+        configured_url = os.environ.get(
+            "CONTEXTTRACE_OLLAMA_URL", "http://127.0.0.1:11434"
+        ).rstrip("/")
+        if configured_url not in {"http://127.0.0.1:11434", "http://localhost:11434"}:
+            return
+        if self.ollama_process is not None and self.ollama_process.poll() is None:
+            return
+        connection = HTTPConnection("127.0.0.1", 11434, timeout=0.4)
+        try:
+            connection.request("GET", "/api/tags")
+            response = connection.getresponse()
+            if response.status == 200:
+                return
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+        executable = shutil.which("ollama.exe") or shutil.which("ollama")
+        if executable is None:
+            local = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+            executable = str(local) if local.is_file() else None
+        if executable is None:
+            return
+        try:
+            self.ollama_process = subprocess.Popen(
+                [executable, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            # Ollama 미설치/실행 실패는 답변 기능의 상태로만 드러내고 Backend 수집을 중단하지 않는다.
+            self.ollama_process = None
 
     def _show_status(self, title: str, message: str, *, busy: bool) -> None:
         """시작·실패 이유를 같은 창에서 보여 주고 내부 실행 인자나 파일 경로는 노출하지 않는다."""

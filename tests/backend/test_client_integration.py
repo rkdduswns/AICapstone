@@ -186,6 +186,44 @@ def test_clipboard_sequence_and_owner_prevent_stale_association(runtime):
     assert collector.collect_once() is None
 
 
+
+def test_clipboard_retries_when_clipboard_is_temporarily_unavailable(runtime):
+    """Windows 클립보드 잠금으로 한 번 읽지 못해도 같은 변경 번호를 다음 폴링에서 재시도한다."""
+    _, _, store, tracker = runtime
+    state = SimpleNamespace(sequence=1, owner=42, attempts=0)
+    def read():
+        state.attempts += 1
+        return None if state.attempts == 1 else "잠금 해제 뒤 복사한 내용"
+    collector = ClipboardCollector(
+        tracker, clipboard_reader=read,
+        clipboard_stamp=lambda: (state.sequence, state.owner),
+    )
+    collector.set_enabled(True)
+    state.sequence = 2
+    assert collector.collect_once() is None
+    assert collector._last_sequence == 1
+    assert collector.collect_once() is not None
+    assert [row.content for row in store.get_recent_clipboard_records()] == ["잠금 해제 뒤 복사한 내용"]
+
+
+def test_clipboard_records_repeated_copy_events_with_same_text(runtime):
+    """Windows 변경 번호가 다르면 같은 텍스트를 다시 복사한 이벤트도 각각 보존한다."""
+    _, _, store, tracker = runtime
+    state = SimpleNamespace(sequence=1, owner=42)
+    collector = ClipboardCollector(
+        tracker, clipboard_reader=lambda: "같은 문장을 다시 복사",
+        clipboard_stamp=lambda: (state.sequence, state.owner),
+    )
+    collector.set_enabled(True)
+    state.sequence = 2
+    assert collector.collect_once() is not None
+    state.sequence = 3
+    assert collector.collect_once() is not None
+    assert [row.content for row in store.get_recent_clipboard_records()] == [
+        "같은 문장을 다시 복사", "같은 문장을 다시 복사",
+    ]
+
+
 def test_ambiguous_legacy_session_does_not_mix_clipboard(runtime):
     """과거 스키마의 세션 키가 충돌하면 다른 작업의 복사 내용을 추측해서 반환하지 않는다."""
     client, clock, store, tracker = runtime
@@ -212,6 +250,75 @@ def test_reopened_backend_reads_persisted_records(runtime):
     reopened = ActivityStore(store._db_path)
     next_client = TestClient(create_app(activity_store=reopened, collection_interval=None))
     assert next_client.get("/records/recent").json()["data"]["records"] == expected
+
+
+
+def test_url_rules_are_persisted_and_block_browser_source_and_content(runtime):
+    """URL 규칙은 재조회 가능한 상태로 저장되고 차단 주소의 메타데이터·본문 수집을 막는다."""
+    client, _, store, _ = runtime
+    headers = {"Authorization": "Bearer test-token"}
+    rule = {"kind": "domain", "value": "example.test"}
+
+    response = client.put("/privacy/blocked-urls", json={"blocked_urls": [rule]}, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["data"]["settings"]["blocked_urls"] == [rule]
+    assert client.get("/privacy").json()["data"]["settings"]["blocked_urls"] == [rule]
+
+    blocked = client.post("/browser/source", headers=headers,
+                          json={"browser": "chrome", "url": "https://sub.example.test/private",
+                                "page_title": "차단 페이지"})
+    assert blocked.status_code == 403
+    assert store.get_recent_browser_source_records() == []
+
+    allowed = client.post("/browser/source", headers=headers,
+                          json={"browser": "chrome", "url": "https://other.test/page",
+                                "page_title": "허용 페이지"})
+    assert allowed.status_code == 200
+    source_id = allowed.json()["data"]["id"]
+
+    # 수집된 URL이 나중에 차단되면 이미 만들어진 출처의 본문도 추가할 수 없다.
+    exact_rule = {"kind": "exact", "value": "https://other.test/page"}
+    response = client.put(
+        "/privacy/blocked-urls", json={"blocked_urls": [exact_rule]}, headers=HEADERS
+    )
+    assert response.status_code == 200
+    content = client.post("/browser/content", headers=headers,
+                          json={"browser_source_id": source_id, "content_text": "차단된 본문"})
+    assert content.status_code == 403
+    assert store.get_browser_content_record(source_id) is None
+
+    # 빈 목록은 명시적인 전체 차단 해제다.
+    response = client.put("/privacy/blocked-urls", json={"blocked_urls": []}, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["data"]["settings"]["blocked_urls"] == []
+
+    # 규칙은 같은 SQLite DB를 다시 연 Backend에서도 복원된다.
+    client.put("/privacy/blocked-urls", json={"blocked_urls": [rule]}, headers=HEADERS)
+    reopened = ActivityStore(store._db_path)
+    next_client = TestClient(create_app(
+        activity_store=reopened, browser_token="test-token", collection_interval=None,
+    ))
+    restored = next_client.get("/privacy").json()["data"]["settings"]["blocked_urls"]
+    assert restored == [rule]
+    blocked_again = next_client.post(
+        "/browser/source", headers=headers,
+        json={"browser": "chrome", "url": "https://child.example.test/again", "page_title": "차단"},
+    )
+    assert blocked_again.status_code == 403
+
+
+def test_invalid_url_block_rules_are_rejected(runtime):
+    """경로·와일드카드·잘못된 주소는 차단 규칙으로 저장하지 않는다."""
+    client, _, _, _ = runtime
+    for rule in (
+        {"kind": "domain", "value": "*.example.test"},
+        {"kind": "exact", "value": "file:///private"},
+        {"kind": "prefix", "value": "https://example.test/private?secret=1"},
+    ):
+        response = client.put(
+            "/privacy/blocked-urls", json={"blocked_urls": [rule]}, headers=HEADERS
+        )
+        assert response.status_code == 422
 
 
 def test_sensitive_browser_content_is_denied(runtime):

@@ -1,6 +1,6 @@
 """최근 저장 기록 목록과 새로고침 화면. DB를 직접 읽거나 쓰지 않는다."""
 
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtCore import QDateTime, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -26,6 +26,8 @@ from shared.records import RECENT_RECORDS_LIMIT, ContextRecord
 class RecentRecordsWidget(QWidget):
     """목록은 응답 단위로 교체하고 조회 실패 시 이전 기록을 비운다."""
 
+    document_requested = Signal(object)
+
     def __init__(self, port: int, parent: QWidget | None = None) -> None:
         """독립적인 기록 요청과 읽기 전용 목록/상세 화면을 준비한다."""
         super().__init__(parent)
@@ -49,15 +51,19 @@ class RecentRecordsWidget(QWidget):
         self.button.setEnabled(False)
         self.button.clicked.connect(self.refresh)
         layout.addWidget(self.button)
-        self.attach_button = QPushButton("원본 파일 찾기·변경")
+        self.attach_button = QPushButton("선택한 작업에 문서 연결")
         self.attach_button.setEnabled(False)
-        self.attach_button.clicked.connect(self._attach_document)
-        self.manual_button = QPushButton("출처 연결 옵션")
-        self.manual_button.setCheckable(True)
-        self.manual_button.toggled.connect(self.attach_button.setVisible)
-        layout.addWidget(self.manual_button)
+        self.attach_button.clicked.connect(self._request_document_link)
         layout.addWidget(self.attach_button)
-        self.attach_button.hide()
+        self.manual_button = QPushButton("원본 파일 변경 옵션")
+        self.manual_button.setCheckable(True)
+        layout.addWidget(self.manual_button)
+        self.original_button = QPushButton("원본 파일 찾기·변경")
+        self.original_button.setEnabled(False)
+        self.original_button.clicked.connect(self._attach_original_file)
+        self.manual_button.toggled.connect(self.original_button.setVisible)
+        layout.addWidget(self.original_button)
+        self.original_button.hide()
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["프로그램", "창 제목", "마지막 활성", "활성 시간", "파일 출처"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -155,7 +161,13 @@ class RecentRecordsWidget(QWidget):
         해석하거나 자동 실행하지 않아 긴 주소와 태그 모양의 제목도 그대로 확인할 수 있다.
         """
         row = self.table.currentRow()
-        self.attach_button.setEnabled(self.connected and 0 <= row < len(self.records))
+        can_link_document = (
+            self.connected
+            and 0 <= row < len(self.records)
+            and self._numeric_record_id(self.records[row].id) is not None
+        )
+        self.attach_button.setEnabled(can_link_document)
+        self.original_button.setEnabled(can_link_document)
         if not 0 <= row < len(self.records):
             self.original.selected()
             self.detail.clear()
@@ -164,7 +176,11 @@ class RecentRecordsWidget(QWidget):
             self.document_content.set_record(None)
             return
         record = self.records[row]
-        self.original.selected(int(record.id), record.original_file_path)
+        numeric_record_id = self._numeric_record_id(record.id)
+        self.original.selected(
+            numeric_record_id,
+            record.original_file_path if numeric_record_id is not None else None,
+        )
         self.clipboard.set_record(record.id)
         self.web_content.set_record(record)
         self.document_content.set_record(record)
@@ -190,12 +206,34 @@ class RecentRecordsWidget(QWidget):
             f" · 재방문: {record.foreground_count - 1}회\n"
             f"창 제목: {record.window_title or '(제목 없음)'}" + browser_text + document_text)
 
-    def _attach_document(self) -> None:
-        """선택된 실제 저장 기록을 연결 대상으로 전달하고 파일 내용을 직접 추출하지 않는다."""
+    def _request_document_link(self) -> None:
+        """선택된 실제 저장 기록을 문서 관리 화면에 연결 대상으로 전달한다."""
         row = self.table.currentRow()
         if self.connected and 0 <= row < len(self.records):
             record = self.records[row]
-            self.original.choose(int(record.id), record.original_file_path)
+            if self._numeric_record_id(record.id) is None:
+                self.status.setText("이 기록은 문서 연결에 필요한 숫자형 ID가 아닙니다.")
+                return
+            self.document_requested.emit(record)
+
+    def _attach_original_file(self) -> None:
+        """선택된 실제 저장 기록의 원본 파일 경로를 기존 편집기로 변경한다."""
+        row = self.table.currentRow()
+        if self.connected and 0 <= row < len(self.records):
+            record = self.records[row]
+            numeric_record_id = self._numeric_record_id(record.id)
+            if numeric_record_id is None:
+                self.status.setText("이 기록은 원본 파일 연결에 필요한 숫자형 ID가 아닙니다.")
+                return
+            self.original.choose(numeric_record_id, record.original_file_path)
+
+    @staticmethod
+    def _numeric_record_id(record_id: str) -> int | None:
+        """원본 파일 API에서 사용하는 숫자형 DB ID만 안전하게 변환한다."""
+        try:
+            return int(record_id)
+        except (TypeError, ValueError):
+            return None
 
     def _detail_tab_changed(self, index: int) -> None:
         """복사 텍스트·웹/문서 본문은 사용자가 해당 상세 탭을 열 때만 별도로 조회한다."""
@@ -210,6 +248,7 @@ class RecentRecordsWidget(QWidget):
         """이전 응답과 선택된 상세 내용이 새 결과에 섞이지 않도록 비운다."""
         self.records = []
         self.attach_button.setEnabled(False)
+        self.original_button.setEnabled(False)
         self.table.setRowCount(0)
         self.detail.clear()
         self.clipboard.set_record(None)

@@ -17,11 +17,13 @@ from PySide6.QtWidgets import (
 
 from client.activity_client import ActivityClient
 from client.backend_client import BackendClient
+from client.documents_widget import DocumentsWidget
 from client.history_widget import HistoryWidget
 from client.privacy_widget import PrivacyWidget
 from client.recent_records import RecentRecordsWidget
 from client.search_widget import SearchWidget
 from client.semantic_search_widget import SemanticSearchWidget
+from client.sessions_widget import SessionsWidget
 from client.time_values import format_duration, format_timestamp
 from shared.activity import CurrentActivity
 from shared.protocol import DEFAULT_PORT
@@ -89,6 +91,12 @@ class MainWindow(QWidget):
         self.tabs.addTab(activity, "현재 작업")
         self.recent = RecentRecordsWidget(port, self)
         self.tabs.addTab(self.recent, "최근 기록")
+        self.documents = DocumentsWidget(port, self)
+        self.tabs.addTab(self.documents, "문서 관리")
+        self.sessions = SessionsWidget(port, self)
+        self.tabs.addTab(self.sessions, "세션 기록")
+        self.recent.document_requested.connect(self._open_document_for_record)
+        self.documents.record_linked.connect(lambda *_: self._records_changed())
         self.tabs.addTab(self.privacy, "개인정보 보호")
         self.search = SearchWidget(port, self)
         self.tabs.addTab(self.search, "조건 검색")
@@ -119,6 +127,8 @@ class MainWindow(QWidget):
         self.search_invalidated.emit()
         self.activity.stop()
         self.recent.set_connected(False)
+        self.documents.set_connected(False)
+        self.sessions.set_connected(False)
         self.privacy.set_connected(False)
         self.search.set_connected(False)
         self.semantic.set_connected(False)
@@ -137,6 +147,8 @@ class MainWindow(QWidget):
     def _connection_changed(self, connected: bool) -> None:
         """표시 문구를 분석하는 대신 검증 결과로 자동 조회 여부를 결정한다."""
         self.recent.set_connected(connected)
+        self.documents.set_connected(connected)
+        self.sessions.set_connected(connected)
         self.privacy.set_connected(connected)
         self.search.set_connected(connected)
         self.semantic.set_connected(connected)
@@ -155,12 +167,25 @@ class MainWindow(QWidget):
         self.history.original.selected()
         if self.tabs.widget(index) is self.recent:
             self.recent.load_if_needed()
+        elif self.tabs.widget(index) is self.documents:
+            self.documents.load_if_needed()
+        elif self.tabs.widget(index) is self.sessions:
+            self.sessions.load_if_needed()
         elif self.tabs.widget(index) is self.history:
             self.history.load_if_needed()
+
+    def _open_document_for_record(self, record) -> None:
+        """최근 기록에서 명시적으로 선택한 작업을 문서 관리 화면의 연결 대상으로 전달한다."""
+        if not self.documents.set_target_record(record):
+            return
+        self.tabs.setCurrentWidget(self.documents)
+        self.documents.load_if_needed()
 
     def _records_changed(self) -> None:
         """삭제 후 목록과 이전 검색 결과를 무효화한다."""
         self.recent.refresh()
+        if self.sessions.connected and self.sessions.loaded:
+            self.sessions.refresh()
         self._invalidate_search()
 
     def _invalidate_search(self):
@@ -223,6 +248,8 @@ class MainWindow(QWidget):
         self.activity.stop()
         self.backend.close()
         self.recent.set_connected(False)
+        self.documents.set_connected(False)
+        self.sessions.set_connected(False)
         self.privacy.set_connected(False)
         self.search.set_connected(False)
         self.semantic.set_connected(False)

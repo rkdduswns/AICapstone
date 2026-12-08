@@ -18,35 +18,46 @@ Windows 통합 ZIP(`183c974` 빌드)은 폴더 전체를 압축 해제하고 `mo
 | Chrome 페이지 URL·본문 수집 | ZIP의 `browser-extension`을 Chrome에서 수동으로 로드하고 [토큰 설정 및 캡처 순서](history-source-linking.md)를 따른다. |
 | 근거 기반 답변 생성 | E5 외에 로컬 Ollama 서버와 생성 모델이 필요하다. 이미 준비돼 있으면 그대로 사용한다. |
 
-### Ollama 준비 (답변 생성에만 필요)
+### 자동 설치·연결 (Chrome 제외)
 
-원본 Backend(`4ba10cf`)와 통합 EXE 모두 Ollama를 설치하거나 시작하지 않고, 생성 모델도 자동으로
-내려받지 않는다. [답변 생성 코드](../../src/backend/ollama_answer_generator.py)는 근거가 있는 질문에
-대해 이미 실행 중인 서버의 `POST /api/chat`을 호출한다. [Windows 빌드 코드](../../tools/build_windows.py)가
-내려받아 ZIP에 넣는 모델은 의미 검색용 E5다.
-
-1. Ollama가 없는 PC는 [Windows용 Ollama](https://ollama.com/download/windows)를 설치하고 실행한다.
-2. PowerShell에서 `ollama list`로 로컬 서버가 응답하는지, `qwen2.5:3b`가 있는지 확인한다.
-   연결되지 않으면 Ollama 앱을 실행하거나 별도 터미널에서 `ollama serve`를 실행한다.
-3. 목록에 기본 생성 모델이 없을 때만 `ollama pull qwen2.5:3b`로 내려받는다. 이후 같은 모델을 다시 받을 필요는 없다.
-
-기본 주소는 `http://127.0.0.1:11434`다. 다른 로컬 주소나 설치된 모델을 쓰려면 Backend를 시작하기 전에
-`CONTEXTTRACE_OLLAMA_URL`, `CONTEXTTRACE_OLLAMA_MODEL`을 설정한다. Client의 ‘연결 확인’ 성공은
-강써치 Backend에 연결됐다는 뜻이다. Ollama 서버나 모델을 사용할 수 없으면 생성 요청에서 오류가 난다.
-
-### Python 소스로 실행할 때
-
-EXE 사용자는 이 단계를 건너뛴다. 소스에서 의미 검색·답변을 실행할 때는 저장소 루트에서
-ML 의존성을 설치한다. 아래 E5 준비 명령은 첫 사용 전 모델을 내려받고 벡터 차원(384)을 확인한다.
+Windows 소스 실행에서는 저장소 루트에서 아래 명령을 한 번 실행한다.
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev,ml]"
-.\.venv\Scripts\python.exe -c "from backend.embedding import EmbeddingService; print(len(EmbeddingService().embed_query('검색 준비')))"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\setup_windows.ps1
 ```
 
-별도 터미널 두 개에서 각각 `.\.venv\Scripts\python.exe -m backend`, `.\.venv\Scripts\python.exe -m client`를 실행한다.
-소스 실행에서도 답변 생성에는 위 Ollama 준비 절차를 동일하게 적용한다.
+스크립트는 기존 `.venv`를 재사용하고 없으면 Python 가상환경을 만든 뒤 `.[dev,ml]` 의존성을 설치한다.
+E5 임베딩 모델을 실제로 로드해 384차원 출력을 확인하고, Ollama가 없으면 공식 Windows 설치 스크립트를
+실행한다. Ollama 설치 스크립트는 내려받은 설치 파일의 Authenticode 서명을 확인하고 사용자 영역에
+설치한다. 이후 로컬 API를 확인하고 `qwen2.5:3b`가 없을 때만 내려받는다. 마지막으로 Client를 실행하며
+Windows Client가 Backend 프로세스를 자동 시작한다.
+
+EXE 배포 ZIP에는 `setup_ollama_windows.ps1`이 포함된다. 압축 해제 후 답변 생성 기능을 사용할 PC에서는
+아래 명령으로 Ollama와 기본 모델만 자동 준비한다.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\\setup_ollama_windows.ps1
+```
+
+모델 다운로드는 네트워크와 디스크 여유 공간에 따라 시간이 걸린다. 기본 주소는
+`http://127.0.0.1:11434`다. 다른 로컬 주소나 설치된 모델을 쓰려면 Backend를 시작하기 전에
+`CONTEXTTRACE_OLLAMA_URL`, `CONTEXTTRACE_OLLAMA_MODEL`을 설정한다. Client의 ‘연결 확인’ 성공은
+강써치 Backend에 연결됐다는 뜻이며 Ollama 연결은 설치 스크립트가 별도로 확인한다.
+
+Chrome/Edge 확장 프로그램은 자동 설치하지 않는다. `src/browser/extension`을 Chrome에서 압축해제 확장으로
+로드하고 Native Messaging은 [브라우저 연결 안내](history-source-linking.md)에 따라 수동 등록한다.
+
+### 웹 출처 필터 진단
+
+조건 검색의 `웹` 필터와 의미 검색의 `웹` 필터는 각각 `browser_source_records`와 `search_sources.source_kind='web'`를 사용한다.
+전체에서 Chrome 작업이 보인다는 사실만으로 브라우저 페이지 URL/본문이 수집됐다고 볼 수 없다.
+필터 결과가 비어 있으면 저장된 제목·URL·본문은 출력하지 않고 테이블별 행 개수만 확인하는 진단 스크립트를 실행한다.
+
+```powershell
+.\\.venv\\Scripts\\python.exe .\\tools\\diagnose_web_records.py
+```
+
+웹 메타데이터가 0이면 Chrome 확장/Native Messaging의 출처 전송을 확인한다. 메타데이터는 있지만 본문/웹 검색 청크가 0이면 페이지 본문 수집 또는 색인 단계를 확인한다. 진단 결과와 함께 문제가 발생하는 화면이 `조건 검색`인지 `의미 검색`인지 알려주면 해당 경로를 좁힐 수 있다.
 
 Client 메뉴의 현재 작업/연결에서 연결을 확인한다. 최근 기록에서 실제 작업을 선택하고
 PDF/DOCX를 연결하거나 [수동 브라우저 확장](history-source-linking.md)으로 페이지를 연결한다.

@@ -80,6 +80,7 @@ def assemble_bundle() -> Path:
     shutil.copytree(ROOT / "src/browser/extension", extension)
     shutil.copyfile(ROOT / "docs/dev/windows-exe.md", OUTPUT / "README.md")
     shutil.copyfile(ROOT / "docs/dev/history-source-linking.md", OUTPUT / "HISTORY-LINKING.md")
+    shutil.copyfile(ROOT / "tools/setup_ollama_windows.ps1", OUTPUT / "setup_ollama_windows.ps1")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     packages = {name: version(name) for name in ("gangsearch", "pyinstaller", "PySide6",
                                                 "fastapi", "uvicorn", "pypdf", "python-docx")}

@@ -56,7 +56,7 @@ main에 Backend의 Windows 감지·세션 저장·브라우저 수신·문서 �
 소형 UI와 기존 실제 연결 기반을 함께 보존하며, `main` 반영과 별도 Backend 작업은
 [브랜치 통합 기준](docs/dev/branch-integration.md)에 따라 구분합니다.
 문서 대조 시작점은 `client_dev 69473fe`와 `main 7c30798`입니다. 후속 통합본은 최근 기록 정렬(PR #17), 보호 설정 영속화(PR #18), 읽기 전용 검색 전처리·청크(PR #19·#20)를 포함합니다. 최종 반영·검증은 [통합 검증](docs/reports/gangsearch-integration.md)을 따릅니다.
-Phase 12·13의 일반 실행은 실제 HTTP를 사용합니다. 의미 검색은 E5 모델, 답변은 E5와 로컬 Ollama 설치가 필요합니다. 준비 방법과 검증 한계는 [API 통합 안내](docs/dev/phase11-14-api-integration.md)를 따릅니다.
+Phase 12·13의 일반 실행은 실제 HTTP를 사용합니다. Windows 첫 실행은 `tools/setup_windows.ps1`로 E5·Ollama·기본 생성 모델을 자동 준비할 수 있습니다. Chrome 확장과 Native Messaging만 수동 연결합니다. 자세한 내용은 [API 통합 안내](docs/dev/phase11-14-api-integration.md)를 따릅니다.
 
 설치 후 `python -m backend`로 Backend를 실행하고 `http://127.0.0.1:8765/health`에서 확인합니다.
 검증 명령: `python -m pytest -q`, `python -m ruff check src tests`.
@@ -65,7 +65,7 @@ Phase 12·13의 일반 실행은 실제 HTTP를 사용합니다. 의미 검색�
 ## 실제 Client–Backend 실행
 
 Python 설치 없이 실행할 Windows x64 배포판은 Client·Backend 각각의 단일 EXE로 빌드합니다.
-통합 ZIP에는 E5 의미 검색 모델이 포함됩니다. 답변 생성은 Ollama와 `qwen2.5:3b`가 추가로 필요합니다. 기존 통합 ZIP은 Backend → Client 순서로 실행합니다. 이 브랜치에서 새로 빌드하면 두 EXE를 같은 폴더에 두고 Client만 실행합니다. [백그라운드 실행과 자동 출처 연결](docs/dev/desktop-background.md)을 참고하세요. 소형 창을 포함한 소스 빌드에서는 상태 버튼으로 관리 화면을 열어 연결을 확인합니다.
+통합 ZIP에는 E5 의미 검색 모델이 포함됩니다. 답변 생성은 동봉된 `setup_ollama_windows.ps1`로 Ollama와 `qwen2.5:3b`를 자동 준비할 수 있습니다. 기존 통합 ZIP은 Backend → Client 순서로 실행합니다. 이 브랜치에서 새로 빌드하면 두 EXE를 같은 폴더에 두고 Client만 실행합니다. [백그라운드 실행과 자동 출처 연결](docs/dev/desktop-background.md)을 참고하세요. 소형 창을 포함한 소스 빌드에서는 상태 버튼으로 관리 화면을 열어 연결을 확인합니다.
 [실행·재빌드 안내](docs/dev/windows-exe.md)를 참고하세요.
 
 의존성을 설치한 뒤 프로젝트 루트의 PowerShell 두 개에서 각각 실행합니다.
@@ -150,7 +150,7 @@ Phase 4 Client는 `최근 기록` 탭에서 최근 20건과 상세 시간을 조
 최신 Backend에서는 실제 저장 기록과 진행 중인 세션을 조회합니다.
 
 Phase 5 Client는 어느 탭에서나 일시정지·재개를 요청하고, 개인정보 보호 탭에서 차단 프로그램 목록을 적용합니다.
-최신 Backend의 일시정지·프로그램 차단은 실제 수집기에 적용됩니다. URL 차단 설정은 아직 미지원입니다.
+최신 Backend는 일시정지·프로그램·URL 차단을 실제 수집과 검색에 적용합니다. URL 차단 규칙은 개인정보 보호 탭에서 설정할 수 있습니다.
 
 Phase 6 Client는 개인정보 보호 탭에서 클립보드 기록 사용 여부를 설정하고, 최근 작업 상세의 복사 텍스트를 조회합니다.
 일반 실행에서는 실제 수집·작업별 조회가 연결돼 있고 Windows 수동 복사 검증은 남아 있습니다.

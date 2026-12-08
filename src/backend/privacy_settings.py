@@ -1,7 +1,9 @@
 """현재 지원하는 개인정보 설정의 저장 규격과 공통 입력 검증을 정의한다."""
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from shared.browser import UrlBlockRule
+from shared.browser_values import normalize_url_rules
 from shared.privacy import MAX_BLOCKED_PROCESSES
 
 
@@ -20,15 +22,33 @@ def normalize_blocked_processes(names: list[str]) -> list[str]:
 
 
 class StoredPrivacySettings(BaseModel):
-    """필수 세 필드를 엄격하게 읽어 손상된 저장 값을 기본 수집 허용으로 바꾸지 않는다."""
+    """개인정보 설정을 엄격하게 읽어 손상된 저장 값을 기본 수집 허용으로 바꾸지 않는다."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     paused: bool
     blocked_processes: list[str]
     clipboard_enabled: bool
+    blocked_urls: list[UrlBlockRule] = Field(default_factory=list)
 
     @field_validator("blocked_processes")
     @classmethod
     def normalize(cls, names: list[str]) -> list[str]:
         """차단 목록의 API 정규형을 저장과 복원에도 유지한다."""
         return normalize_blocked_processes(names)
+
+
+    @field_validator("blocked_urls", mode="before")
+    @classmethod
+    def normalize_urls(cls, rules: object) -> list[UrlBlockRule]:
+        """JSON 저장값의 규칙 객체를 검증하고 공통 정규형으로 복원한다."""
+        if not isinstance(rules, list):
+            raise ValueError("URL 차단 규칙 목록이 올바르지 않습니다.")
+        parsed = []
+        for rule in rules:
+            if isinstance(rule, UrlBlockRule):
+                parsed.append(rule)
+            elif isinstance(rule, dict) and set(rule) == {"kind", "value"}:
+                parsed.append(UrlBlockRule(**rule))
+            else:
+                raise ValueError("URL 차단 규칙이 올바르지 않습니다.")
+        return normalize_url_rules(parsed)

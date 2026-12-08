@@ -126,6 +126,7 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
         management.tabs.indexOf(management.history): "전체 작업 기록",
         management.tabs.indexOf(management.recent): "최근 기록",
         management.tabs.indexOf(management.privacy): "개인정보 설정",
+        management.tabs.indexOf(management.sessions): "세션 기록",
         0: "현재 작업·연결",
     }
     assert {index: action.text() for index, action in actions.items()} == expected

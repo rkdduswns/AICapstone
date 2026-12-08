@@ -125,7 +125,7 @@ def test_missing_settings_keep_initial_defaults(tmp_path):
     assert settings["paused"] is False
     assert settings["blocked_processes"] == []
     assert settings["clipboard_enabled"] is False
-    assert settings["blocked_urls"] is None
+    assert settings["blocked_urls"] == []
 
 
 def test_saved_pause_overrides_injected_policy_before_first_detection(tmp_path):

@@ -26,9 +26,11 @@ from shared.web_content import (
 )
 
 
-def context_record(store: ActivityStore, record) -> ContextRecord:
+def context_record(store: ActivityStore, record, privacy_policy=None) -> ContextRecord:
     """제목/시간 근접도로 추측하지 않고 저장된 외래 키에 연결된 출처만 목록에 넣는다."""
     page = store.get_record_browser(record.id)
+    if page is not None and privacy_policy is not None and privacy_policy.is_blocked_url(page.url):
+        page = None
     document = store.get_record_document(record.id)
     return ContextRecord(
         str(record.id), record.application, record.process_name, record.window_title,
@@ -83,6 +85,8 @@ def install_source_routes(app: FastAPI) -> None:
         """작업의 최신 출처와 그 출처에 속한 본문만 같은 응답으로 반환한다."""
         store = store_and_record(record_id)
         page = store.get_record_browser(record_id)
+        if page is not None and app.state.browser_privacy_policy.is_blocked_url(page.url):
+            raise HTTPException(403)
         body = store.get_browser_content_record(page.id) if page else None
         content = WebContent(
             BrowserPage(page.browser, page.page_title, page.url), body.captured_at,
