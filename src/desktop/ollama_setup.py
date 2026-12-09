@@ -122,8 +122,10 @@ class OllamaSetup(QObject):
         except OSError:
             self.log_path = None
         try:
+            # Windows PowerShell이 실행 주체의 pwsh 7 모듈 대신 자체 기본 경로를 구성하게 한다.
+            env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
             self.helper = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
-                                           stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+                                           stderr=subprocess.STDOUT, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
         finally:
             # 자식이 가진 출력 핸들은 독립적이므로 앱이 먼저 닫혀도 메시지를 기록할 수 있다.
             if log is not None:

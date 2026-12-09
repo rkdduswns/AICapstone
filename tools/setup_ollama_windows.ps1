@@ -95,8 +95,12 @@ function Install-Ollama {
     Write-Step "공식 Ollama 설치 프로그램 다운로드"
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $PreviousUninstall = $env:OLLAMA_UNINSTALL
+    $PreviousModules = $env:PSModulePath
     try {
         $env:OLLAMA_UNINSTALL = $null
+        # 배포본을 PowerShell 7에서 열어도 Windows PowerShell 5.1의 서명 검증 모듈을 사용한다.
+        $env:PSModulePath = Join-Path $PSHOME "Modules"
+        Import-Module (Join-Path $env:PSModulePath "Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1") -ErrorAction Stop
         Invoke-WebRequest -Uri "https://ollama.com/install.ps1" -OutFile $InstallerScript -UseBasicParsing
         $Signature = Get-AuthenticodeSignature -LiteralPath $InstallerScript
         if ($Signature.Status -ne "Valid" -or
@@ -106,6 +110,7 @@ function Install-Ollama {
         $PowerShell = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
         Invoke-Checked $PowerShell @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $InstallerScript)
     } finally {
+        $env:PSModulePath = $PreviousModules
         $env:OLLAMA_UNINSTALL = $PreviousUninstall
         Remove-Item -LiteralPath $InstallerScript -Force -ErrorAction SilentlyContinue
     }

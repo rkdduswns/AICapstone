@@ -28,6 +28,7 @@ def desktop(monkeypatch, tmp_path):
     child.poll = lambda: child.returncode
     monkeypatch.setattr(ollama_setup.Path, "home", lambda: tmp_path)
     monkeypatch.setenv("SystemRoot", "C:/Windows")
+    monkeypatch.setenv("PSModulePath", "C:/Program Files/PowerShell/7/Modules")
     monkeypatch.setattr(ollama_setup.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(window.management.model_client, "check", lambda: probes.append(True))
 
@@ -64,6 +65,7 @@ def test_prepares_once_and_rechecks_after_reconnect(desktop, initial):
     assert command[command.index("-File") + 1].endswith("setup_ollama_windows.ps1")
     assert command[-4:] == ["-Model", MODEL, "-Endpoint", ENDPOINT]
     assert options["creationflags"] == 0x08000000 and not options.get("shell")
+    assert not any(key.upper() == "PSMODULEPATH" for key in options["env"])
     assert "AI 준비 중" in setup.window.search.connection_button.text()
     supervisor._connection_changed(False)
     child.returncode = 0
