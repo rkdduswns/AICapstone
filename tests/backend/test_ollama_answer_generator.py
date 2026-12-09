@@ -375,6 +375,9 @@ def test_missing_evidence_references_are_rejected() -> None:
         "http://127.0.0.1:11434/api",
         "https://127.0.0.1:11434",
         "http://[::1",
+        "http://localhost:0",
+        "http://localhost:65536",
+        "http://localhost:11434?model=other",
     ],
 )
 def test_rejects_non_loopback_or_invalid_urls(base_url):
@@ -383,3 +386,12 @@ def test_rejects_non_loopback_or_invalid_urls(base_url):
         match="local loopback address",
     ):
         OllamaAnswerGenerator(base_url=base_url)
+
+
+@pytest.mark.parametrize("base_url,expected", [
+    ("http://LOCALHOST:21434/", "http://localhost:21434"),
+    ("http://127.0.0.2:12345", "http://127.0.0.2:12345"),
+    ("http://[::1]:21434/", "http://[::1]:21434"),
+])
+def test_normalizes_configured_local_endpoint_for_setup(base_url, expected):
+    assert OllamaAnswerGenerator(base_url=base_url).base_url == expected

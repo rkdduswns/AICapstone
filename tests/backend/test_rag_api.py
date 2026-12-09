@@ -164,7 +164,7 @@ def test_ai_status_reads_tags_only_on_request_and_skips_injected_generators(tmp_
         unknown = _client(store).get(AI_STATUS_PATH).json()
         assert unknown == {"ok": True, "data": {"status": "unknown", "model": None,
                           "service": SERVICE_NAME, "api_version": API_VERSION}, "error": None}
-        client = _client(store, generator=OllamaAnswerGenerator(model="example:3b"))
+        client = _client(store, generator=OllamaAnswerGenerator(base_url="http://127.0.0.1:11779", model="example:3b"))
         assert client.get("/health").status_code == 200
         opened.assert_not_called()
         response = MagicMock()
@@ -172,7 +172,8 @@ def test_ai_status_reads_tags_only_on_request_and_skips_injected_generators(tmp_
         opened.return_value = response
         result = client.get(AI_STATUS_PATH).json()
         assert result["data"] == {"status": "ready", "model": "example:3b",
-                                  "service": SERVICE_NAME, "api_version": API_VERSION}
+                                  "service": SERVICE_NAME, "api_version": API_VERSION,
+                                  "endpoint": "http://127.0.0.1:11779"}
         opened.assert_called_once()
 
 

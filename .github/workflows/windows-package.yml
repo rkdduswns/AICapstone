@@ -3,16 +3,41 @@ on:
   pull_request:
     branches: [chore/repository-layout, main]
   workflow_dispatch:
+    inputs:
+      verify_ollama_install:
+        description: Verify first-run Ollama installation and model download on a fresh VM
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   package:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
           ref: '${{ github.event.pull_request.head.sha || github.sha }}'
+          fetch-depth: 0
+      - name: Check whether the Ollama startup path changed
+        id: ollama_changes
+        env:
+          PREVIOUS_HEAD: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          MANUAL: ${{ inputs.verify_ollama_install }}
+        run: |
+          $verify = $env:MANUAL -eq 'true'
+          if ($env:PR_BASE) {
+            $base = $env:PR_BASE
+            if ($env:PREVIOUS_HEAD) {
+              git cat-file -e "$($env:PREVIOUS_HEAD)^{commit}" 2>$null
+              if ($LASTEXITCODE -eq 0) { $base = $env:PREVIOUS_HEAD }
+            }
+            $paths = git diff --name-only $base HEAD -- src/desktop src/client/__main__.py tools/setup_ollama_windows.ps1 tools/build_windows.py tools/verify_ollama_startup.ps1 tools/verify_packaged_answer.py .github/workflows/windows-package.yml
+            if ($LASTEXITCODE -ne 0) { throw 'Could not compare startup paths' }
+            $verify = [bool]$paths
+          }
+          "verify=$($verify.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -37,6 +62,12 @@ jobs:
         env:
           CLIPBOARD_SMOKE_RUNNER: ${{ runner.environment }}
         run: python tools/smoke_windows_exe.py --github-clipboard
+      - name: Verify normal Client installs Ollama once on a fresh Windows VM
+        if: steps.ollama_changes.outputs.verify == 'true'
+        timeout-minutes: 24
+        env:
+          OLLAMA_TEST_RUNNER: ${{ runner.environment }}
+        run: ./tools/verify_ollama_startup.ps1
       - name: Save verified package
         uses: actions/upload-artifact@v4
         with:
@@ -52,4 +83,5 @@ jobs:
           path: |
             build/*/강써치-*/warn-*.txt
             build/package-smoke.json
+            build/ollama-startup.json
           if-no-files-found: ignore

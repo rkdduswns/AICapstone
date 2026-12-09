@@ -16,6 +16,8 @@ def main() -> int:
     """일반 실행은 창을 유지하며 진단 실행만 실제 연결 결과를 쓰고 자동 종료한다."""
     parser = argparse.ArgumentParser(description="강써치 데스크톱 클라이언트")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--skip-ollama-setup", action="store_true",
+                        help="이 실행에서 Ollama 자동 설치와 모델 다운로드를 건너뜁니다.")
     parser.add_argument("--smoke-test-result", type=Path,
                         help="실제 창·Backend 연결 진단 결과를 JSON으로 쓰고 종료합니다.")
     parser.add_argument("--smoke-owned-db", type=Path, help=argparse.SUPPRESS)
@@ -34,7 +36,8 @@ def main() -> int:
         window.enable_background()
     if sys.platform == "win32" and (args.smoke_test_result is None or args.smoke_owned_db):
         from desktop.launcher import BackendSupervisor
-        supervisor = BackendSupervisor(window, args.port, args.smoke_owned_db)
+        supervisor = BackendSupervisor(window, args.port, args.smoke_owned_db,
+                                       prepare_ollama=args.smoke_test_result is None and not args.skip_ollama_setup)
         QTimer.singleShot(0, supervisor.start)
     if args.smoke_test_result is not None:
         completed = False

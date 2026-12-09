@@ -1,15 +1,13 @@
 
 """Local Ollama adapter for evidence-grounded answer generation."""
 
-import ipaddress
 import json
 import os
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from backend.rag_service import MissingAnswerModel
-from shared.rag import AIModelStatus, RAGAnswer, RAGEvidence
+from shared.rag import AIModelStatus, RAGAnswer, RAGEvidence, normalize_ollama_endpoint
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
@@ -36,12 +34,12 @@ class OllamaAnswerGenerator:
         model: str | None = None,
         timeout: int = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
-        self.base_url = (
+        self.base_url = normalize_ollama_endpoint(
             base_url or os.getenv(
                 "CONTEXTTRACE_OLLAMA_URL",
                 DEFAULT_OLLAMA_URL,
             )
-        ).rstrip("/")
+        )
 
         self.model = (
             model or os.getenv(
@@ -49,38 +47,6 @@ class OllamaAnswerGenerator:
                 DEFAULT_OLLAMA_MODEL,
             )
         )
-
-        parsed_url = None
-
-        try:
-            parsed_url = urlsplit(self.base_url)
-            hostname = parsed_url.hostname
-
-            is_loopback = False
-
-            if hostname is not None:
-                if hostname.lower() == "localhost":
-                    is_loopback = True
-                else:
-                    is_loopback = ipaddress.ip_address(hostname).is_loopback
-
-            # 잘못된 포트 형식도 거부한다.
-            parsed_url.port
-
-        except ValueError:
-            is_loopback = False
-
-        if (
-            parsed_url is None
-            or parsed_url.scheme != "http"
-            or not is_loopback
-            or parsed_url.username is not None
-            or parsed_url.password is not None
-            or parsed_url.path not in ("", "/")
-            or parsed_url.query
-            or parsed_url.fragment
-        ):
-            raise ValueError("Ollama must use a local loopback address.")
 
         if not self.model.strip():
             raise ValueError("model must not be empty")

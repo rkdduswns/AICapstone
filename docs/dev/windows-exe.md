@@ -1,6 +1,6 @@
 # 강써치 Windows 실행 파일
 
-이 버전의 ZIP은 CPU 추론 런타임과 E5 모델을 포함한다. 폴더 전체를 추출하고 models 폴더를 두 EXE 옆에 둔다. 생성 답변을 사용할 PC에서는 함께 제공되는 `setup_ollama_windows.ps1`을 실행하면 Ollama 설치·서버 연결·`qwen2.5:3b` 모델 준비를 자동으로 확인한다. 자세한 범위는 [Phase 11–14 실행 안내](phase11-14-api-integration.md)를 따른다.
+이 버전의 ZIP은 CPU 추론 런타임과 E5 모델을 포함한다. 답변 생성에 사용하는 Ollama와 모델은 Client가 시작할 때 확인한다. 처음 설치하거나 모델을 내려받으려면 인터넷 연결이 필요하다.
 
 대상: Windows 10/11 x64. Client와 Backend는 서로 독립된 단일 EXE다.
 표시명은 강써치이며 Python 배포 식별자는 `gangsearch`다. Python·pip 설치 없이 실행한다. 실행 안내와 현재 소스의 기능 범위는 빌드 커밋으로 구분한다.
@@ -14,8 +14,8 @@
 ## 실행
 
 1. `강써치-Windows-x64.zip`을 다운로드하고 압축을 푼다.
-2. 답변 생성 기능도 사용할 경우 PowerShell에서 `powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_ollama_windows.ps1`을 실행한다. 이미 Ollama와 모델이 준비되어 있으면 확인만 하고 건너뛴다.
-3. 이 브랜치에서 빌드한 ZIP은 두 EXE를 같은 폴더에 둔 채 `강써치-Client.exe`만 실행한다. 서버가 없으면 콘솔 없이 시작하고, 호환되는 서버가 이미 있으면 연결한다.
+2. 압축을 푼 폴더에서 `강써치-Client.exe`를 실행한다. 두 EXE와 `models` 폴더, `setup_ollama_windows.ps1`을 함께 둔다. Client가 Backend에 연결하면 로컬 Ollama 상태를 확인하고 필요한 단계만 실행한다. Ollama가 없으면 설치하고 서버가 꺼져 있으면 시작한다. 지정된 답변 모델(기본 `qwen2.5:3b`)이 없으면 내려받는다.
+3. 준비 중에도 작업을 기록하고 검색할 수 있다. **현재 작업·연결**에서 모델 상태를 확인한다. 설치나 다운로드에 실패하면 인터넷 연결과 디스크 공간을 확인하고 **AI 준비 재시도**를 누른다. PowerShell에서 직접 준비하려면 `powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_ollama_windows.ps1`을 실행한다.
 4. X는 트레이로 숨긴다. 알림 또는 트레이 아이콘을 누르거나 다시 실행하면 원래 창이 열린다. 끝낼 때는 트레이의 **강써치 종료**를 누른다. 직접 실행한 Backend는 해당 콘솔에서 Ctrl+C로 종료한다.
 
 이전 `183c974` ZIP은 Backend → Client 순서로 직접 실행해야 한다.

@@ -100,7 +100,9 @@ Write-Host "강써치 확장과 Backend에는 같은 연결 토큰을 설정하�
 
 if (-not $NoLaunch) {
     Write-Step "강써치 실행"
-    Start-Process -FilePath $Python -ArgumentList @("-m", "client") -WorkingDirectory $Root
+    $ClientArguments = @("-m", "client")
+    if ($SkipOllama -or $SkipModel) { $ClientArguments += "--skip-ollama-setup" }
+    Start-Process -FilePath $Python -ArgumentList $ClientArguments -WorkingDirectory $Root
 }
 
 Write-Host ""

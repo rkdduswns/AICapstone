@@ -94,6 +94,8 @@ def test_answer_error_explains_missing_endpoint_or_model_setup(app, status, hint
     client.answer_failed.connect(lambda _, message: failures.append(message))
     client._failed("http", status)
     assert len(failures) == 1 and hint in failures[0]
+    if status in (424, 502, 503):
+        assert "현재 작업·연결" in failures[0]
     client.close()
 
 

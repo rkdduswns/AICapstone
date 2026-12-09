@@ -57,7 +57,7 @@ main에 Backend의 Windows 감지·세션 저장·브라우저 수신·문서 �
 소형 UI와 기존 실제 연결 기반을 함께 보존하며, `main` 반영과 별도 Backend 작업은
 [브랜치 통합 기준](docs/dev/branch-integration.md)에 따라 구분합니다.
 문서 대조 시작점은 `client_dev 69473fe`와 `main 7c30798`입니다. 후속 통합본은 최근 기록 정렬(PR #17), 보호 설정 영속화(PR #18), 읽기 전용 검색 전처리·청크(PR #19·#20)를 포함합니다. 최종 반영·검증은 [통합 검증](docs/reports/gangsearch-integration.md)을 따릅니다.
-Phase 12·13의 일반 실행은 실제 HTTP를 사용합니다. 의미 검색은 E5 모델, 답변은 E5와 로컬 Ollama 설치가 필요합니다. Windows 소스 설치는 `tools/setup_windows.ps1`, 배포 ZIP의 답변 모델 설치는 `setup_ollama_windows.ps1`을 사용합니다. 자세한 내용은 [API 통합 안내](docs/dev/phase11-14-api-integration.md)를 따릅니다.
+Phase 12·13의 일반 실행은 실제 HTTP를 사용합니다. 의미 검색에는 E5, 답변 생성에는 E5와 로컬 Ollama를 사용합니다. Windows 소스 환경은 `tools/setup_windows.ps1`로 준비할 수 있습니다. [API 통합 안내](docs/dev/phase11-14-api-integration.md)
 
 설치 후 `python -m backend`로 Backend를 실행하고 `http://127.0.0.1:8765/health`에서 확인합니다.
 검증 명령: `python -m pytest -q`, `python -m ruff check src tests`.
@@ -66,7 +66,7 @@ Phase 12·13의 일반 실행은 실제 HTTP를 사용합니다. 의미 검색�
 ## 실제 Client–Backend 실행
 
 Python 설치 없이 실행할 Windows x64 배포판은 Client·Backend 각각의 단일 EXE로 빌드합니다.
-통합 ZIP에는 E5 의미 검색 모델이 포함됩니다. 답변 생성은 Ollama와 `qwen2.5:3b`가 추가로 필요합니다. 기존 통합 ZIP은 Backend → Client 순서로 실행합니다. 이 브랜치에서 새로 빌드하면 두 EXE를 같은 폴더에 두고 Client만 실행합니다. [백그라운드 실행과 자동 출처 연결](docs/dev/desktop-background.md)을 참고하세요. 소형 창을 포함한 소스 빌드에서는 상태 버튼으로 관리 화면을 열어 연결을 확인합니다.
+현재 Windows ZIP은 폴더 전체를 압축 해제하고 `강써치-Client.exe`를 실행합니다. ZIP에 E5가 포함돼 있고, Client가 백그라운드에서 Ollama 설치와 서버 시작, 답변 모델 준비를 자동으로 처리합니다. 기본 모델은 `qwen2.5:3b`이며 이미 준비된 모델은 바로 사용합니다. 준비 상태는 **현재 작업·연결**에서 확인합니다. [백그라운드 실행과 자동 출처 연결](docs/dev/desktop-background.md)
 [실행·재빌드 안내](docs/dev/windows-exe.md)를 참고하세요.
 
 의존성을 설치한 뒤 프로젝트 루트의 PowerShell 두 개에서 각각 실행합니다.

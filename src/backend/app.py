@@ -544,11 +544,14 @@ def create_app(
 
     @app.get(AI_STATUS_PATH)
     def ai_model_status():
-        """사용자가 확인할 때만 설정된 Ollama의 설치 목록을 조회한다."""
+        """실행 시 자동 준비와 수동 확인에 사용할 실제 생성 모델의 상태와 주소를 반환한다."""
         generator = app.state.answer_generator
-        status = (generator.check_status() if isinstance(generator, OllamaAnswerGenerator)
-                  else AIModelStatus("unknown", None))
-        return {"ok": True, "data": asdict(status), "error": None}
+        if isinstance(generator, OllamaAnswerGenerator):
+            data = asdict(generator.check_status())
+            data["endpoint"] = generator.base_url
+        else:
+            data = asdict(AIModelStatus("unknown", None))
+        return {"ok": True, "data": data, "error": None}
 
     @app.get(ACTIVITY_PATH)
     async def current_activity():

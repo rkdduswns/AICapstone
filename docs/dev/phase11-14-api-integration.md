@@ -4,7 +4,7 @@
 `feat/phase11-backend 4ba10cf`를 함께 반영한다. main 병합 여부와 전체 Phase 완료는 별개다.
 [검증 결과와 남은 작업](../reports/phase11-14-api-integration.md)을 따른다.
 
-아래 모델 수동 준비 절차는 11월 27일 통합판 기준이다. PR #33의 Windows 소스용 `tools/setup_windows.ps1`은 Python 환경·E5·Ollama를 준비한 뒤 Client를 실행한다. 새 배포 ZIP은 E5를 포함하며 답변 생성용 Ollama 설치에는 동봉된 `setup_ollama_windows.ps1`을 사용한다. [현재 Windows 사용 안내](desktop-background.md)
+아래 모델 수동 준비 절차는 11월 27일 통합판 기준이다. PR #33의 Windows 소스용 `tools/setup_windows.ps1`은 Python 환경·E5·Ollama를 준비한 뒤 Client를 실행한다. 현재 배포 ZIP에는 E5가 들어 있으며, `강써치-Client.exe`가 시작할 때 Ollama 서버와 답변 모델을 확인해 필요한 설치와 다운로드를 진행한다. [현재 Windows 사용 안내](desktop-background.md)
 
 ## 실행과 모델 준비
 

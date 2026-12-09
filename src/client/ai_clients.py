@@ -36,12 +36,13 @@ def response_data(payload: bytes, expected: dict | None = None) -> dict:
 
 
 class ModelStatusClient(JsonRequest):
-    """모델 목록을 확인한 결과만 전달한다. 답변 생성 요청 없이 수동으로 호출한다."""
+    """답변 생성 없이 모델 상태와 해당 모델을 제공하는 서버 주소를 확인한다."""
 
     result = Signal(str)
 
     def __init__(self, port, parent=None):
         super().__init__(port, parent)
+        self.details: tuple[str, str | None, object] | None = None
         # 서버가 로컬 Ollama에 접속해 응답을 기다릴 시간도 포함한다.
         self.timer.setInterval(10000)
         self.received.connect(self._received)
@@ -62,6 +63,7 @@ class ModelStatusClient(JsonRequest):
         except (ValueError, UnicodeDecodeError):
             self._failed("content_type", 0)
             return
+        self.details = (state, model, data.get("endpoint"))
         self.result.emit({
             "ready": f"Ollama 연결됨 · {model} 사용 가능",
             "missing": f"Ollama 연결됨 · {model} 미설치. setup_ollama_windows.ps1로 모델을 받아 주세요.",
@@ -72,6 +74,7 @@ class ModelStatusClient(JsonRequest):
 
     def _failed(self, reason: str, status: int):
         """오래된 Backend와 통신 실패를 Ollama 모델의 설치 상태와 구분한다."""
+        self.details = None
         if status in (404, 405):
             message = "이 서버는 AI 모델 확인을 지원하지 않습니다. 최신 강써치로 연결해 주세요."
         elif reason == "timeout":
@@ -174,14 +177,13 @@ class RAGClient(JsonRequest):
         """모델 미설치·Ollama 중지·통신 실패를 성공한 가상 답변으로 바꾸지 않는다."""
         if status == 424:
             message = ("Ollama에 연결했지만 설정된 답변 모델을 찾지 못했습니다. "
-                       "Windows 배포판의 setup_ollama_windows.ps1로 모델을 받아 주세요.")
+                       "현재 작업·연결에서 모델 다운로드 상태를 확인하거나 AI 준비를 재시도해 주세요.")
         elif status == 502:
             # 근거 검색은 끝났지만 로컬 답변 모델과의 통신 또는 응답 검사가 실패했다.
-            message = ("Ollama에서 답변을 받지 못했습니다. Ollama 실행 상태와 답변 모델을 확인해 주세요. "
-                       "Windows 배포판의 setup_ollama_windows.ps1로 둘 다 준비할 수 있습니다.")
+            message = "Ollama에서 답변을 받지 못했습니다. 현재 작업·연결에서 AI 모델 상태를 확인해 주세요."
         elif status == 503:
-            message = ("답변을 만들 수 없습니다. E5 검색 모델과 Ollama 실행 상태를 확인해 주세요. "
-                       "Windows 배포판에서 답변 모델을 처음 설치할 때는 setup_ollama_windows.ps1을 실행하세요.")
+            message = ("답변을 만들 수 없습니다. E5 검색 모델과 현재 작업·연결의 AI 모델 상태를 확인해 주세요. "
+                       "답변 모델을 수동으로 준비하려면 배포판의 setup_ollama_windows.ps1을 실행하세요.")
         elif status in (404, 405):
             message = "이 서버는 AI 질문을 지원하지 않습니다. 배포판에 포함된 서버로 연결해 주세요."
         elif status in (403, 422):
