@@ -26,6 +26,7 @@ def verify_extension(work: Path, port: int, key_file: Path) -> str:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     # 네이티브 권한 창 승인을 재현하지 않는다. 설치 사본에 동일한 단일 권한만 부여해 동의 후 상태를 검사한다.
     assert manifest.pop("optional_permissions") == ["tabs"]
+    assert manifest["host_permissions"] == ["http://127.0.0.1/*"]
     manifest["permissions"].append("tabs")
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
@@ -38,14 +39,15 @@ def verify_extension(work: Path, port: int, key_file: Path) -> str:
         try:
             worker = (context.service_workers or [context.wait_for_event("serviceworker")])[0]
             page = context.pages[0]
-            page.goto(worker.url.rsplit("/", 1)[0] + "/popup.html?setup")
+            settings_url = worker.url.rsplit("/", 1)[0] + "/popup.html?setup"
+            page.goto(settings_url)
+            # 권한 조회와 이벤트 연결이 끝나면 팝업에 실제 권한 상태가 표시된다.
+            page.get_by_role("button", name="모든 사이트 URL 자동 연결 끄기", exact=True).wait_for()
             page.locator("#key-file").set_input_files(key_file)
-            page.wait_for_function("document.querySelector('#token').value.length >= 64")
+            page.get_by_text("연결 키를 읽었습니다. 연결 설정 저장을 눌러 주세요.", exact=True).wait_for()
             page.locator("#port").fill(str(port))
             page.locator("#save").click()
             page.get_by_text("연결 설정을 저장했습니다.").wait_for()
-            assert worker.evaluate("chrome.permissions.contains({permissions:['tabs']})")
-            assert not worker.evaluate("chrome.permissions.contains({origins:['http://gangsearch.example.test/*']})")
             # DNS와 외부 네트워크 없이 실제 HTTP(S) 탭 이동·완료 이벤트를 발생시킨다.
             page.route(expected + "*", lambda route: route.fulfill(
                 content_type="text/html", body="<title>Browser test</title><article>Private body fixture</article>"))
@@ -59,7 +61,8 @@ def verify_extension(work: Path, port: int, key_file: Path) -> str:
                         if record.get("primary_material") == {"kind": "web", "value": expected}:
                             return record["id"]
                     page.wait_for_timeout(150)
-            notice = worker.evaluate("chrome.storage.session.get('automaticNotice')")
+            page.goto(settings_url)
+            notice = page.locator("#automatic-status").inner_text()
             raise AssertionError(f"새 사이트 URL이 첫 자료로 저장되지 않았습니다. {notice}")
         finally:
             context.close()
