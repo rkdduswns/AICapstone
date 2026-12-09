@@ -610,12 +610,12 @@ class CompactSearchWindow(QWidget):
             self.detail_feedback.show()
 
     def _copy_source(self) -> None:
-        """선택한 근거의 확보 당시 URL이나 파일 경로를 그대로 복사한다."""
+        """선택한 근거의 주소를 복사하고 원본 경로가 없는 업로드는 제출 파일명을 복사한다."""
         index = self.evidence_picker.currentData()
         if self._result is not None and index is not None:
-            _, _, address = chunk_source(self._result.evidence[index])
-            QApplication.clipboard().setText(address)
-            self.detail_feedback.setText("출처를 복사했습니다.")
+            title, _, address = chunk_source(self._result.evidence[index])
+            QApplication.clipboard().setText(address or title)
+            self.detail_feedback.setText("출처를 복사했습니다." if address else "출처 파일명을 복사했습니다.")
             self.detail_feedback.show()
 
     def _edit_query(self, _text: str) -> None:
