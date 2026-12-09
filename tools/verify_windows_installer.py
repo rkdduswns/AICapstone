@@ -22,7 +22,7 @@ def files_under(directory):
     return {p.relative_to(directory): digest(p) for p in directory.rglob("*") if p.is_file()}
 
 
-def verify_setup_window(install, profile):
+def verify_setup_window(install, profile, shortcut_target, shortcut_args):
     """실제 설치한 Client의 초기 설정 창과 입력 전 수집 중지 상태를 독립 프로필에서 확인한다."""
     import httpx
     import psutil
@@ -43,7 +43,7 @@ def verify_setup_window(install, profile):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    client = subprocess.Popen([str(install / "강써치-Client.exe"), "--port", str(port), "--setup"],
+    client = subprocess.Popen([str(shortcut_target), shortcut_args, "--port", str(port)],
                               cwd=install, env=environment, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     tree = psutil.Process(client.pid)
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=1) as api:
@@ -75,7 +75,8 @@ def verify_setup_window(install, profile):
             for child in owned:
                 try:
                     args = child.cmdline()
-                    if "--backend-worker" in args and "--stop-event" in args and Path(child.exe()).parent == install:
+                    if ("--backend-worker" in args and "--stop-event" in args
+                            and Path(child.exe()).parent.samefile(install)):
                         workers.append(child)
                         event = win32event.OpenEvent(win32event.EVENT_MODIFY_STATE, False,
                                                      args[args.index("--stop-event") + 1])
@@ -139,8 +140,14 @@ def main():
             path = group / f"{name}.lnk"
             assert path.is_file(), f"Missing Start menu shortcut: {name}"
             link = shell.CreateShortcut(str(path))
-            assert Path(link.TargetPath) == install / "강써치-Client.exe"
-            assert link.Arguments == parameters and Path(link.WorkingDirectory) == install
+            target = Path(os.path.expandvars(link.TargetPath))
+            expected_target = install / "강써치-Client.exe"
+            assert target.is_file() and target.samefile(expected_target), (
+                f"Shortcut {name}: target={target}, resolved={target.resolve()}, expected={expected_target}")
+            working = Path(os.path.expandvars(link.WorkingDirectory))
+            assert working.is_dir() and working.samefile(install), (
+                f"Shortcut {name}: working dir={working}, expected={install}")
+            assert link.Arguments == parameters, f"Shortcut {name}: unexpected arguments {link.Arguments!r}"
         assert (profile.exists(), files_under(profile)) == profile_before, "Installer modified application data"
 
     with TemporaryDirectory() as temporary:
@@ -163,7 +170,10 @@ def main():
         verify_install()
         assert note.read_text(encoding="ascii") == "synthetic user file"
         if args.verify_packaged_app:
-            verify_setup_window(install, Path(temporary) / "wizard-profile")
+            # 실제 바로 가기에서 읽은 대상과 인수를 격리 환경에서 실행한다.
+            shortcut = shell.CreateShortcut(str(group / "강써치 초기 설정.lnk"))
+            verify_setup_window(install, Path(temporary) / "wizard-profile",
+                                os.path.expandvars(shortcut.TargetPath), shortcut.Arguments)
             subprocess.run([sys.executable, str(ROOT / "tools/smoke_windows_exe.py"), "--github-clipboard",
                             "--github-browser", "--installed-package", str(install)], check=True, timeout=900)
             # 프로그램 자체가 생성한 자료도 제거 프로그램에서 보존해야 한다.

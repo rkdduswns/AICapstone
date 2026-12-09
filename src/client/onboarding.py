@@ -290,6 +290,9 @@ class SetupDialog(QDialog):
             self.status.setText("강써치 서버 연결을 기다리고 있습니다.")
             self.poll.start(1500)
             return
+        if self.mode in {"start", "browser"} and status in {404, 405}:
+            self._problem("이전 강써치 서버가 실행 중입니다. 이전 서버를 종료한 뒤 설치한 강써치를 다시 열어 주세요.")
+            return
         if self.mode == "write":
             self.saved = None
         self._problem("설정 적용 상태를 확인할 수 없습니다. 강써치 서버를 확인한 뒤 다시 시도해 주세요.")
