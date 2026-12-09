@@ -90,7 +90,7 @@ def main() -> None:
             record_id = verify_extension(work, listener.getsockname()[1], key_file)
             source = store.get_record_browser(int(record_id))
             assert source is not None and store.get_browser_content_record(source.id) is None
-            print("Chromium 탭의 URL이 해당 작업의 첫 자료로 저장됐고 본문은 수집되지 않았습니다.")
+            print("Chromium URL saved as the first material of the active task. No page body stored.")
         finally:
             server.should_exit = True
             thread.join(timeout=10)
