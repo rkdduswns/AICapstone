@@ -190,12 +190,17 @@ class HistoryWidget(QWidget):
             with QSignalBlocker(self.activities):
                 if replacing:
                     self.activities.clear()
+                dialogs = self.findChildren(RecordDetailsDialog)
                 for row in rows:
                     self.activities.addItem("")
                     item = self.activities.item(self.activities.count() - 1)
                     self._display_row(item, row)
                     item.setData(Qt.ItemDataRole.UserRole, row["id"])
                     item.setData(Qt.ItemDataRole.UserRole + 1, row.get("original_file_path"))
+                    for dialog in dialogs:
+                        if dialog.record_id == str(row["id"]):
+                            dialog.sync_materials(read_primary_material(row.get("primary_material")),
+                                                  row.get("original_file_path"))
                     if row["id"] == selected_id:
                         self.activities.setCurrentItem(item)
                 if self.activities.count() and self.activities.currentRow() < 0:
@@ -248,7 +253,8 @@ class HistoryWidget(QWidget):
         for dialog in self.findChildren(RecordDetailsDialog):
             row = dialog.property("timelineRow")
             if row and row["id"] in details:
-                dialog.info.setPlainText(self._summary(details[row["id"]] | row, dialog.original_path))
+                complete = details[row["id"]] | row
+                dialog.set_summary(lambda primary, path, row=complete: self._summary(row, path, primary))
 
     def record_info(self, item):
         """같은 ID에 대해 타임라인에서 직접 받은 값이 있으면 우선한다."""
@@ -256,9 +262,8 @@ class HistoryWidget(QWidget):
         return self.activity_details.get(row["id"], {}) | row
 
     @staticmethod
-    def _summary(row, path):
+    def _summary(row, path, primary):
         """제공된 시각·실행 파일 정보를 표시하고 구형 또는 오래된 행에서는 누락을 명시한다."""
-        primary = read_primary_material(row.get("primary_material"))
         lines = [f"연결 자료 1 · {primary.value}"] if primary else []
         if path and not (primary and primary.kind == "file" and PureWindowsPath(path) == PureWindowsPath(primary.value)):
             lines.append(f"원본 파일 · {path}")
@@ -280,8 +285,10 @@ class HistoryWidget(QWidget):
             return
         row = self.record_info(item)
         path = item.data(Qt.ItemDataRole.UserRole + 1)
-        dialog = RecordDetailsDialog(self.list_client.port, row["id"], self._summary(row, path), self,
+        dialog = RecordDetailsDialog(self.list_client.port, row["id"],
+                                     lambda primary, path: self._summary(row, path, primary), self,
                                      original_path=path, primary=read_primary_material(row.get("primary_material")))
+        dialog.materials_changed.connect(self.refresh)
         dialog.setProperty("timelineRow", item.data(Qt.ItemDataRole.UserRole + 2))
         dialog.open()
 
@@ -347,6 +354,9 @@ class HistoryWidget(QWidget):
             if raw != row.get("primary_material") or path != row.get("original_file_path"):
                 self._display_row(item, row | {"primary_material": raw, "original_file_path": path})
                 item.setData(Qt.ItemDataRole.UserRole + 1, path)
+                for dialog in self.findChildren(RecordDetailsDialog):
+                    if dialog.record_id == str(record_id):
+                        dialog.sync_materials(primary, path)
         except (ValueError, KeyError, TypeError):
             self._materials_failed()
             return

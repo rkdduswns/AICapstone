@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
 )
 
 from client.activity_client import ActivityClient
+from client.ai_clients import ModelStatusClient
 from client.backend_client import BackendClient
+from client.browser_setup import show_browser_setup
 from client.history_widget import HistoryWidget
 from client.privacy_widget import PrivacyWidget
 from client.recent_records import RecentRecordsWidget
@@ -64,6 +66,9 @@ class MainWindow(QWidget):
         self.current_activity_tab = QWidget()
         current_layout = QVBoxLayout(self.current_activity_tab)
         current_layout.addWidget(connection)
+        browser_setup = QPushButton("브라우저 확장 연결")
+        browser_setup.clicked.connect(lambda: show_browser_setup(self, port))
+        current_layout.addWidget(browser_setup)
 
         self.privacy = PrivacyWidget(port, self)
         privacy_controls = QHBoxLayout()
@@ -98,6 +103,15 @@ class MainWindow(QWidget):
         activity_layout.addRow(self.activity_updated_at)
         self.tabs = QTabWidget()
         current_layout.addWidget(activity)
+        model_controls = QHBoxLayout()
+        self.model_button = QPushButton("AI 모델 확인")
+        self.model_status = display_label("확인 전")
+        model_controls.addWidget(self.model_button)
+        model_controls.addWidget(self.model_status, 1)
+        current_layout.addLayout(model_controls)
+        self.model_client = ModelStatusClient(port, self)
+        self.model_client.result.connect(self._show_model_status)
+        self.model_button.clicked.connect(self._check_model)
         current_layout.addStretch()
         self.history = HistoryWidget(port, self)
         self.recent = RecentRecordsWidget(port, self)
@@ -131,6 +145,17 @@ class MainWindow(QWidget):
         self.backend.result.connect(self._show_result)
         self.backend.connection_changed.connect(self._connection_changed)
         self.button.clicked.connect(self.check)
+
+    def _check_model(self) -> None:
+        """일반 작업 상태 갱신과 독립적으로 누른 시점에만 답변 모델을 확인한다."""
+        self.model_button.setEnabled(False)
+        self.model_status.setText("Ollama 확인 중…")
+        self.model_client.check()
+
+    def _show_model_status(self, message: str) -> None:
+        """확인한 상태를 표시한 뒤 다시 점검할 수 있게 한다."""
+        self.model_status.setText(message)
+        self.model_button.setEnabled(True)
 
     def _record_menu(self, view, pos):
         """빈 공간은 무시하고, 우클릭 시점의 작업을 고정해 차단 대상을 정한다."""
@@ -366,6 +391,7 @@ class MainWindow(QWidget):
         """화면 종료 이후 자동 조회나 응답 콜백이 남지 않도록 모든 요청을 정리한다."""
         self.activity.stop()
         self.backend.close()
+        self.model_client.close()
         self.recent.set_connected(False)
         self.block_lookup.close()
         self.block_notice.hide()

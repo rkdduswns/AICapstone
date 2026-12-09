@@ -12,7 +12,7 @@ test("빠르게 거친 탭은 건너뛰고 마지막 탭은 후속 이벤트 없
     tabs: {onActivated: activated, onUpdated: event(), query: async () => [current]},
     windows: {onFocusChanged: event(), getLastFocused: async () => ({id: 1, focused: true})},
     storage: {onChanged: event(), local: {get: async () => settings}, session: {set: async () => {}}},
-    permissions: {contains: async () => true},
+    permissions: {contains: async () => true, onAdded: event(), onRemoved: event()},
   };
   t.after(() => { delete globalThis.chrome; });
   const timers = new Set();

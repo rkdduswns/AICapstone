@@ -26,7 +26,10 @@ chrome.tabs.onUpdated.addListener((_id, change, tab) => {
   if (tab.active && (change.url || change.status)) update();
 });
 chrome.windows.onFocusChanged.addListener(update);
+// 브라우저 설정에서 권한을 회수해도 대기 중인 자동 전송을 즉시 무효화한다.
+chrome.permissions.onAdded.addListener(update);
+chrome.permissions.onRemoved.addListener(update);
 // 상태를 팝업에 전달하기 위한 세션 저장은 새 캡처를 일으키지 않는다.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && ["token", "port", "autoSites", "bodySites"].some(key => key in changes)) update();
+  if (area === "local" && ["token", "port", "autoSites", "bodySites", "excludedSites"].some(key => key in changes)) update();
 });

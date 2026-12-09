@@ -6,7 +6,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
-from backend.rag_service import RAGService
+from backend.rag_service import AnswerGenerationError, RAGService
 from shared.rag import RAGAnswer, RAGEvidence, RAGRequest
 
 
@@ -72,6 +72,10 @@ class FakeActivityStore:
         self.chunk_texts = chunk_texts
         self.search_calls = []
 
+    def has_indexed_body(self, model_name: str) -> bool:
+        """대역에 저장한 본문으로 색인 유무를 구분한다."""
+        return bool(self.chunk_texts)
+
     def search_semantic_chunks(
         self,
         query_vector: list[float],
@@ -85,11 +89,10 @@ class FakeActivityStore:
         )
         return self.hits, False
 
-    def get_search_chunk_text(
-        self,
-        chunk_id: str,
-    ) -> str | None:
-        return self.chunk_texts.get(chunk_id)
+    def get_answer_passage(self, chunk_id: str):
+        """본문과 선택적인 실제 업로드 이름을 반환한다."""
+        text = self.chunk_texts.get(chunk_id)
+        return (text, None) if text is not None else None
 
 
 class FakeAnswerGenerator:
@@ -406,7 +409,7 @@ def test_unknown_evidence_reference_is_rejected() -> None:
     )
 
     with pytest.raises(
-        ValueError,
+        AnswerGenerationError,
         match="unknown evidence reference",
     ):
         service.answer(
@@ -427,7 +430,7 @@ def test_generated_answer_url_is_rejected() -> None:
         generator,
     )
 
-    with pytest.raises(ValueError, match="must not contain URLs"):
+    with pytest.raises(AnswerGenerationError, match="must not contain URLs"):
         service.answer(
             RAGRequest(query="관련 내용을 알려 줘.")
         )
@@ -511,3 +514,4 @@ def test_low_similarity_evidence_is_excluded() -> None:
     assert result.insufficient_evidence is True
     assert result.evidence == []
     assert generator.calls == []
+    assert "이 질문에 맞는 근거" in result.answer

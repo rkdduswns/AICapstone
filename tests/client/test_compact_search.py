@@ -528,6 +528,23 @@ def test_detail_actions_copy_original_values_and_return_to_answer_start(app, sea
         clipboard.clear()
 
 
+def test_insufficient_notice_remains_readable_when_opened(app, search):
+    """자료가 없을 때 검색창과 펼친 결과 모두 실제 원인과 다음 동작을 표시한다."""
+    window, requests, _ = search
+    notice = ("질문에 사용할 본문이 아직 없습니다. 웹 본문을 저장하거나 PDF·DOCX 문서를 "
+              "가져오면 해당 내용을 검색해 Ollama에 전달합니다.")
+    window.query.setText(QUERY)
+    window.submit()
+    window.receive_result(requests[-1][0], CompactAnswer("insufficient", full_answer=notice))
+    app.processEvents()
+    assert window.status.isVisible() and window.status.text() == notice
+    assert window.status.height() >= window.status.heightForWidth(window.status.width())
+    window.result_view_action.trigger()
+    app.processEvents()
+    assert window.empty_message.isVisible() and window.empty_message.text() == notice
+    assert window.empty_message.height() >= window.empty_message.heightForWidth(window.empty_message.width())
+
+
 def test_insufficient_evidence_only_offers_source_copy(app, search, answer, clipboard):
     """근거 부족 상태에서는 원본 출처를 복사하며 생성 답변용 동작은 숨긴다."""
     window, requests, _ = search

@@ -3,7 +3,7 @@
 import json
 from urllib.parse import quote
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QTextOption
 from PySide6.QtWidgets import (
     QDialog,
@@ -34,6 +34,8 @@ def data_object(payload):
 class RecordDetailsDialog(QDialog):
     """더블클릭한 ID에 고정하고 목록 갱신과 독립적으로 필요한 탭만 조회한다."""
 
+    materials_changed = Signal()
+
     def __init__(self, port, record_id, summary, parent, *, original_path=None, browser=None, document=None, primary=None):
         super().__init__(parent)
         self.record_id = str(record_id)
@@ -47,9 +49,11 @@ class RecordDetailsDialog(QDialog):
         self.tabs = QTabWidget(self)
         layout.addWidget(self.tabs)
         self.info = self._text_tab("작업 정보")
-        self.info.setPlainText(summary)
+        self.set_summary(summary)
         self.materials = MaterialLinks()
         self.tabs.addTab(self.materials, "연결 자료")
+        if self.primary or self.original_path:
+            self.materials.show_materials(self.record_id, self.original_path, primary=self.primary)
         self.web = self._text_tab("최신 웹 본문")
         self.doc = self._text_tab("최신 문서 본문")
         self.clipboard = ClipboardWidget(port, self)
@@ -58,7 +62,13 @@ class RecordDetailsDialog(QDialog):
 
         self.material_client = JsonRequest(port, self)
         self.material_client.received.connect(self._materials_received)
-        self.material_client.failed.connect(lambda *_: self._failed(self.materials, "연결 자료 조회 실패"))
+        self.material_client.failed.connect(self._materials_failed)
+        # 창을 열기 직전에 수집한 작업은 브라우저나 파일 경로가 뒤늦게 연결될 수 있다.
+        self.material_timer = QTimer(self)
+        self.material_timer.setSingleShot(True)
+        self.material_timer.setInterval(2000)
+        self.material_timer.timeout.connect(self._fetch_materials)
+        self.material_retries = 0
         self.web_client = WebContentClient(port, self)
         self.web_client.content_received.connect(self._web_received)
         self.web_client.content_failed.connect(lambda message: self._failed(self.web, message))
@@ -69,6 +79,34 @@ class RecordDetailsDialog(QDialog):
         self.tabs.currentChanged.connect(self._read_tab)
         self.finished.connect(self._stop_requests)
         fit_window(self, QSize(780, 600))
+
+    def set_summary(self, summary):
+        """목록의 최신 작업 정보와 이 창에서 확인한 경로로 요약을 다시 그린다."""
+        self.summary = summary
+        text = summary(self.primary, self.original_path) if callable(summary) else summary
+        if self.info.toPlainText() != text:
+            self.info.setPlainText(text)
+
+    def sync_materials(self, primary, path):
+        """새 목록에 다른 연결 상태가 있으면 상세를 즉시 바꾸고 이전 요청을 취소한다."""
+        if (self.primary, self.original_path) == (primary, path):
+            return
+        self.material_client.close()
+        self.material_timer.stop()
+        self.primary, self.original_path = primary, path
+        self.set_summary(self.summary)
+        self.materials.show_materials(self.record_id, path, primary=primary)
+        self._fetch_materials()
+
+    def showEvent(self, event):
+        """기록을 열 때 해당 ID의 최신 연결 상태를 요청한다."""
+        super().showEvent(event)
+        self._read_tab(self.tabs.currentIndex())
+
+    def _fetch_materials(self):
+        """열려 있는 정보·자료 탭에서만 조회하며 다른 작업이나 숨겨진 창을 폴링하지 않는다."""
+        if self.isVisible() and self.tabs.currentWidget() in (self.info, self.materials):
+            self.material_client.get(f"/records/{quote(self.record_id, safe='')}/materials")
 
     def _text_tab(self, title):
         """공백 없는 긴 URL·경로도 창 너비에 맞게 줄바꿈하고 원문 복사를 허용한다."""
@@ -81,16 +119,19 @@ class RecordDetailsDialog(QDialog):
     def _read_tab(self, index):
         """작업 목록의 행 번호를 재사용하지 않고 열린 창의 ID로 조회한다."""
         tab = self.tabs.widget(index)
+        self.material_timer.stop()
+        if tab in (self.info, self.materials):
+            self.material_retries = 5
+            self._fetch_materials()
+            return
         if tab is self.clipboard:
             self.clipboard.load_if_needed()
             return
-        if tab is self.info or tab in self.requested:
+        if tab in self.requested:
             return
         self.requested.add(tab)
         tab.setPlainText("조회 중…")
-        if tab is self.materials:
-            self.material_client.get(f"/records/{quote(self.record_id, safe='')}/materials")
-        elif tab is self.web:
+        if tab is self.web:
             self.web_client.fetch(self.record_id, self.browser)
         elif tab is self.doc:
             self.doc_client.fetch(self.record_id, self.document)
@@ -99,14 +140,30 @@ class RecordDetailsDialog(QDialog):
         """서버가 이 작업에 연결한 문서와 웹페이지의 전체 경로와 수집 시각을 표시한다."""
         try:
             data = data_object(payload)
-            if "primary_material" in data:
-                self.primary = read_primary_material(data["primary_material"])
-            self.original_path = data.get("original_file_path", self.original_path)
+            primary = read_primary_material(data["primary_material"]) if "primary_material" in data else self.primary
+            path = data.get("original_file_path", self.original_path)
             self.materials.show_materials(
-                self.record_id, self.original_path, data["documents"], data["web_pages"], primary=self.primary, detailed=True,
+                self.record_id, path, data["documents"], data["web_pages"], primary=primary, detailed=True,
             )
         except (ValueError, TypeError, KeyError):
             self._failed(self.materials, "연결 자료 응답을 읽을 수 없습니다.")
+            return
+        changed = (self.primary, self.original_path) != (primary, path)
+        self.primary, self.original_path = primary, path
+        self.set_summary(self.summary)
+        if changed:
+            self.materials_changed.emit()
+        if (primary is None and "primary_material" in data and self.material_retries > 0
+                and self.isVisible() and self.tabs.currentWidget() in (self.info, self.materials)):
+            self.material_retries -= 1
+            self.material_timer.start()
+
+    def _materials_failed(self, reason, status):
+        """작업 삭제·차단 응답 뒤에는 목록에서 전달받았던 위치도 남기지 않는다."""
+        if reason == "http" and status in (403, 404):
+            self.primary, self.original_path = None, None
+            self.info.setPlainText("작업을 조회할 수 없습니다.")
+        self._failed(self.materials, "연결 자료 조회 실패")
 
     def _web_received(self, result):
         """본문 조회 결과에 포함된 실제 웹 출처를 함께 표시한다."""
@@ -136,5 +193,6 @@ class RecordDetailsDialog(QDialog):
 
     def _stop_requests(self):
         """닫거나 연결이 초기화된 창으로 늦은 응답이 전달되지 않게 한다."""
+        self.material_timer.stop()
         for client in (self.material_client, self.web_client, self.doc_client, self.clipboard.client):
             client.close()

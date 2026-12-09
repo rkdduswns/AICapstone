@@ -62,9 +62,11 @@ def main() -> None:
 
         from backend.activity_store import ActivityStore
         from backend.app import create_app
+        from backend.browser_auth import startup_browser_token
 
         store = ActivityStore(args.db_path) if args.db_path is not None else None
-        server = uvicorn.Server(uvicorn.Config(create_app(activity_store=store),
+        app = create_app(activity_store=store, browser_token=startup_browser_token(args.db_path))
+        server = uvicorn.Server(uvicorn.Config(app,
                                 host="127.0.0.1", port=args.port, access_log=False))
         server.run(sockets=[listener])
         if not server.started:

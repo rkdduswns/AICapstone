@@ -276,6 +276,54 @@ def test_file_selection_denied_by_privacy(app, window, live_backend, pick_docx, 
     assert live_backend[2].get_record(record_id).original_file_path is None
 
 
+@pytest.mark.parametrize("kind", ["web", "file"])
+def test_late_source_updates_open_detail_and_reopened_record(app, window, live_backend, tmp_path, kind):
+    """목록과 상세를 연 뒤 도착한 출처가 보이고, 다시 열면 HTTP 응답 전에도 링크가 보인다."""
+    if kind == "web":
+        listing = window.recent
+        window.tabs.setCurrentWidget(listing)
+        wait_for(app, lambda: listing.table.currentRow() >= 0)
+        def open_detail():
+            listing.table.cellDoubleClicked.emit(listing.table.currentRow(), 0)
+        def source_in_list(value):
+            return listing.table.item(listing.table.currentRow(), 4).text() == value
+    else:
+        listing = window.history
+        window.tabs.setCurrentWidget(listing)
+        wait_for(app, lambda: listing.activities.currentItem() is not None)
+        def open_detail():
+            listing.activities.itemDoubleClicked.emit(listing.activities.currentItem())
+        def source_in_list(value):
+            return value in listing.activities.currentItem().text()
+    open_detail()
+    dialog = listing.findChild(RecordDetailsDialog)
+    dialog.material_timer.setInterval(30)
+    dialog.tabs.setCurrentWidget(dialog.materials)
+    wait_for(app, lambda: "연결된 자료가 없습니다" in dialog.materials.toPlainText())
+    with httpx.Client(base_url=f"http://127.0.0.1:{live_backend[0]}", trust_env=False) as client:
+        if kind == "web":
+            source = "https://example.test/late-source"
+            response = client.post("/browser/source", headers={"Authorization": "Bearer live-test-token"},
+                                   json={"browser": "chrome", "record_id": dialog.record_id,
+                                         "page_title": "가상 조사 자료", "url": source})
+        else:
+            path = tmp_path / "가상 원본.txt"
+            path.write_text("자료", encoding="utf-8")
+            source = str(path)
+            response = client.put(f"/records/{dialog.record_id}/original-file",
+                                  headers={"X-ContextTrace-Client": "desktop"},
+                                  json={"file_path": source, "previous": None})
+        assert response.status_code == 200
+    wait_for(app, lambda: source in dialog.materials.toPlainText() and source_in_list(source))
+    assert dialog.info.toPlainText().startswith("연결 자료 1 · " + source)
+    dialog.close()
+    wait_for(app, lambda: listing.findChild(RecordDetailsDialog) is None)
+    open_detail()
+    reopened = listing.findChild(RecordDetailsDialog)
+    reopened.tabs.setCurrentWidget(reopened.materials)
+    assert source in reopened.materials.toPlainText() and reopened.materials.targets
+
+
 def test_browser_capture_reaches_recent_web_detail(app, window, live_backend, monkeypatch):
     """실제 브라우저 수신 HTTP에 보낸 출처와 본문을 Qt 상세 화면까지 같은 ID로 조회한다."""
     with httpx.Client(base_url=f"http://127.0.0.1:{live_backend[0]}", trust_env=False) as client:

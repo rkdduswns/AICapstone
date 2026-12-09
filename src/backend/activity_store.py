@@ -8,8 +8,10 @@ import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
+from typing import Callable
 
 from backend.activity_deletion import ActivityDeletionMixin
+from backend.privacy import PrivacyPolicy
 from backend.privacy_settings import StoredPrivacySettings
 from shared.activity import (
     ActiveWindow,
@@ -490,6 +492,39 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
+    def restore_recorded_files(
+        self, policy: PrivacyPolicy, resolve: Callable[[str, str, PrivacyPolicy], str | None],
+    ) -> None:
+        """저장된 제목의 경로만 검증하고, 수동 편집 이력이 없는 빈 원본에 한해 복원한다."""
+        if policy.collection_paused:
+            return
+        connection = self._connect()
+        try:
+            rows = connection.execute(r"""
+                SELECT id, application, process_name, window_title FROM activity_records
+                WHERE original_file_path IS NULL AND original_revision = 0
+                    AND (instr(window_title, ':\') > 0 OR instr(window_title, ':/') > 0)
+            """).fetchall()
+            # 여러 번 방문한 동일 프로젝트는 경로 존재 여부를 한 번만 확인한다.
+            paths = {}
+            updates = []
+            for row in rows:
+                if policy.is_blocked(row["application"], row["process_name"]):
+                    continue
+                key = (row["process_name"], row["window_title"])
+                if key not in paths:
+                    paths[key] = resolve(*key, policy)
+                if paths[key]:
+                    updates.append((paths[key], row["id"]))
+            if updates:
+                with connection:
+                    connection.executemany("""
+                        UPDATE activity_records SET original_file_path = ?
+                        WHERE id = ? AND original_file_path IS NULL AND original_revision = 0
+                    """, updates)
+        finally:
+            connection.close()
+
     def fill_original_file(self, record_id: int, path: str) -> bool:
         """늦게 확인된 경로는 빈 작업에만 채워 수동 수정과 경쟁하지 않는다."""
         connection = self._connect()
@@ -641,6 +676,17 @@ class ActivityStore(ActivityDeletionMixin):
                 ).fetchall()
                 result.extend((kind, row["id"], row["context_id"]) for row in rows)
             return result
+        finally:
+            connection.close()
+
+    def has_indexed_body(self, model_name: str) -> bool:
+        """질문에 사용할 모델로 색인한 본문이 하나라도 있는지 확인한다."""
+        connection = self._connect()
+        try:
+            return connection.execute(
+                "SELECT 1 FROM semantic_embeddings WHERE model_name = ? AND dimension = 384 LIMIT 1",
+                (model_name,),
+            ).fetchone() is not None
         finally:
             connection.close()
 
@@ -2204,6 +2250,7 @@ class ActivityStore(ActivityDeletionMixin):
                     started_at=row["captured_at"] if standalone else row["started_at"],
                     last_active_at=last_active, active_duration_ms=row["active_duration_ms"] or 0,
                     foreground_count=1, browser=page, document=document,
+                    primary_material=PrimaryMaterial("web", page.url) if standalone and page else None,
                     original_file_path=(privacy_policy.visible_original_path(row["original_file_path"])
                                         if privacy_policy else row["original_file_path"]),
                 )
@@ -2584,11 +2631,12 @@ class ActivityStore(ActivityDeletionMixin):
         return [item[0] for item in ranked[:limit]], has_more
 
     def get_search_chunk_text(self, chunk_id: str) -> str | None:
-        """Return the full text of an indexed search chunk.
+        """기존 본문 조회는 같은 근거에서 텍스트만 반환한다."""
+        passage = self.get_answer_passage(chunk_id)
+        return passage[0] if passage is not None else None
 
-        This method is intended for internal RAG evidence assembly.
-        Public semantic-search responses continue to expose bounded previews.
-        """
+    def get_answer_passage(self, chunk_id: str) -> tuple[str, str | None] | None:
+        """근거 본문과 원본 경로 없이 업로드한 문서의 실제 제출 파일명을 함께 읽는다."""
         if not isinstance(chunk_id, str) or not chunk_id.strip():
             raise ValueError("chunk_id must not be empty")
 
@@ -2600,10 +2648,11 @@ class ActivityStore(ActivityDeletionMixin):
         try:
             row = connection.execute(
                 """
-                SELECT c.text
+                SELECT c.text, CASE WHEN d.original_file_path IS NULL THEN d.file_name END AS upload_name
                 FROM search_chunks AS c
                 JOIN search_sources AS s
                     ON s.id = c.search_source_id
+                LEFT JOIN document_records AS d ON d.id = s.document_id
                 WHERE c.id = ?
                 """,
                 (chunk_id,),
@@ -2612,7 +2661,7 @@ class ActivityStore(ActivityDeletionMixin):
             if row is None:
                 return None
 
-            return str(row["text"])
+            return str(row["text"]), row["upload_name"]
 
         finally:
             connection.close()

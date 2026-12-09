@@ -1,5 +1,6 @@
 """최근 저장 기록 목록과 새로고침 화면. DB를 직접 읽거나 쓰지 않는다."""
 
+from dataclasses import replace
 from pathlib import PureWindowsPath
 
 from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer, QUrl
@@ -177,9 +178,13 @@ class RecentRecordsWidget(QWidget):
             self.records = records
             self.table.setRowCount(len(records))
             selected = 0
+            dialogs = self.findChildren(RecordDetailsDialog)
             for row, record in enumerate(records):
                 if record.id == selected_id:
                     selected = row
+                for dialog in dialogs:
+                    if dialog.record_id == record.id:
+                        dialog.sync_materials(record.primary_material, record.original_file_path)
                 values = (record.application, record.window_title or "(제목 없음)",
                           format_timestamp(record.last_active_at),
                           format_duration(record.active_duration_ms),
@@ -325,9 +330,14 @@ class RecentRecordsWidget(QWidget):
         """더블클릭한 행의 원본 값을 복사해 목록 새로고침과 분리한다."""
         if self.connected and 0 <= row < len(self.records):
             record = self.records[row]
-            dialog = RecordDetailsDialog(self.client.port, record.id, self._summary(record), self,
+            def summary(primary, path):
+                """창을 연 뒤 연결된 자료도 같은 작업의 요약과 목록에 반영한다."""
+                return self._summary(replace(record, primary_material=primary, original_file_path=path))
+
+            dialog = RecordDetailsDialog(self.client.port, record.id, summary, self,
                                          original_path=record.original_file_path,
                                          browser=record.browser, document=record.document, primary=record.primary_material)
+            dialog.materials_changed.connect(self.refresh)
             dialog.open()
 
     def _attach_document(self) -> None:

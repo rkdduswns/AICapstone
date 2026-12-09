@@ -8,7 +8,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from shared.rag import RAGAnswer, RAGEvidence
+from backend.rag_service import MissingAnswerModel
+from shared.rag import AIModelStatus, RAGAnswer, RAGEvidence
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
@@ -92,6 +93,35 @@ class OllamaAnswerGenerator:
             raise ValueError("timeout must be a positive integer")
 
         self.timeout = timeout
+
+    def check_status(self) -> AIModelStatus:
+        """설치 목록만 조회해 설정한 로컬 모델을 확인한다. 추론이나 다운로드는 시작하지 않는다."""
+        request = Request(f"{self.base_url}/api/tags", method="GET")
+        try:
+            # 사용자가 누른 연결 확인에는 답변 생성의 긴 대기 시간을 적용하지 않는다.
+            with urlopen(request, timeout=min(self.timeout, 2)) as response:
+                tags = json.loads(response.read(1024 * 1024 + 1))
+        except (HTTPError, ValueError, UnicodeError):
+            return AIModelStatus("unknown", self.model)
+        except OSError:
+            return AIModelStatus("unreachable", self.model)
+
+        models = tags.get("models") if isinstance(tags, dict) else None
+        if not isinstance(models, list):
+            return AIModelStatus("unknown", self.model)
+
+        def tagged(name: str) -> str:
+            """Ollama가 생략 가능한 기본 태그를 양쪽 이름에 동일하게 적용한다."""
+            return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+        configured = tagged(self.model)
+        for item in models:
+            name = item.get("name") if isinstance(item, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                return AIModelStatus("unknown", self.model)
+            if tagged(name) == configured:
+                return AIModelStatus("ready", self.model)
+        return AIModelStatus("missing", self.model)
 
     @staticmethod
     def _build_messages(
@@ -205,6 +235,8 @@ class OllamaAnswerGenerator:
                 )
 
         except HTTPError as exc:
+            if exc.code == 404:
+                raise MissingAnswerModel("Ollama could not find the configured model") from exc
             raise RuntimeError(
                 f"Ollama returned HTTP {exc.code}"
             ) from exc

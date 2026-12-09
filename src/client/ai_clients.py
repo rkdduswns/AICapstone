@@ -12,21 +12,75 @@ from client.json_request import JsonRequest
 from client.records_client import read_context_records
 from client.search_data_values import read_source_metadata
 from shared.protocol import API_VERSION, SERVICE_NAME
-from shared.rag import MAX_RAG_EVIDENCE_COUNT, MAX_RAG_QUERY_LENGTH, RAG_PATH, RAGRequest
+from shared.rag import (
+    AI_STATUS_PATH,
+    MAX_RAG_EVIDENCE_COUNT,
+    MAX_RAG_QUERY_LENGTH,
+    RAG_PATH,
+    RAGRequest,
+)
 from shared.search_data import DocumentChunk
 from shared.semantic_search import SEMANTIC_SEARCH_PATH, SemanticSearchRequest
 
 
-def response_data(payload: bytes, expected: dict) -> dict:
-    """정상 프로토콜과 제출 조건을 대조해 다른 질문의 응답을 표시하지 않는다."""
+def response_data(payload: bytes, expected: dict | None = None) -> dict:
+    """서버의 응답 형식을 검증하고 검색·질문 요청은 제출한 조건까지 대조한다."""
     body = json.loads(payload)
     data = body.get("data") if isinstance(body, dict) else None
     if (not isinstance(body, dict) or body.get("ok") is not True or "error" not in body or body["error"] is not None
             or not isinstance(data, dict) or data.get("service") != SERVICE_NAME
             or type(data.get("api_version")) is not int or data["api_version"] != API_VERSION
-            or data.get("request") != expected):
+            or (expected is not None and data.get("request") != expected)):
         raise ValueError("Incompatible AI response")
     return data
+
+
+class ModelStatusClient(JsonRequest):
+    """모델 목록을 확인한 결과만 전달한다. 답변 생성 요청 없이 수동으로 호출한다."""
+
+    result = Signal(str)
+
+    def __init__(self, port, parent=None):
+        super().__init__(port, parent)
+        # 서버가 로컬 Ollama에 접속해 응답을 기다릴 시간도 포함한다.
+        self.timer.setInterval(10000)
+        self.received.connect(self._received)
+        self.failed.connect(self._failed)
+
+    def check(self):
+        """현재 연결된 Backend가 사용하는 모델에 대해 한 번만 조회한다."""
+        self.get(AI_STATUS_PATH)
+
+    def _received(self, payload: bytes):
+        """확인된 모델명과 준비 상태만 화면에 보내며 임의의 서버 오류 본문은 노출하지 않는다."""
+        try:
+            data = response_data(payload)
+            state, model = data.get("status"), data.get("model")
+            if state not in ("ready", "missing", "unreachable", "unknown") or not (
+                    (state == "unknown" and model is None) or (isinstance(model, str) and model.strip())):
+                raise ValueError("Invalid model status")
+        except (ValueError, UnicodeDecodeError):
+            self._failed("content_type", 0)
+            return
+        self.result.emit({
+            "ready": f"Ollama 연결됨 · {model} 사용 가능",
+            "missing": f"Ollama 연결됨 · {model} 미설치. setup_ollama_windows.ps1로 모델을 받아 주세요.",
+            "unreachable": ("Ollama에 연결할 수 없습니다. Ollama를 실행해 주세요. "
+                            "처음 설치할 때는 setup_ollama_windows.ps1을 실행하세요."),
+            "unknown": "이 서버에서는 답변 모델의 준비 상태를 확인할 수 없습니다.",
+        }[state])
+
+    def _failed(self, reason: str, status: int):
+        """오래된 Backend와 통신 실패를 Ollama 모델의 설치 상태와 구분한다."""
+        if status in (404, 405):
+            message = "이 서버는 AI 모델 확인을 지원하지 않습니다. 최신 강써치로 연결해 주세요."
+        elif reason == "timeout":
+            message = "AI 모델 확인 시간이 초과됐습니다. 다시 확인해 주세요."
+        elif reason == "content_type":
+            message = "서버의 AI 모델 상태 응답을 읽을 수 없습니다."
+        else:
+            message = "강써치 서버에서 모델 상태를 받지 못했습니다. Backend 연결을 확인해 주세요."
+        self.result.emit(message)
 
 
 def source_chunk(raw: dict, *, preview: bool = False) -> DocumentChunk:
@@ -64,7 +118,10 @@ def source_chunk(raw: dict, *, preview: bool = False) -> DocumentChunk:
                 or raw.get("file_path") != path or raw.get("captured_at") != source.captured_at):
             raise ValueError("Evidence provenance does not match")
     source = replace(source, content_truncated=raw["content_truncated"] or source.content_truncated)
-    return DocumentChunk(identifier, context, index, text, source)
+    citation_title = None if preview else raw.get("title")
+    if not preview and (not isinstance(citation_title, str) or not citation_title.strip()):
+        raise ValueError("Invalid evidence title")
+    return DocumentChunk(identifier, context, index, text, source, citation_title=citation_title)
 
 
 class RAGClient(JsonRequest):
@@ -115,7 +172,14 @@ class RAGClient(JsonRequest):
 
     def _failed(self, reason: str, status: int) -> None:
         """모델 미설치·Ollama 중지·통신 실패를 성공한 가상 답변으로 바꾸지 않는다."""
-        if status == 503:
+        if status == 424:
+            message = ("Ollama에 연결했지만 설정된 답변 모델을 찾지 못했습니다. "
+                       "Windows 배포판의 setup_ollama_windows.ps1로 모델을 받아 주세요.")
+        elif status == 502:
+            # 근거 검색은 끝났지만 로컬 답변 모델과의 통신 또는 응답 검사가 실패했다.
+            message = ("Ollama에서 답변을 받지 못했습니다. Ollama 실행 상태와 답변 모델을 확인해 주세요. "
+                       "Windows 배포판의 setup_ollama_windows.ps1로 둘 다 준비할 수 있습니다.")
+        elif status == 503:
             message = ("답변을 만들 수 없습니다. E5 검색 모델과 Ollama 실행 상태를 확인해 주세요. "
                        "Windows 배포판에서 답변 모델을 처음 설치할 때는 setup_ollama_windows.ps1을 실행하세요.")
         elif status in (404, 405):

@@ -55,10 +55,24 @@ def runtime(tmp_path):
     app = QApplication.instance() or QApplication([])
     app.setQuitOnLastWindowClosed(False)
     state = SimpleNamespace(fail=False, requests=[], entered=threading.Event(), release=threading.Event())
+    state.model_checks = []
     state.release.set()
 
     class ModelHandler(BaseHTTPRequestHandler):
         """Ollama 전송 형식을 실제 로컬 HTTP로 받고 테스트용 추론 결과만 응답한다."""
+
+        def do_GET(self):
+            """수동 상태 점검이 질문 생성과 구분되는 모델 목록 조회인지 확인한다."""
+            state.model_checks.append(self.path)
+            if self.path != "/api/tags":
+                self.send_error(404)
+                return
+            content = b'{"models":[{"name":"sample:latest"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -94,7 +108,7 @@ def runtime(tmp_path):
     backend = create_app(activity_store=store, activity_tracker=tracker, collection_interval=None,
                          document_storage_dir=tmp_path / "copies", embedding_service=TestEmbeddings(), browser_token="live-token",
                          answer_generator=OllamaAnswerGenerator(
-                             base_url=f"http://127.0.0.1:{model_server.server_port}"))
+                             base_url=f"http://127.0.0.1:{model_server.server_port}", model="sample"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -151,6 +165,20 @@ def upload(app, window, record_id, tmp_path):
     return source_path
 
 
+def test_model_button_checks_installed_models_on_demand(runtime):
+    """탭 진입·중복 클릭으로 추가 호출하지 않고 준비된 모델과 연결 결과를 표시한다."""
+    app, window, _, _, _, state = runtime
+    view = window.management
+    window.show_management(view.tabs.indexOf(view.current_activity_tab))
+    assert state.model_checks == [] and view.model_status.text() == "확인 전"
+    view.model_button.click()
+    view.model_button.click()
+    assert not view.model_button.isEnabled()
+    wait_for(app, view.model_button.isEnabled)
+    assert "sample 사용 가능" in view.model_status.text()
+    assert state.model_checks == ["/api/tags"] and state.requests == []
+
+
 def test_real_upload_condition_semantic_rag_and_provenance(runtime, tmp_path):
     """업로드→조건 검색→의미 검색→Ollama HTTP→답변/원본 시각을 같은 실제 ID로 확인한다."""
     app, window, store, record_id, _, state = runtime
@@ -186,7 +214,7 @@ def test_real_upload_condition_semantic_rag_and_provenance(runtime, tmp_path):
 
 
 def test_no_evidence_and_model_failure_are_not_example_answers(runtime, tmp_path):
-    """빈 검색과 모델 503을 구분하며 가상 성공 답변을 대신 표시하지 않는다."""
+    """일치하는 본문이 없으면 이유를 표시하고, 모델 호출 실패는 별도 오류로 안내한다."""
     app, window, _, record_id, _, state = runtime
     upload(app, window, record_id, tmp_path)
     window.search.query.setText("없는 주제 찾아줘")
@@ -194,6 +222,8 @@ def test_no_evidence_and_model_failure_are_not_example_answers(runtime, tmp_path
     wait_for(app, lambda: window.search._result is not None)
     assert window.search._result.status == "insufficient"
     assert window.search._result.evidence == ()
+    assert window.search._result.full_answer in window.search.status.text()
+    assert "Ollama를 호출하지 않았습니다" in window.search.status.text()
     assert state.requests == []
     state.fail = True
     window.search.query.setText("근거가 있는 질문")

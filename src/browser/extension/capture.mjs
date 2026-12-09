@@ -139,17 +139,8 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
   if (!/^[1-9]\d*$/.test(activity.record_id || "")) {
     throw new CaptureError("현재 활성 브라우저 작업을 확인할 수 없습니다. 해당 탭으로 돌아가 다시 시도해 주세요.");
   }
-  let snapshot = await confirmTab();
-  if (includeBody) {
-    const [{result} = {}] = await api.scripting.executeScript({
-      target: {tabId: tab.id},
-      args: [tab.url],
-      func: readPage,
-    });
-    if (!result || result.url !== tab.url) throw new CaptureError("페이지가 이동했습니다.");
-    snapshot = result;
-    await confirmTab();
-  }
+  // 본문 접근이 막힌 페이지도 주소를 먼저 연결하고, 수집 정책이 거부한 탭의 DOM은 읽지 않는다.
+  const snapshot = await confirmTab();
   const saveSource = recordId => request("/browser/source", {
     browser, url: snapshot.url, page_title: (snapshot.title || tab.title || "웹페이지").slice(0, 500),
     record_id: recordId,
@@ -166,14 +157,22 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
   if (!Number.isSafeInteger(source.id) || source.id < 1 || !source.activity_record_id) {
     throw new CaptureError("출처 연결 결과를 확인할 수 없습니다. 최근 기록을 새로고침해 주세요.");
   }
-  const hasText = includeBody && Boolean(snapshot.text?.trim());
-  const truncated = hasText && snapshot.truncated === true;
-  if (hasText) {
+  let hasText = false, truncated = false;
+  if (includeBody) {
     try {
       await confirmTab();
-      await request("/browser/content", {
-        browser_source_id: source.id, content_text: snapshot.text, truncated,
+      const [{result} = {}] = await api.scripting.executeScript({
+        target: {tabId: tab.id}, args: [tab.url], func: readPage,
       });
+      if (!result || result.url !== tab.url) throw new CaptureError("페이지가 이동했습니다.");
+      await confirmTab();
+      hasText = Boolean(result.text?.trim());
+      truncated = hasText && result.truncated === true;
+      if (hasText) {
+        await request("/browser/content", {
+          browser_source_id: source.id, content_text: result.text, truncated,
+        });
+      }
     } catch (error) {
       throw new CaptureError(`출처는 연결됐지만 본문은 저장하지 못했습니다. ${captureErrorMessage(error)}`);
     }

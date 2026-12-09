@@ -1,5 +1,6 @@
 """실제 수집 API로 등록한 첫 연결 자료가 목록과 상세에서 일치하는지 확인한다."""
 
+import sys
 from pathlib import PureWindowsPath
 from types import SimpleNamespace
 
@@ -95,6 +96,108 @@ def test_detected_path_is_first_without_extracted_text(runtime, tmp_path):
     assert store.get_record(int(record_id)).original_file_path == path
     assert not store.get_record_document(int(record_id))
     check_primary(client, record_id, {"kind": "file", "value": path})
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 전경 창·로컬 파일 경로")
+def test_premiere_window_links_existing_project_on_capture_and_reopens_legacy(tmp_path, monkeypatch):
+    """현재 창과 과거 제목 모두 같은 실제 프로젝트만 연결하고 편집 표시·조회 순서에 영향받지 않는다."""
+    from backend import window_detector
+    from backend.privacy import PrivacyPolicy
+
+    project = tmp_path / "편집 - 기준.prproj"
+    project.write_bytes(b"synthetic project")
+    store = ActivityStore(tmp_path / "premiere.db")
+    process = "Adobe Premiere Pro.exe"
+    title = f"프리미어 프로 - {project} *"
+    window = ActiveWindow("Premiere", process, 23, title)
+    old_id = store.save_record(window, STAMP, STAMP, 2500)
+    unknown = ActiveWindow("Premiere", process, 23, "프리미어 프로 - 기준.prproj *")
+    unknown_id = store.save_record(unknown, STAMP, STAMP, 2500)
+    other = ActiveWindow("Chrome", "chrome.exe", 24, title)
+    unrelated_id = store.save_record(other, STAMP, STAMP, 2500)
+    explicit_id = store.save_record(window, STAMP, STAMP, 2500)
+    manual_path = str(tmp_path / "수동 지정.txt")
+    assert store.fill_original_file(explicit_id, manual_path)
+    policy = PrivacyPolicy(blocked_applications={process.casefold()})
+    clock = SimpleNamespace(tick=0)
+    monkeypatch.setattr(window_detector, "get_active_window_handle", lambda: 8)
+    monkeypatch.setattr(window_detector, "get_process_id", lambda _: 23)
+    monkeypatch.setattr(window_detector, "get_process_name", lambda _: process)
+    monkeypatch.setattr(window_detector, "get_window_title", lambda _: title)
+    monkeypatch.setattr(window_detector, "is_gangsearch_window", lambda _: False)
+    tracker = ActivityTracker(detector=window_detector, clock=lambda: clock.tick, store=store)
+    expected = {"kind": "file", "value": str(project)}
+    with TestClient(create_app(activity_tracker=tracker, privacy_policy=policy,
+                               collection_interval=None)) as client:
+        check_primary(client, str(old_id), None)
+        assert store.get_record(old_id).original_file_path is None
+        assert client.put("/privacy/blocked-processes", headers=DESKTOP,
+                          json={"blocked_processes": []}).status_code == 200
+        check_primary(client, str(old_id), expected)
+        assert store.get_record(old_id).original_file_path == str(project)
+        check_primary(client, str(explicit_id), {"kind": "file", "value": manual_path})
+        check_primary(client, str(unknown_id), None)
+        check_primary(client, str(unrelated_id), None)
+        active = confirm_visit(client, clock)
+        check_primary(client, active, expected)
+    reopened = ActivityStore(store._db_path)
+    assert reopened.get_record(int(active)).original_file_path == str(project)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM 문서 창")
+@pytest.mark.parametrize("process", ["powerpnt.exe", "excel.exe", "winword.exe"])
+def test_office_basename_uses_only_foreground_document_window(process, tmp_path, monkeypatch):
+    """제목에 이름만 있는 문서는 실행 중인 Office 문서 창이 일치할 때만 원본을 얻는다."""
+    from win32com import client as com
+
+    from backend import window_detector
+    from backend.privacy import PrivacyPolicy
+
+    suffix = {"powerpnt.exe": ".pptx", "excel.exe": ".xlsx", "winword.exe": ".docx"}[process]
+    path = tmp_path / ("테스트 자료" + suffix)
+    path.touch()
+    document = SimpleNamespace(Path=str(tmp_path), FullName=str(path))
+    window = SimpleNamespace(Hwnd=9, ActiveSheet=SimpleNamespace(Parent=document),
+                             Presentation=document, Document=document)
+    title = path.name
+    monkeypatch.setattr(com, "GetActiveObject", lambda _: SimpleNamespace(ActiveWindow=window))
+    monkeypatch.setattr(window_detector, "get_active_window_handle", lambda: 9)
+    monkeypatch.setattr(window_detector, "get_window_title", lambda _: title)
+    assert window_detector.get_original_path(9, process, title, PrivacyPolicy()) == str(path)
+    window.Hwnd = 11
+    assert window_detector.get_original_path(9, process, title, PrivacyPolicy()) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="한글 COM 문서 창")
+def test_hwp_running_instance_checks_window_before_reading_document(tmp_path, monkeypatch):
+    """여러 한글 인스턴스 중 현재 창의 활성 문서만 얻고 나머지 창에는 문서를 요청하지 않는다."""
+    import pythoncom
+    from win32com import client as com
+
+    from backend import window_detector
+    from backend.privacy import PrivacyPolicy
+
+    path = tmp_path / "기획안.hwpx"
+    path.touch()
+    title = path.name + " - 한글"
+    doc = SimpleNamespace(Path=str(tmp_path), FullName=str(path))
+    active = SimpleNamespace(WindowHandle=9, XHwpDocuments=SimpleNamespace(Active_XHwpDocument=doc))
+    windows = [SimpleNamespace(WindowHandle=6), active]
+    monikers = [SimpleNamespace(GetDisplayName=lambda *_: "!HwpObject.110.1") for _ in windows]
+
+    def get_object(moniker):
+        window = windows[next(i for i, item in enumerate(monikers) if item is moniker)]
+        return SimpleNamespace(QueryInterface=lambda _: SimpleNamespace(
+            XHwpWindows=SimpleNamespace(Active_XHwpWindow=window)))
+
+    monkeypatch.setattr(pythoncom, "GetRunningObjectTable", lambda: SimpleNamespace(
+        EnumRunning=lambda: monikers, GetObject=get_object))
+    monkeypatch.setattr(com, "Dispatch", lambda instance: instance)
+    monkeypatch.setattr(window_detector, "get_active_window_handle", lambda: 9)
+    monkeypatch.setattr(window_detector, "get_window_title", lambda _: title)
+    assert window_detector.get_original_path(9, "Hwp.exe", title, PrivacyPolicy()) == str(path)
+    active.WindowHandle = 10
+    assert window_detector.get_original_path(9, "Hwp.exe", title, PrivacyPolicy()) is None
 
 
 def test_independent_old_sources_do_not_become_primary_by_title_or_time(tmp_path):

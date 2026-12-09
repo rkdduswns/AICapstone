@@ -346,7 +346,8 @@ class CompactSearchWindow(QWidget):
         self._notice = {
             "answer": "",
             "empty": "검색 결과가 없습니다.",
-            "insufficient": "답변을 만들 근거가 충분하지 않습니다.",
+            # 본문 없음·검색 불일치·모델의 인용 부족을 서버가 구분해 보낸다.
+            "insufficient": result.full_answer.strip() or "답변을 만들 근거가 충분하지 않습니다.",
             "error": "검색 응답을 받지 못했습니다. 다시 검색해 주세요.",
             "unavailable": "검색·답변 기능 준비 중입니다. 메뉴에서 최근 기록과 문서 가져오기를 이용해 주세요.",
         }[result.status]
@@ -744,6 +745,9 @@ class CompactSearchWindow(QWidget):
             size = QSize(440, min(248, self.layout().sizeHint().height()))
         elif empty_open:
             size = QSize(440, 168)
+        if self._notice and self._view in ("compact", "open"):
+            # 본문 수집 방법이나 모델 오류 안내가 줄바꿈되어도 마지막 줄까지 보이게 한다.
+            size.setHeight(max(size.height(), self.layout().heightForWidth(size.width())))
         self._fit_window(size)
 
     def resizeEvent(self, event: QResizeEvent) -> None:

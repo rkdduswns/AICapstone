@@ -64,11 +64,12 @@ def run_worker(port: int, db_path: Path | None, owner_pid: int, stop_event: str)
 
                 from backend.activity_store import ActivityStore
                 from backend.app import create_app
+                from backend.browser_auth import startup_browser_token
 
                 if stop_requested.is_set():
                     return 0
                 store = ActivityStore(db_path) if db_path is not None else None
-                app = create_app(activity_store=store)
+                app = create_app(activity_store=store, browser_token=startup_browser_token(db_path))
                 config = uvicorn.Config(
                     app, host="127.0.0.1", port=port, access_log=False, log_config=None,
                     use_colors=False, lifespan="on", loop="asyncio", timeout_graceful_shutdown=3,

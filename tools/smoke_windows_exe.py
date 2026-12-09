@@ -121,6 +121,10 @@ def main() -> None:
                 assert health["data"]["service"] == "contexttrace-backend"
                 assert health["data"]["version"]
                 checks["health_metadata"] = True
+                # 환경 변수를 설정하지 않은 일반 EXE도 확장에서 선택할 키 파일을 준비한다.
+                browser_key_file = work / "browser-token"
+                browser_key = browser_key_file.read_bytes()
+                assert len(browser_key.strip()) >= 64
                 assert request("/activity/current")["ok"] is True
                 assert request("/records/recent?limit=20")["ok"] is True
                 checks["activity_and_sqlite"] = True
@@ -164,6 +168,8 @@ def main() -> None:
                         assert time.monotonic() < deadline, "Backend EXE 재시작 시간 초과"
                         time.sleep(0.1)
                 assert request("/privacy")["data"]["settings"]["paused"] is True
+                assert browser_key_file.read_bytes() == browser_key
+                checks["extension_key_persistence"] = True
                 assert len(request("/documents")["data"]["documents"]) == 2
                 checks["privacy_restart_persistence"] = True
                 if args.github_clipboard:

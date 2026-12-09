@@ -49,3 +49,4 @@ class DocumentChunk:
     text: str
     source: SourceMetadata
     semantic_data_id: str | None = None
+    citation_title: str | None = None

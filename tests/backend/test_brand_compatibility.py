@@ -39,3 +39,20 @@ def test_default_db_reuses_existing_privacy_settings(tmp_path, monkeypatch):
     restored = ActivityStore()
     assert restored._db_path == legacy_path
     assert restored.load_privacy_settings() == settings
+
+
+def test_startup_reuses_the_extension_key_even_after_restart(tmp_path, monkeypatch):
+    """실행 파일과 확장 설정이 같은 로컬 키를 재사용하고 명시적인 비활성 설정을 보존한다."""
+    from backend.browser_auth import startup_browser_token
+
+    for name in ("GANGSEARCH_BROWSER_TOKEN", "CONTEXTTRACE_BROWSER_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    db = tmp_path / "activity.db"
+    first = startup_browser_token(db)
+    assert len(first) >= 64
+    assert (tmp_path / "browser-token").read_text(encoding="utf-8").strip() == first
+    assert startup_browser_token(db) == first
+    monkeypatch.setenv("CONTEXTTRACE_BROWSER_TOKEN", "existing-test-key")
+    assert startup_browser_token(db) == "existing-test-key"
+    monkeypatch.setenv("GANGSEARCH_BROWSER_TOKEN", "")
+    assert startup_browser_token(db) == ""

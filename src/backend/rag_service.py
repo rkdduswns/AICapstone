@@ -3,6 +3,7 @@
 
 import math
 import re
+from pathlib import PureWindowsPath
 from typing import Protocol
 
 from backend.activity_store import ActivityStore
@@ -17,6 +18,14 @@ from shared.rag import (
     RAGRequest,
     RAGResults,
 )
+
+
+class AnswerGenerationError(RuntimeError):
+    """검색된 근거를 전송한 뒤 모델 호출 또는 생성 결과 검증에 실패했다."""
+
+
+class MissingAnswerModel(AnswerGenerationError):
+    """로컬 모델 서버에 설정한 답변 모델이 설치되지 않았다."""
 
 
 class AnswerGenerator(Protocol):
@@ -140,7 +149,20 @@ class RAGService:
                 if self.privacy_policy.contains_sensitive_data(file_path):
                     file_path = None
 
-            full_text = self.store.get_search_chunk_text(chunk_id)
+            passage = self.store.get_answer_passage(chunk_id)
+            if passage is None:
+                continue
+            full_text, upload_name = passage
+            if source_kind == "document" and upload_name is not None:
+                # 관리 복사본의 무작위 이름 대신, 같은 문서 ID에서 확인한 단일 파일명만 인용한다.
+                name = PureWindowsPath(upload_name) if isinstance(upload_name, str) else None
+                if (name and name.name == upload_name and len(upload_name) <= 255
+                        and name.suffix.lower() == "." + hit["record"].document.file_type
+                        and not any(ord(c) < 32 or ord(c) == 127 or c in '<>:"|?*' for c in upload_name)
+                        and not self.privacy_policy.contains_sensitive_data(upload_name)):
+                    title = upload_name
+                else:
+                    title = "저장된 문서"
 
             if not isinstance(full_text, str) or not full_text.strip():
                 continue
@@ -239,6 +261,16 @@ class RAGService:
         if len(request.process_name) > 255:
             raise ValueError("process_name is too long")
 
+        # 수집한 주소나 경로만 있는 경우는 검색할 본문이 없으므로 모델을 로드하지 않는다.
+        if not self.store.has_indexed_body(self.embedding_service.model_name):
+            return RAGResults(
+                request=request,
+                answer=("답변 근거로 검색할 본문이 없어 Ollama를 호출하지 않았습니다. "
+                        "브라우저 확장에서 사이트 본문 저장을 켜거나 작업에 PDF·DOCX를 연결해 주세요."),
+                evidence=[],
+                insufficient_evidence=True,
+            )
+
         query_vector = self.embedding_service.embed_query(
             query,
             privacy_policy=self.privacy_policy,
@@ -264,52 +296,54 @@ class RAGService:
         if not evidence:
             return RAGResults(
                 request=request,
-                answer="관련된 충분한 근거를 찾지 못했습니다.",
+                answer="저장된 본문에서 이 질문에 맞는 근거를 찾지 못해 Ollama를 호출하지 않았습니다.",
                 evidence=[],
                 insufficient_evidence=True,
             )
 
-        generated = self.answer_generator.generate(
-            query,
-            evidence,
-        )
+        try:
+            generated = self.answer_generator.generate(query, evidence)
+        except AnswerGenerationError:
+            raise
+        except (RuntimeError, OSError) as exc:
+            raise AnswerGenerationError("Answer generation failed") from exc
 
         if not isinstance(generated, RAGAnswer):
-            raise TypeError("answer generator must return RAGAnswer")
+            raise AnswerGenerationError("answer generator must return RAGAnswer")
 
         if not isinstance(generated.text, str):
-            raise TypeError("generated answer text must be a string")
+            raise AnswerGenerationError("generated answer text must be a string")
 
         if not isinstance(generated.evidence_ids, list):
-            raise TypeError("evidence_ids must be a list")
+            raise AnswerGenerationError("evidence_ids must be a list")
 
         if any(
             not isinstance(item, str)
             for item in generated.evidence_ids
         ):
-            raise ValueError("evidence_ids must contain only strings")
+            raise AnswerGenerationError("evidence_ids must contain only strings")
 
         allowed_ids = {item.id for item in evidence}
         cited_ids = list(dict.fromkeys(generated.evidence_ids))
 
         # Reject references that do not belong to retrieved evidence.
         if any(item not in allowed_ids for item in cited_ids):
-            raise ValueError("answer contains an unknown evidence reference")
+            raise AnswerGenerationError("answer contains an unknown evidence reference")
 
         answer_text = generated.text.strip()
 
         if not answer_text:
-            raise ValueError("answer generator returned empty text")
+            raise AnswerGenerationError("answer generator returned empty text")
 
         # URLs belong in verified evidence metadata, not generated prose.
         if re.search(r"https?://", answer_text, re.IGNORECASE):
-            raise ValueError("generated answer must not contain URLs")
+            raise AnswerGenerationError("generated answer must not contain URLs")
 
         # A generated answer without evidence references is not trustworthy.
         if not cited_ids:
             return RAGResults(
                 request=request,
-                answer="검색된 근거만으로는 질문에 답하기 어렵습니다.",
+                answer="Ollama가 검색된 본문에서 답변에 인용할 근거를 찾지 못했습니다.",
                 evidence=[],
                 insufficient_evidence=True,
             )

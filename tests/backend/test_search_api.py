@@ -85,6 +85,7 @@ def test_search_keeps_separate_visits_and_unlinked_capture_of_same_page(tmp_path
     records = response.json()["data"]["records"]
     assert [row["id"] for row in records] == [str(second), f"web-{independent}", str(first)]
     assert all(row["browser"]["url"] == page[1] for row in records)
+    assert all(row["primary_material"] == {"kind": "web", "value": page[1]} for row in records)
 
 
 def test_search_finds_earlier_page_title_and_excludes_blocked_capture(tmp_path):

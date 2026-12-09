@@ -1,7 +1,9 @@
 import {capturePage, captureErrorMessage} from "./capture.mjs";
+import {automaticSiteAccess} from "./automatic.mjs";
 
 const port = document.getElementById("port");
 const token = document.getElementById("token");
+const keyFile = document.getElementById("key-file");
 const status = document.getElementById("status");
 const save = document.getElementById("save");
 const link = document.getElementById("link");
@@ -24,8 +26,29 @@ if (!updated) showAutomatic(last.automaticNotice);
 
 /** 로컬 확장 저장소만 사용하며 웹사이트나 동기화 저장소에 토큰을 전달하지 않는다. */
 const settings = await chrome.storage.local.get({port: 8765, token: ""});
+let paired = Boolean(settings.token.trim());
 port.value = settings.port;
 token.value = settings.token;
+// 파일 대화상자가 떠도 사라지지 않는 확장 설정 탭에서 키를 선택한다.
+const setup = new URLSearchParams(location.search).has("setup");
+document.getElementById("open-key").hidden = setup;
+document.getElementById("key-picker").hidden = !setup;
+keyFile.addEventListener("change", async () => {
+  const file = keyFile.files[0];
+  if (!file) return;
+  try {
+    if (file.size < 1 || file.size > 1024) throw new Error();
+    const value = (await file.text()).trim();
+    // 단일 bearer 토큰만 가져온다. 문서 본문·여러 줄·파일 이름은 표시하거나 기록하지 않는다.
+    if (value.length < 64 || !/^[A-Za-z0-9._~+/-]+=*$/.test(value)) throw new Error();
+    token.value = value;
+    status.textContent = "연결 키를 읽었습니다. 연결 설정 저장을 눌러 주세요.";
+  } catch {
+    status.textContent = "연결 키를 읽지 못했습니다. 강써치의 browser-token 파일을 선택해 주세요.";
+  } finally {
+    keyFile.value = "";
+  }
+});
 save.addEventListener("click", async () => {
   const value = Number(port.value);
   if (!Number.isInteger(value) || value < 1 || value > 65535 || !token.value.trim()) {
@@ -33,6 +56,8 @@ save.addEventListener("click", async () => {
     return;
   }
   await chrome.storage.local.set({port: value, token: token.value.trim()});
+  paired = true;
+  await renderSites();
   status.textContent = "연결 설정을 저장했습니다.";
 });
 async function connectPage(includeBody) {
@@ -54,41 +79,59 @@ async function connectPage(includeBody) {
 link.addEventListener("click", () => connectPage(false));
 capture.addEventListener("click", () => connectPage(true));
 
-// 사이트 권한은 사용자의 클릭에서만 요청하고 해제하면 이후 자동 연결도 중지한다.
+// URL만 연결하는 전역 권한과 본문을 읽는 사이트별 호스트 권한을 각각 사용자 클릭에서 요청한다.
+const allSites = document.getElementById("all-sites");
 const site = document.getElementById("site");
+const bodySite = document.getElementById("body-site");
 const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
-if (tab?.url && !tab.incognito && /^https?:\/\//i.test(tab.url)) {
-  const origin = new URL(tab.url).origin;
-  const url = new URL(origin);
-  const origins = [url.protocol + "//" + url.hostname + "/*"];
-  const bodySite = document.getElementById("body-site");
-  const readSites = () => chrome.storage.local.get({autoSites: [], bodySites: []});
-  async function render() {
-    const {autoSites, bodySites} = await readSites();
-    const enabled = autoSites.includes(origin) && await chrome.permissions.contains({origins});
-    site.textContent = enabled ? "이 사이트 자동 연결 끄기" : "이 사이트 자동 연결 켜기";
-    site.disabled = false;
-    bodySite.disabled = !enabled;
-    bodySite.textContent = enabled && bodySites.includes(origin)
-      ? "이 사이트 본문 자동 저장 끄기" : "이 사이트 본문 자동 저장 켜기";
-    return enabled;
+const url = tab?.url && !tab.incognito && /^https?:\/\//i.test(tab.url) ? new URL(tab.url) : null;
+const tabsPermission = {permissions: ["tabs"]};
+let access;
+async function renderSites() {
+  access = url ? await automaticSiteAccess(chrome, url)
+    : {allSites: await chrome.permissions.contains(tabsPermission)};
+  allSites.textContent = access.allSites ? "모든 사이트 URL 자동 연결 끄기" : "모든 사이트 URL 자동 연결 켜기";
+  allSites.disabled = !access.allSites && !paired;
+  site.textContent = !url ? "일반 웹페이지에서 사이트 설정 가능" :
+    access.enabled ? "이 사이트 자동 연결 끄기" : "이 사이트 자동 연결 켜기";
+  site.disabled = !url || (!paired && !access.enabled);
+  bodySite.disabled = !access.enabled;
+  bodySite.textContent = access.body ? "이 사이트 본문 자동 저장 끄기" : "이 사이트 본문 자동 저장 켜기";
+}
+await renderSites();
+if (!paired) status.textContent = "연결 키 파일을 선택하거나 토큰을 입력한 뒤 연결 설정을 저장해 주세요.";
+
+allSites.addEventListener("click", async () => {
+  if (access.allSites) {
+    await chrome.permissions.remove(tabsPermission);
+  } else if (!await chrome.permissions.request(tabsPermission)) {
+    status.textContent = "탭 권한을 허용하면 모든 사이트의 URL을 자동으로 연결할 수 있습니다.";
+    return;
   }
-  let enabled = await render();
+  await renderSites();
+  status.textContent = access.allSites ? "전경 탭의 URL 자동 연결을 켰습니다." : "모든 사이트 URL 자동 연결을 껐습니다.";
+});
+if (url) {
+  const {origin} = url;
+  const origins = [url.protocol + "//" + url.hostname + "/*"];
+  const readSites = () => chrome.storage.local.get({autoSites: [], bodySites: [], excludedSites: []});
   site.addEventListener("click", async () => {
-    if (!enabled && !await chrome.permissions.request({origins})) return;
-    const {autoSites, bodySites} = await readSites();
-    const others = autoSites.filter(value => value !== origin);
+    if (!access.enabled && !access.allSites && !await chrome.permissions.request({origins})) return;
+    const {autoSites, bodySites, excludedSites} = await readSites();
+    const otherSites = autoSites.filter(value => value !== origin);
+    const otherExclusions = excludedSites.filter(value => value !== origin);
     await chrome.storage.local.set({
-      autoSites: enabled ? others : [...others, origin],
+      autoSites: !access.enabled && !access.allSites ? [...otherSites, origin] : otherSites,
       bodySites: bodySites.filter(value => value !== origin),
+      excludedSites: access.enabled ? [...otherExclusions, origin] : otherExclusions,
     });
-    enabled = await render();
+    await renderSites();
   });
   bodySite.addEventListener("click", async () => {
-    const {autoSites, bodySites} = await readSites();
-    if (!autoSites.includes(origin)) return;
-    await chrome.storage.local.set({bodySites: bodySites.includes(origin)
-      ? bodySites.filter(value => value !== origin) : [...bodySites, origin]});
-    enabled = await render();
+    if (!access.body && !await chrome.permissions.request({origins})) return;
+    const {bodySites} = await readSites();
+    const others = bodySites.filter(value => value !== origin);
+    await chrome.storage.local.set({bodySites: access.body ? others : [...others, origin]});
+    await renderSites();
   });
 }

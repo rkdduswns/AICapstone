@@ -137,14 +137,27 @@ test("Edge 프로세스와 브라우저 종류를 함께 전달한다", async ()
   await capturePage(f.api, settings, f.fetcher, "edge");
   assert.equal(JSON.parse(f.calls[1].options.body).browser, "edge");
 });
-test("본문을 읽는 동안 탭이 바뀌면 출처를 저장하지 않는다", async () => {
+test("본문을 읽는 동안 탭이 바뀌어도 이미 연결한 원래 주소만 남긴다", async () => {
   const f = fixture();
   f.api.scripting.executeScript = async () => {
     f.setTab({id: 8, url: "https://example.test/b"});
     return [{result: {url: "https://example.test/a", title: "가상 페이지", text: "본문"}}];
   };
   await assert.rejects(capturePage(f.api, settings, f.fetcher), /이동/);
-  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls.map(call => new URL(call.url).pathname), ["/activity/current", "/browser/source"]);
+  assert.equal(JSON.parse(f.calls[1].options.body).url, "https://example.test/a");
+});
+
+test("차단된 URL은 DOM을 읽지 않고, 본문 접근 실패는 허용된 URL 연결을 취소하지 않는다", async () => {
+  const f = fixture();
+  const rejectSource = (url, options) => url.endsWith("/browser/source")
+    ? {ok: false, status: 403} : f.fetcher(url, options);
+  await assert.rejects(capturePage(f.api, settings, rejectSource), /개인정보 보호/);
+  assert.equal(f.state.scriptReads, 0);
+  f.api.scripting.executeScript = async () => { throw new Error("restricted document"); };
+  await assert.rejects(capturePage(f.api, settings, f.fetcher), /출처는 연결됐지만/);
+  assert.equal(f.calls.filter(call => call.url.endsWith("/browser/source")).length, 1);
+  assert.equal(f.calls.filter(call => call.url.endsWith("/browser/content")).length, 0);
 });
 test("로컬 파일과 내부 페이지는 네트워크 요청 전에 거부한다", async () => {
   const f = fixture(); f.setTab({id: 1, url: "file:///C:/private/report.pdf"});
@@ -193,6 +206,50 @@ test("활성 사이트에서 본문까지 별도 허용하면 같은 작업의 �
   await linkActiveSource(f.api, "chrome", f.fetcher);
   assert.equal(f.state.scriptReads, 1);
   assert.deepEqual(f.calls.map(c => new URL(c.url).pathname), ["/activity/current", "/browser/source", "/browser/content"]);
+});
+
+test("한 번 허용한 탭 권한으로 처음 방문한 사이트의 URL을 연결하고 본문은 별도로 검사한다", async () => {
+  const {linkActiveSource} = await import("../../src/browser/extension/automatic.mjs");
+  const f = fixture();
+  const origin = "https://example.test";
+  const tab = {id: 7, status: "loading", url: origin + "/new", title: "새 자료"};
+  const local = {...settings, bodySites: [], excludedSites: []};
+  let tabs = false, host = false;
+  f.setTab(tab);
+  f.api.windows = {getLastFocused: async () => ({id: 1, focused: true})};
+  f.api.storage = {local: {get: async () => local}};
+  f.api.permissions = {contains: async query => query.permissions ? tabs : host};
+  const link = () => linkActiveSource(f.api, "chrome", f.fetcher);
+  await link();
+  assert.equal(f.calls.length, 0);
+
+  tabs = true;
+  await link();
+  assert.deepEqual(f.calls.map(call => new URL(call.url).pathname), ["/activity/current", "/browser/source"]);
+  assert.equal(JSON.parse(f.calls[1].options.body).url, tab.url);
+  assert.equal(JSON.parse(f.calls[1].options.body).record_id, "12");
+  assert.equal(f.state.scriptReads, 0);
+  local.bodySites = [origin];
+  f.setTab({...tab, status: "complete"});
+  await link();
+  assert.equal(f.state.scriptReads, 0);  // 본문에 동의했던 사이트여도 호스트 권한이 회수되면 URL만 처리한다.
+  host = true;
+  await link();
+  assert.equal(f.state.scriptReads, 1);
+  assert.equal(new URL(f.calls.at(-1).url).pathname, "/browser/content");
+
+  const existing = f.calls.length;
+  local.excludedSites = [origin];
+  await link();
+  local.excludedSites = [];
+  f.setTab({...tab, incognito: true});
+  await link();
+  f.setTab({...tab, url: "file:///example.pdf"});
+  await link();
+  tabs = false;
+  f.setTab(tab);
+  await link();
+  assert.equal(f.calls.length, existing);
 });
 
 test("작업 ID 대기 중에는 DOM을 읽지 않고 같은 방문이 확정된 뒤 한 번만 저장한다", async t => {

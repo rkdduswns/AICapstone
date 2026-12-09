@@ -45,7 +45,12 @@ from backend.indexing_runtime import index_collected_source, prepare_search_inde
 from backend.ollama_answer_generator import OllamaAnswerGenerator
 from backend.privacy import PrivacyPolicy
 from backend.privacy_settings import StoredPrivacySettings
-from backend.rag_service import AnswerGenerator, RAGService
+from backend.rag_service import (
+    AnswerGenerationError,
+    AnswerGenerator,
+    MissingAnswerModel,
+    RAGService,
+)
 from shared.activity import (
     ACTIVITY_HISTORY_PATH,
     ACTIVITY_PATH,
@@ -63,8 +68,10 @@ from shared.protocol import (
     HealthStatus,
 )
 from shared.rag import (
+    AI_STATUS_PATH,
     MAX_RAG_EVIDENCE_COUNT,
     MAX_RAG_QUERY_LENGTH,
+    AIModelStatus,
     RAGRequest,
     RAGResponse,
 )
@@ -235,6 +242,14 @@ def create_app(
         policy.blocked_applications = set(settings.blocked_processes) | application_blocks
         policy.blocked_urls = list(settings.blocked_urls)
         app.state.clipboard_enabled = settings.clipboard_enabled
+        if os.name == "nt" and not settings.paused and (restoring or policy_changed):
+            # 이전 버전이 경로를 별도 저장하지 않은 작업도 설정 복원 후 첫 조회부터 연결한다.
+            from backend.window_detector import recorded_original_path
+
+            try:
+                tracker.store.restore_recorded_files(policy, recorded_original_path)
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("Stored original path recovery unavailable (%s)", type(exc).__name__)
 
     def ensure_settings() -> None:
         """생성 시 DB를 열지 않고 최초 수집·요청 전에 저장된 보호 선택을 복원한다."""
@@ -515,7 +530,7 @@ def create_app(
         if path is None and os.name == "nt" and not policy.contains_sensitive_data(record.window_title):
             from backend.window_detector import recorded_original_path
 
-            path = recorded_original_path(record, policy)
+            path = recorded_original_path(record.process_name, record.window_title, policy)
             if path and store.fill_original_file(record_id, path) and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
                 task = schedule_document(record_id, path)
                 if task:
@@ -526,6 +541,14 @@ def create_app(
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         return get_health()
+
+    @app.get(AI_STATUS_PATH)
+    def ai_model_status():
+        """사용자가 확인할 때만 설정된 Ollama의 설치 목록을 조회한다."""
+        generator = app.state.answer_generator
+        status = (generator.check_status() if isinstance(generator, OllamaAnswerGenerator)
+                  else AIModelStatus("unknown", None))
+        return {"ok": True, "data": asdict(status), "error": None}
 
     @app.get(ACTIVITY_PATH)
     async def current_activity():
@@ -1003,6 +1026,10 @@ def create_app(
             prepare_search_index(store, app.state.embedding_service, policy)
             result = rag_service.answer(rag_request)
 
+        except MissingAnswerModel:
+            return error_response(424, "OLLAMA_MODEL_UNAVAILABLE", "설정된 Ollama 답변 모델을 찾지 못했습니다.")
+        except AnswerGenerationError:
+            return error_response(502, "OLLAMA_GENERATION_FAILED", "Ollama에서 유효한 답변을 받지 못했습니다.")
         except ValueError as exc:
             raise HTTPException(
                 status_code=422,

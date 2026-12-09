@@ -7,6 +7,7 @@ from shared.protocol import API_VERSION, SERVICE_NAME
 from shared.search_data import SourceMetadata
 
 RAG_PATH = "/records/answer"
+AI_STATUS_PATH = "/ai/status"
 
 MAX_RAG_QUERY_LENGTH = 500
 MAX_RAG_EVIDENCE_COUNT = 5
@@ -14,6 +15,16 @@ MAX_RAG_EVIDENCE_TEXT_LENGTH = 4000
 MIN_RAG_EVIDENCE_SIMILARITY = 0.35
 
 RAGSourceKind = Literal["web", "document"]
+
+
+@dataclass(frozen=True)
+class AIModelStatus:
+    """설정한 로컬 답변 모델의 설치 여부와 확인 결과만 전달한다."""
+
+    status: Literal["ready", "missing", "unreachable", "unknown"]
+    model: str | None
+    service: str = SERVICE_NAME
+    api_version: int = API_VERSION
 
 
 @dataclass(frozen=True)

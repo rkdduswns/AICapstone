@@ -60,6 +60,36 @@ def make_mock_response(content: bytes) -> Mock:
     return response
 
 
+@pytest.mark.parametrize(("configured", "installed", "expected"), [
+    ("qwen2.5:3b", ["qwen2.5:3b"], "ready"),
+    ("qwen2.5", ["qwen2.5:latest"], "ready"),
+    ("qwen2.5:latest", ["qwen2.5"], "ready"),
+    ("qwen2.5:3b", ["qwen2.5:7b"], "missing"),
+    ("qwen2.5:3b", [], "missing"),
+])
+def test_model_check_only_reads_configured_local_tags(configured, installed, expected):
+    """사용자의 질문과 DB 내용을 보내지 않고 현재 서버의 정확한 모델 태그만 확인한다."""
+    generator = OllamaAnswerGenerator(base_url="http://127.0.0.1:17771", model=configured)
+    tags = {"models": [{"name": item} for item in installed]}
+    with patch("backend.ollama_answer_generator.urlopen",
+               return_value=make_mock_response(json.dumps(tags).encode())) as opened:
+        status = generator.check_status()
+    assert (status.status, status.model) == (expected, configured)
+    request = opened.call_args.args[0]
+    assert (request.full_url, request.method, request.data) == ("http://127.0.0.1:17771/api/tags", "GET", None)
+    assert opened.call_args.kwargs["timeout"] <= 2
+    opened.assert_called_once()
+
+
+def test_model_check_distinguishes_unreachable_and_unknown_responses():
+    """연결할 수 없는 서버와 설치 목록 형식을 확인할 수 없는 서버를 구분한다."""
+    generator = OllamaAnswerGenerator()
+    with patch("backend.ollama_answer_generator.urlopen", side_effect=URLError("connection refused")):
+        assert generator.check_status().status == "unreachable"
+    with patch("backend.ollama_answer_generator.urlopen", return_value=make_mock_response(b"{}")):
+        assert generator.check_status().status == "unknown"
+
+
 def test_default_configuration() -> None:
     """The generator uses the configured local defaults."""
     generator = OllamaAnswerGenerator()
