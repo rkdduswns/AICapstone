@@ -309,8 +309,9 @@ test("서버가 같은 제목의 URL 전환으로 시작한 방문만 다시 연
         posts.push(JSON.parse(options.body).record_id);
         if (!split) {
           split = true;
-          return {ok: false, status: 409, headers: {get: () => "split"},
-            json: async () => ({detail: "Browser visit is pending"})};
+          return {ok: false, status: 409,
+            headers: new Headers({"X-ContextTrace-Visit-Start": "split", "Retry-After": "2"}),
+            json: async () => ({ok: false, data: null, error: {code: "HTTP_ERROR", message: "요청을 처리할 수 없습니다."}})};
         }
       }
       if (url.endsWith("/activity/current") && split) {

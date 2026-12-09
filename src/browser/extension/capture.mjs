@@ -74,10 +74,9 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
       ...(payload ? {body: JSON.stringify(payload)} : {}),
     });
     if (!response.ok) {
-      // URL 이동으로 서버가 방금 시작한 작업만 다시 확인한다. 일반 충돌은 재시도하지 않는다.
+      // 새 방문을 시작한 409에만 시작 시각 헤더가 있다. 오류 본문은 다른 충돌과 같은 형식이다.
       const startedAt = response.headers?.get("X-ContextTrace-Visit-Start");
-      if (path === "/browser/source" && response.status === 409 && startedAt
-          && (await response.json()).detail === "Browser visit is pending") {
+      if (path === "/browser/source" && response.status === 409 && startedAt) {
         throw new PendingVisit(startedAt);
       }
       throw new CaptureError(({

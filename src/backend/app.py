@@ -1564,6 +1564,10 @@ def create_app(
         request: Request,
         exc: HTTPException,
     ) -> JSONResponse:
+        # 새 방문의 시작 시각을 서버가 확인한 충돌만 같은 탭에서 재시도할 수 있다.
+        if (request.url.path == BROWSER_SOURCE_PATH and exc.status_code == 409 and exc.headers
+                and exc.headers.get("X-ContextTrace-Visit-Start") and exc.headers.get("Retry-After")):
+            return error_response(409, "BROWSER_VISIT_PENDING", "새 브라우저 작업을 확인 중입니다.", exc.headers)
         code, message = {
             404: ("NOT_FOUND", "요청한 경로를 찾을 수 없습니다."),
             405: ("METHOD_NOT_ALLOWED", "지원하지 않는 요청 방식입니다."),

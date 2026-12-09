@@ -114,6 +114,8 @@ def test_url_change_with_same_title_keeps_distinct_history(runtime):
         "browser": "chrome", "record_id": old_id, "url": "https://example.test/b", "page_title": "가상 페이지",
     })
     assert pending.status_code == 409 and pending.headers["Access-Control-Allow-Origin"] == origin
+    assert pending.json()["error"]["code"] == "BROWSER_VISIT_PENDING"
+    assert pending.json()["ok"] is False and pending.json()["data"] is None
     exposed = {item.strip().lower() for item in pending.headers["Access-Control-Expose-Headers"].split(",")}
     assert {"retry-after", "x-contexttrace-visit-start"} <= exposed
     assert pending.headers["Retry-After"] == "2"
@@ -145,7 +147,10 @@ def test_stale_or_wrong_browser_link_is_rejected(runtime, change):
         client.put("/privacy/paused", json={"paused": True}, headers=DESKTOP)
     else:
         rid = "99999"
-    assert source(client, rid).status_code in (403, 409)
+    denied = source(client, rid)
+    assert denied.status_code in (403, 409)
+    assert denied.json()["error"]["code"] != "BROWSER_VISIT_PENDING"
+    assert "X-ContextTrace-Visit-Start" not in denied.headers and "Retry-After" not in denied.headers
     assert store.get_recent_browser_source_records() == []
 
 

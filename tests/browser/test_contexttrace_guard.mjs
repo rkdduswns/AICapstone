@@ -32,8 +32,8 @@ function fixture() {
       if (url.endsWith("/browser/source") && state.splitStart) {
         const start = state.splitStart;
         state.splitStart = null;
-        return {ok: false, status: 409, headers: {get: () => start},
-          json: async () => ({detail: "Browser visit is pending"})};
+        return {ok: false, status: 409, headers: new Headers({"X-ContextTrace-Visit-Start": start, "Retry-After": "2"}),
+          json: async () => ({ok: false, data: null, error: {code: "HTTP_ERROR", message: "요청을 처리할 수 없습니다."}})};
       }
       state.afterWrite();
       data = url.endsWith("/browser/source") ? state.sourceReply : {id: 6};

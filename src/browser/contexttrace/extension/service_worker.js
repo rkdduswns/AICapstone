@@ -38,8 +38,9 @@ async function apiPost(path, payload, token) {
     signal: AbortSignal.timeout(10000)
   });
   if (path === "/browser/source" && response.status === 409) {
+    // 서버가 새 방문을 시작한 경우에만 이 헤더가 있다. 재시도 전에 실제 방문 시작 시각을 다시 대조한다.
     const startedAt = response.headers?.get("X-ContextTrace-Visit-Start");
-    if (startedAt && (await response.json()).detail === "Browser visit is pending") return {pendingVisit: startedAt};
+    if (startedAt) return {pendingVisit: startedAt};
   }
   if (!response.ok) throw new Error(`ContextTrace API returned ${response.status}`);
   return response.json();

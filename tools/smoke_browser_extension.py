@@ -5,6 +5,7 @@ import shutil
 import socket
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ def verify_saved_pages(client, url_only_id, body_id):
     assert client.get("/records/web-content", params=wrong_source).status_code == 404
 
 
-def wait_for_record(client, page, worker, url):
+def wait_for_record(client, page, worker, url, responses):
     """주소 정제, 현재 작업 ID, 실제 창 제목, 첫 자료가 일치하는 순간을 확인한다."""
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -57,7 +58,11 @@ def wait_for_record(client, page, worker, url):
                 return record["id"]
         page.wait_for_timeout(100)
     notice = worker.evaluate("chrome.storage.session.get('automaticNotice')")
-    raise AssertionError(f"시험 URL이 현재 작업에 저장되지 않았습니다. {notice}")
+    current = client.get("/activity/current").raise_for_status().json()["data"]
+    window = current.get("window") or {}
+    raise AssertionError(f"시험 URL이 현재 작업에 저장되지 않았습니다. {notice}, "
+                         f"record={current['record_id']}, fixture_front={TITLE in window.get('window_title', '')}, "
+                         f"responses={list(responses)}")
 
 
 def verify_extension(work: Path, port: int, key_file: Path, extension_source: Path, *, headless=False):
@@ -79,6 +84,16 @@ def verify_extension(work: Path, port: int, key_file: Path, extension_source: Pa
             args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}"],
         )
         try:
+            # 합성 시험 서버의 경로·응답 코드와 재시도 헤더 유무만 보관한다.
+            responses = deque(maxlen=12)
+            paths = {f"http://127.0.0.1:{port}/browser/{name}": name for name in ("connection", "source", "content")}
+
+            def observe(response):
+                if name := paths.get(response.url):
+                    pending = bool(response.headers.get("x-contexttrace-visit-start"))
+                    responses.append((name, response.status, pending))
+
+            context.on("response", observe)
             worker = (context.service_workers or [context.wait_for_event("serviceworker")])[0]
             settings_url = worker.url.rsplit("/", 1)[0] + "/popup.html?setup"
             deadline = time.monotonic() + 15
@@ -97,7 +112,7 @@ def verify_extension(work: Path, port: int, key_file: Path, extension_source: Pa
             with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
                 page.bring_to_front()
                 page.goto(URL_ONLY + "?tracking=synthetic")
-                url_only_id = wait_for_record(client, page, worker, URL_ONLY)
+                url_only_id = wait_for_record(client, page, worker, URL_ONLY, responses)
 
                 page.goto(BODY_ORIGIN + "/preferences")
                 # 실제 팝업과 같이 현재 탭이 시험 사이트인 상태로 설정 UI를 연다.
@@ -110,7 +125,7 @@ def verify_extension(work: Path, port: int, key_file: Path, extension_source: Pa
                 popup.close()
                 page.bring_to_front()
                 page.goto(BODY_URL + "?tracking=synthetic")
-                body_id = wait_for_record(client, page, worker, BODY_URL)
+                body_id = wait_for_record(client, page, worker, BODY_URL, responses)
                 # 주소가 먼저 저장된 후에야 본문을 렌더링하는 웹 앱을 재현한다.
                 page.wait_for_timeout(350)
                 page.locator("article").evaluate("(node, value) => { node.textContent = value; }", BODY)
@@ -120,6 +135,9 @@ def verify_extension(work: Path, port: int, key_file: Path, extension_source: Pa
                     if any(source["has_content"] for source in data["web_pages"]):
                         break
                     page.wait_for_timeout(100)
+                else:
+                    notice = worker.evaluate("chrome.storage.session.get('automaticNotice')")
+                    raise AssertionError(f"Rendered body was not saved for record {body_id}: {notice}, {list(responses)}")
                 verify_saved_pages(client, url_only_id, body_id)
                 return url_only_id, body_id
         finally:
