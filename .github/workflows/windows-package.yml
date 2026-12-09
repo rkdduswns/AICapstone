@@ -33,7 +33,11 @@ jobs:
               git cat-file -e "$($env:PREVIOUS_HEAD)^{commit}" 2>$null
               if ($LASTEXITCODE -eq 0) { $base = $env:PREVIOUS_HEAD }
             }
-            $paths = git diff --name-only $base HEAD -- src/desktop src/client/__main__.py src/client/onboarding.py tools/setup_ollama_windows.ps1 tools/build_windows.py tools/windows_installer.iss tools/verify_ollama_startup.ps1 tools/verify_packaged_answer.py .github/workflows/windows-package.yml
+            $setupPaths = @('src/desktop', 'src/client/__main__.py', 'src/client/onboarding.py',
+              'tools/setup_ollama_windows.ps1', 'tools/build_windows.py', 'tools/windows_installer.iss',
+              'tools/verify_windows_installer.py', 'tools/verify_ollama_startup.ps1',
+              'tools/verify_packaged_answer.py', '.github/workflows/windows-package.yml')
+            $paths = git diff --name-only $base HEAD -- @setupPaths
             if ($LASTEXITCODE -ne 0) { throw 'Could not compare startup paths' }
             $verify = [bool]$paths
           }

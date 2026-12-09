@@ -63,29 +63,51 @@ def verify_setup_window(install, profile, shortcut, expected_args):
     assert Path(tree.exe()).samefile(install / "강써치-Client.exe"), "Shell launched the wrong installed file"
     assert tree.cmdline()[1:] == expected_args, f"Installed shortcut arguments differ from {expected_args}"
     assert Path(tree.cwd()).samefile(install), "Shell launched from the wrong working directory"
+    title = "강써치 통합 설정"
+    captions = {title, *(f"{title} {dash} 강써치" for dash in ("-", "–", "—"))}
+    database = profile / ".contexttrace/activity.db"
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=1) as api:
         try:
             deadline = time.monotonic() + 95
             while time.monotonic() < deadline:
                 assert tree.is_running(), "Installed Client exited before its setup was ready"
-                window = win32gui.FindWindow(None, "강써치 통합 설정")
-                if window and win32gui.IsWindowVisible(window):
-                    pid = win32process.GetWindowThreadProcessId(window)[1]
-                    if pid in {p.pid for p in [tree, *tree.children(recursive=True)]}:
-                        try:
-                            response = api.get("/privacy")
-                        except httpx.RequestError:
-                            pass
-                        else:
-                            assert response.raise_for_status().json()["data"]["settings"]["paused"] is True
-                            assert api.get("/records/recent").raise_for_status().json()["data"]["records"] == []
-                            assert (profile / ".contexttrace/activity.db").is_file()
-                            print(f"Actual Start menu shortcut opened the installed wizard with {expected_args}, "
-                                  "a paused, empty database, and the expected working directory.")
-                            break
+                processes = {}
+                for process in [tree, *tree.children(recursive=True)]:
+                    try:
+                        processes[process.pid] = process.name()
+                    except psutil.NoSuchProcess:
+                        continue
+                visible = []
+
+                def inspect_window(hwnd, _):
+                    try:
+                        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                        if pid in processes and win32gui.IsWindowVisible(hwnd):
+                            caption = win32gui.GetWindowText(hwnd)
+                            visible.append(caption[:80] if caption.startswith("강써치") else "<other owned window>")
+                    except pywintypes.error:
+                        pass
+
+                win32gui.EnumWindows(inspect_window, None)
+                status, paused, count = None, None, None
+                try:
+                    response = api.get("/privacy")
+                except httpx.RequestError:
+                    pass
+                else:
+                    status = response.status_code
+                    paused = response.raise_for_status().json()["data"]["settings"]["paused"]
+                    count = len(api.get("/records/recent").raise_for_status().json()["data"]["records"])
+                    assert paused is True and count == 0, "Fresh installed app collected before consent"
+                if any(caption in captions for caption in visible) and paused and database.is_file():
+                    print(f"Actual Start menu shortcut opened the installed wizard with {expected_args}, "
+                          "a paused, empty database, and the expected working directory.")
+                    break
                 time.sleep(0.2)
             else:
-                raise AssertionError("Installed Client did not show its setup window and isolated backend")
+                raise AssertionError(f"Installed wizard readiness: windows={visible}, "
+                                     f"processes={sorted(set(processes.values()))}, HTTP={status}, "
+                                     f"paused={paused}, records={count}, isolated_db={database.is_file()}")
         finally:
             # 종료는 시험 Client의 자식만 대상으로 한다. 먼저 소유 Backend의 정상 종료 이벤트를 보낸다.
             owned = tree.children(recursive=True) if tree.is_running() else []
