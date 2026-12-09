@@ -52,7 +52,8 @@ def desktop(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("initial", ["missing", "unreachable"])
-def test_prepares_once_and_rechecks_after_reconnect(desktop, initial):
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_prepares_once_and_rechecks_after_reconnect(desktop, initial, exit_code):
     """새 설치·모델만 빠진 경우 모두 한 번 실행하고 실제 준비 확인 뒤 다운로드를 멈춘다."""
     supervisor, setup, probes, starts, child, respond = desktop
     supervisor._connection_changed(True)
@@ -68,15 +69,19 @@ def test_prepares_once_and_rechecks_after_reconnect(desktop, initial):
     assert not any(key.upper() == "PSMODULEPATH" for key in options["env"])
     assert "AI 준비 중" in setup.window.search.connection_button.text()
     supervisor._connection_changed(False)
-    child.returncode = 0
+    child.returncode = exit_code
     setup._poll_helper()
     assert len(probes) == 1
+    assert "Backend 연결 확인" in setup.view.model_status.text()
+    if exit_code:
+        assert f"종료 코드 {exit_code}" in setup.view.model_status.text()
     supervisor._connection_changed(True)
     assert len(probes) == 2
     respond("ready")
     supervisor._connection_changed(True)
     assert len(probes) == 2 and len(starts) == 1
     assert "사용 가능" in setup.view.model_status.text() and setup.view.model_button.isEnabled()
+    assert setup.view.model_button.text() == "AI 모델 확인" and "종료 코드" not in setup.view.model_status.text()
 
 
 def test_ready_server_and_failed_setup_retry(desktop):
@@ -89,16 +94,36 @@ def test_ready_server_and_failed_setup_retry(desktop):
     respond("missing")
     child.returncode = 1
     setup._poll_helper()
-    assert "실패" in setup.view.model_status.text() and setup.view.model_button.text() == "AI 준비 재시도"
+    assert setup.phase == "verifying" and not setup.view.model_button.isEnabled()
+    respond("missing")
+    assert "종료 코드 1" in setup.view.model_status.text() and setup.view.model_button.text() == "AI 준비 재시도"
     supervisor._connection_changed(True)
-    assert len(starts) == 1 and len(probes) == 2
+    assert len(starts) == 1 and len(probes) == 3
     setup.view.model_button.click()
     respond("missing")
     assert len(starts) == 2
     child.returncode = 0
     setup._poll_helper()
     respond("missing")
-    assert len(starts) == 2 and "확인할 수 없습니다" in setup.view.model_status.text()
+    assert len(starts) == 2 and "미설치" in setup.view.model_status.text()
+
+
+def test_reconnection_after_failed_verification_recovers_without_another_setup(desktop):
+    """실패를 이미 안내했어도 다시 연결하면 최신 가용 상태만 확인하고 도구를 반복 실행하지 않는다."""
+    supervisor, setup, probes, starts, child, respond = desktop
+    supervisor._connection_changed(True)
+    respond("missing")
+    child.returncode = 1
+    setup._poll_helper()
+    setup.view.model_client._failed("timeout", 0)
+    assert "시간이 초과" in setup.view.model_status.text() and "종료 코드 1" in setup.view.model_status.text()
+    supervisor._connection_changed(False)
+    supervisor._connection_changed(True)
+    supervisor._connection_changed(True)
+    assert len(probes) == 3 and len(starts) == 1
+    respond("ready")
+    assert "사용 가능" in setup.view.model_status.text() and "종료 코드" not in setup.view.model_status.text()
+    assert setup.window.search.connection_button.text() == "연결됨"
 
 
 @pytest.mark.parametrize("model,endpoint", [
@@ -136,32 +161,39 @@ def test_unavailable_status_api_preserves_backend_connection(desktop):
     assert "최신 강써치" in setup.view.model_status.text()
 
 
-def test_failed_helper_keeps_bounded_diagnostics_and_replaces_previous_log(desktop, tmp_path, monkeypatch):
-    """실제 자식에게 전달될 출력 파일에 쓴 마지막 오류를 남기고 새 시도마다 파일을 비운다."""
+def test_successful_retry_preserves_bounded_failed_log(desktop, tmp_path, monkeypatch):
+    """실패한 준비 도구의 마지막 출력은 재시도 후 실제 모델을 쓸 수 있게 돼도 보관한다."""
     supervisor, setup, _, _, child, respond = desktop
     path = tmp_path / ".contexttrace" / "ollama-setup.log"
     content = b"A" * (ollama_setup._MAX_SETUP_LOG_BYTES + 200) + b"setup failed"
     outputs = []
 
-    def failing_process(command, **options):
+    def run_process(command, **options):
         log = options["stdout"]
         assert log.name == str(path) and log.tell() == 0
         assert options["stderr"] == ollama_setup.subprocess.STDOUT
-        log.write(content)
+        log.write(b"setup recovered" if outputs else content)
         outputs.append(log)
         return child
 
-    monkeypatch.setattr(ollama_setup.subprocess, "Popen", failing_process)
+    monkeypatch.setattr(ollama_setup.subprocess, "Popen", run_process)
     supervisor._connection_changed(True)
     respond("missing")
     assert outputs[0].closed
     child.returncode = 7
     setup._poll_helper()
+    respond("missing")
     assert path.read_bytes() == content[-ollama_setup._MAX_SETUP_LOG_BYTES:]
     assert str(path) in setup.view.model_status.text() and "종료 코드 7" in setup.view.model_status.text()
     setup.view.model_button.click()
     respond("missing")
-    assert len(outputs) == 2 and path.read_bytes() == content
+    # 도구의 종료 코드가 다시 비정상이어도 Backend에서 준비 완료를 확인하면 사용 가능하다.
+    setup._poll_helper()
+    respond("ready")
+    assert len(outputs) == 2 and path.read_bytes() == b"setup recovered"
+    assert path.with_name("ollama-setup.previous.log").read_bytes() == content[-ollama_setup._MAX_SETUP_LOG_BYTES:]
+    assert "사용 가능" in setup.view.model_status.text() and "종료 코드" not in setup.view.model_status.text()
+    assert setup.view.model_button.text() == "AI 모델 확인"
 
 
 def test_diagnostics_permission_failure_does_not_block_setup(desktop, tmp_path):
@@ -173,4 +205,5 @@ def test_diagnostics_permission_failure_does_not_block_setup(desktop, tmp_path):
     assert starts[0][1]["stdout"] == ollama_setup.subprocess.DEVNULL
     child.returncode = 1
     setup._poll_helper()
+    respond("unreachable")
     assert "종료 코드 1" in setup.view.model_status.text() and "설치 로그" not in setup.view.model_status.text()

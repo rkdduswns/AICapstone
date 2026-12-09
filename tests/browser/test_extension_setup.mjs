@@ -11,6 +11,15 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
   const values = {};
   const grants = new Set();
   const requested = [];
+  const requests = [];
+  let verifyStatus = 200;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    requests.push({url, options});
+    const verify = url.endsWith("/browser/connection");
+    return {ok: !verify || verifyStatus === 200, status: verify ? verifyStatus : 200,
+      json: async () => ({ok: true, error: null,
+        data: {service: "contexttrace-backend", api_version: 1, ...(verify && {connected: true})}})};
+  });
   const permissions = query => query.permissions || query.origins;
   globalThis.document = {getElementById: field};
   globalThis.location = {search: "?setup"};
@@ -44,13 +53,27 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
   assert.ok(!field("status").textContent.includes("hidden secret"));
 
   const key = "example_".repeat(8);
+  field("port").value = "18765";
   picker.files = [new Blob([key + "\n"])];
   await picker.change();
   assert.equal(field("token").value, key);
-  assert.equal(values.token, undefined);
-  field("port").value = "18765";
-  await field("save").click();
   assert.deepEqual(values, {port: 18765, token: key});
+  assert.deepEqual(requests.map(r => r.url), ["http://127.0.0.1:18765/health", "http://127.0.0.1:18765/browser/connection"]);
+  assert.equal(requests[0].options.headers, undefined);
+  assert.equal(requests[1].options.headers.Authorization, "Bearer " + key);
+  assert.equal(field("status").textContent, "Backend 연결을 확인하고 설정을 저장했습니다.");
+  verifyStatus = 401;
+  field("token").value = "other";
+  await field("save").click();
+  assert.ok(field("status").textContent.includes("일치하지 않습니다"));
+  assert.equal(values.token, key);
+  verifyStatus = 503;
+  await field("save").click();
+  assert.equal(values.token, key);
+  verifyStatus = 404;
+  field("token").value = key;
+  await field("save").click();
+  assert.ok(field("status").textContent.includes("최신 Backend"));
   assert.equal(field("all-sites").disabled, false);
   await field("all-sites").click();
   assert.deepEqual(requested, [{permissions: ["tabs"]}]);
@@ -65,4 +88,12 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
   await field("all-sites").click();
   assert.ok(!grants.has("tabs"));
   assert.equal(field("site").textContent, "이 사이트 자동 연결 켜기");
+  assert.equal(field("body-site").textContent, "이 사이트 URL·본문 자동 연결 켜기");
+  await field("body-site").click();
+  assert.deepEqual(values.autoSites, ["https://example.test"]);
+  assert.deepEqual(values.bodySites, ["https://example.test"]);
+  assert.equal(field("site").textContent, "이 사이트 자동 연결 끄기");
+  await field("body-site").click();
+  assert.deepEqual(values.bodySites, []);
+  assert.deepEqual(values.autoSites, ["https://example.test"]);
 });

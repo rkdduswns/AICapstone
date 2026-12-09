@@ -62,6 +62,7 @@ class HistoryWidget(QWidget):
         self.material_client.failed.connect(self._materials_failed)
         self.material_record_id = None
         self.material_urls = ()
+        self.displayed_materials = None
         self.options = QPushButton("출처 연결 옵션")
         self.sources = SourceOptions(self.options)
         self.file_button = self.sources.file
@@ -77,6 +78,7 @@ class HistoryWidget(QWidget):
         self.activities = QListWidget()
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.materials = MaterialLinks()
+        self.materials.body_requested.connect(self._open_web_source)
         self.activities.itemDoubleClicked.connect(self._open_details)
         self.activities.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
         self.activities.currentRowChanged.connect(self._show_materials)
@@ -291,6 +293,13 @@ class HistoryWidget(QWidget):
         dialog.materials_changed.connect(self.refresh)
         dialog.setProperty("timelineRow", item.data(Qt.ItemDataRole.UserRole + 2))
         dialog.open()
+        return dialog
+
+    def _open_web_source(self, record_id, source_id, page):
+        """목록 아래에서 누른 본문을 같은 기록의 상세 창으로 연다."""
+        item = self.activities.currentItem()
+        if self.connected and item and str(item.data(Qt.ItemDataRole.UserRole)) == record_id:
+            self._open_details(item).show_web_source(record_id, source_id, page)
 
     def refresh_materials(self):
         """차단 규칙 변경 직후 옛 대표 URL을 지운 뒤 목록과 현재 작업의 자료를 다시 읽는다."""
@@ -305,7 +314,7 @@ class HistoryWidget(QWidget):
             self.refresh()
 
     def _show_materials(self, index, *, retry_original=True):
-        """선택이 바뀌면 옛 요청을 취소하고 원본을 첫 줄에 먼저 표시한다."""
+        """다른 작업에는 원본부터 표시하고, 같은 작업 갱신 중에는 이미 보이는 본문 링크를 유지한다."""
         self.material_client.close()
         self.material_record_id = None
         self.material_urls = ()
@@ -316,8 +325,9 @@ class HistoryWidget(QWidget):
         self.delete_button.setEnabled(enabled)
         self.selection_label.setText(f"선택한 작업 #{item.data(Qt.ItemDataRole.UserRole)}"
                                      if enabled else "선택한 작업 없음")
-        self.materials.clear()
         if not enabled:
+            self.displayed_materials = None
+            self.materials.clear()
             self.original.selected()
             return
         record_id = item.data(Qt.ItemDataRole.UserRole)
@@ -326,14 +336,19 @@ class HistoryWidget(QWidget):
             self.original.selected(record_id, path)
         row = item.data(Qt.ItemDataRole.UserRole + 2)
         primary = read_primary_material(row.get("primary_material"))
-        if primary or path:
-            self.materials.show_materials(record_id, path, primary=primary)
+        if not retry_original or self.displayed_materials != (record_id, path, primary):
+            self.displayed_materials = None
+            self.materials.clear()
+            if primary or path:
+                self.materials.show_materials(record_id, path, primary=primary)
         self.material_client.get(f"/records/{record_id}/materials")
 
     def _materials_failed(self, *_):
         """읽기에 실패한 자료의 URL을 차단 대상으로 사용하지 않는다."""
         self.material_record_id = None
         self.material_urls = ()
+        self.displayed_materials = None
+        self.materials.clear()
         self.status.setText("연결 자료를 확인할 수 없습니다. 새로고침해 주세요.")
         self.material_urls_changed.emit()
 
@@ -362,6 +377,7 @@ class HistoryWidget(QWidget):
             return
         self.material_record_id = record_id
         self.material_urls = urls
+        self.displayed_materials = (record_id, path, primary)
         self.material_urls_changed.emit()
 
     def delete_selected(self):

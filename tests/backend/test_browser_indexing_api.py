@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from backend.activity_store import ActivityStore
 from backend.app import create_app
+from shared.protocol import API_VERSION, SERVICE_NAME
 
 
 class FakeEmbeddingService:
@@ -34,6 +35,19 @@ def create_client(tmp_path):
         )
     )
     return client, store
+
+
+def test_extension_key_can_be_verified_without_capturing_a_page(tmp_path):
+    client, store = create_client(tmp_path)
+    response = client.post("/browser/connection", headers={"Authorization": "Bearer test-browser-token"})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "error": None,
+                               "data": {"service": SERVICE_NAME, "api_version": API_VERSION, "connected": True}}
+    for headers in ({}, {"Authorization": "Bearer wrong"}):
+        assert client.post("/browser/connection", headers=headers).status_code == 401
+    client.app.state.browser_token = ""
+    assert client.post("/browser/connection").status_code == 503
+    assert not store.get_recent_records(1)
 
 
 def test_browser_content_is_indexed_without_activity_context(tmp_path):

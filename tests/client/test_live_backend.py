@@ -383,3 +383,49 @@ def test_browser_capture_reaches_recent_web_detail(app, window, live_backend, mo
             "browser": "chrome", "record_id": rid, "page_title": "가상 조사 자료", "url": url + "?next=1",
         })
         assert retry.status_code == 403
+
+
+def test_linked_body_actions_read_the_selected_capture(app, window, live_backend, monkeypatch):
+    """같은 작업·주소에 본문 두 개와 URL만 있는 자료를 두고 클릭한 출처의 원문만 연다."""
+    history = window.history
+    window.tabs.setCurrentWidget(history)
+    wait_for(app, lambda: history.activities.currentItem() is not None)
+    record_id = history.activities.currentItem().data(Qt.ItemDataRole.UserRole)
+    store = live_backend[2]
+    url = "https://example.test/report"
+    sources = []
+    for index, (title, address, body) in enumerate([
+        ("초안", url, "첫 번째 저장 본문"), ("개정", url, "두 번째 저장 본문"),
+        ("주소만 연결", "https://example.test/links", None),
+    ]):
+        when = f"2026-10-21T00:00:0{index}Z"
+        sid = store.save_browser_source_record("chrome", address, title, when, record_id)
+        if body:
+            store.save_browser_content_record(sid, body, when)
+        sources.append(sid)
+    history.refresh()
+    wait_for(app, lambda: len(history.materials.body_targets) == 2 and
+             "https://example.test/links" in history.materials.toPlainText())
+    assert "본문 미수집" in history.materials.toPlainText()
+    opened = []
+    monkeypatch.setattr("client.material_links.QDesktopServices.openUrl", lambda target: opened.append(target) or True)
+    def open_body(links, source_id):
+        action = next(url for url, (_, sid, _) in links.body_targets.items() if sid == source_id)
+        links.anchorClicked.emit(action)
+    open_body(history.materials, sources[0])
+    dialog = history.findChild(RecordDetailsDialog)
+    wait_for(app, lambda: "첫 번째 저장 본문" in dialog.web.toPlainText())
+    assert dialog.tabs.currentWidget() is dialog.web and "두 번째 저장 본문" not in dialog.web.toPlainText()
+    dialog.tabs.setCurrentWidget(dialog.materials)
+    wait_for(app, lambda: len(dialog.materials.body_targets) == 2)
+    open_body(dialog.materials, sources[1])
+    wait_for(app, lambda: "두 번째 저장 본문" in dialog.web.toPlainText())
+    assert "첫 번째 저장 본문" not in dialog.web.toPlainText() and not opened
+    # 선택한 본문을 닫고 최신 본문 탭을 다시 열면 URL만 저장된 최신 자료를 독립적으로 조회한다.
+    dialog.tabs.setCurrentWidget(dialog.info)
+    dialog.tabs.setCurrentWidget(dialog.web)
+    wait_for(app, lambda: "저장된 웹 본문이 없습니다" in dialog.web.toPlainText())
+    store.save_browser_content_record(sources[2], "나중에 도착한 본문", "2026-10-21T00:00:03Z")
+    dialog.tabs.setCurrentWidget(dialog.info)
+    dialog.tabs.setCurrentWidget(dialog.web)
+    wait_for(app, lambda: "나중에 도착한 본문" in dialog.web.toPlainText())

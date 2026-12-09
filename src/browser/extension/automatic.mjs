@@ -42,5 +42,6 @@ export async function linkActiveSource(api, browser, fetcher = fetch, isCurrent 
     if (current?.tab.id === first.tab.id && current.tab.url === first.tab.url
         && current.includeBody === first.includeBody) return current.tab;
   }
-  return capturePage(api, settings, fetcher, browser, {includeBody: first.includeBody, activeTab});
+  const result = await capturePage(api, settings, fetcher, browser, {includeBody: first.includeBody, activeTab});
+  return {...result, requestedBody: first.includeBody};
 }

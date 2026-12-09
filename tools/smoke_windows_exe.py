@@ -61,10 +61,14 @@ def main() -> None:
     """빌드 산출물 사본을 한글/공백 경로에서 실행하고 실제 결과만 JSON에 기록한다."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--github-clipboard", action="store_true", help="GitHub 제공 VM에서 실제 Windows 복사를 검사")
+    parser.add_argument("--github-browser", action="store_true", help="GitHub 제공 VM에서 실제 Chromium 웹 자료를 검사")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     if sys.platform != "win32":
         raise SystemExit("Windows EXE 검증은 Windows에서 실행해 주세요.")
+    if args.github_browser and (os.environ.get("GITHUB_ACTIONS") != "true"
+                                or os.environ.get("BROWSER_SMOKE_RUNNER") != "github-hosted"):
+        raise SystemExit("실제 브라우저 전경 검사는 GitHub 제공 Windows VM에서만 실행합니다.")
     output = ROOT / "dist/강써치-Windows-x64"
     environment = {key: value for key, value in os.environ.items()
                    if key not in {"PYTHONPATH", "PYTHONHOME", "QT_PLUGIN_PATH",
@@ -133,6 +137,11 @@ def main() -> None:
 
                     clipboard_task, saved_copies = verify_clipboard(port, request)
                     checks["windows_clipboard_to_selected_record"] = True
+                if args.github_browser:
+                    from smoke_browser_extension import verify_extension
+
+                    visits = verify_extension(work, port, browser_key_file, output / "browser-extension")
+                    checks["chromium_url_and_consented_web_content"] = True
                 docx = io.BytesIO()
                 document = Document()
                 document.add_paragraph("강써치 DOCX smoke")
@@ -176,6 +185,13 @@ def main() -> None:
                     copies = request(f"/records/clipboard?record_id={clipboard_task}")["data"]
                     assert copies["record_id"] == clipboard_task and copies["entries"] == saved_copies
                     checks["clipboard_restart_persistence"] = True
+                if args.github_browser:
+                    import httpx
+                    from smoke_browser_extension import verify_saved_pages
+
+                    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as browser_client:
+                        verify_saved_pages(browser_client, *visits)
+                    checks["chromium_record_materials_restart_persistence"] = True
                 result_path = work / "client-result.json"
                 client = subprocess.Popen([str(work / "강써치-Client.exe"), "--port", str(port),
                                            "--smoke-test-result", str(result_path)], cwd=work,

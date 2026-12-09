@@ -97,7 +97,7 @@ class WebContentWidget(QWidget):
 
     def load_if_needed(self) -> None:
         """작업 선택 또는 실패 뒤 탭 재진입 때 조회하며 성공한 본문을 반복해서 요청하지 않는다."""
-        if not self.loaded:
+        if not self.loaded or self.text.document().isEmpty():
             self.refresh()
 
     def refresh(self) -> None:
@@ -118,7 +118,7 @@ class WebContentWidget(QWidget):
         self.loaded = True
         content = result.content
         if content is None:
-            self.status.setText("이 작업에 저장된 웹 본문이 없습니다.")
+            self.status.setText("웹 주소가 연결되어 있습니다. 이 작업에 저장된 웹 본문이 없습니다.")
         else:
             browser = "Chrome" if content.page.browser == "chrome" else "Edge"
             self.source.setPlainText(

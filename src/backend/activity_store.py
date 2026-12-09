@@ -1272,16 +1272,17 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
-    def _linked_source(self, kind: str, record_id: int):
-        """고정된 내부 테이블 이름과 매개변수화한 실제 ID로 최신 출처를 조회한다."""
+    def _linked_source(self, kind: str, record_id: int, source_id: int | None = None):
+        """작업 연결을 먼저 제한하고, 선택한 출처 또는 가장 최근 출처 한 건을 조회한다."""
         table, model = {"browser": ("browser_source_records", BrowserSourceRecord),
                         "document": ("document_records", DocumentRecord)}[kind]
         connection = self._connect()
         try:
+            selected = "" if source_id is None else "AND link.source_id = :source_id "
             row = connection.execute(
                 f"SELECT source.* FROM {table} AS source JOIN record_{kind}_sources AS link "
-                "ON link.source_id = source.id WHERE link.record_id = ? "
-                "ORDER BY source.id DESC LIMIT 1", (record_id,),
+                f"ON link.source_id = source.id WHERE link.record_id = :record_id {selected}"
+                "ORDER BY source.id DESC LIMIT 1", {"record_id": record_id, "source_id": source_id},
             ).fetchone()
         finally:
             connection.close()
@@ -1292,9 +1293,9 @@ class ActivityStore(ActivityDeletionMixin):
             fields["file_path"] = fields["original_file_path"]
         return model(**fields)
 
-    def get_record_browser(self, record_id: int) -> BrowserSourceRecord | None:
-        """실제 외래 키로 연결된 브라우저 출처만 반환한다."""
-        return self._linked_source("browser", record_id)
+    def get_record_browser(self, record_id: int, source_id: int | None = None) -> BrowserSourceRecord | None:
+        """선택한 웹 자료가 해당 작업 소유일 때만 반환하고, ID 생략 시 최신 자료를 제공한다."""
+        return self._linked_source("browser", record_id, source_id)
 
     def get_record_document(self, record_id: int) -> DocumentRecord | None:
         """명시적으로 연결한 문서 중 최신 항목을 반환한다. 이전 연결도 DB에 보존한다."""

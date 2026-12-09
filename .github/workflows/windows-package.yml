@@ -58,10 +58,15 @@ jobs:
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errorsFound)
             if ($errorsFound) { throw ($errorsFound -join [Environment]::NewLine) }
           }
-      - name: Run packaged programs without source imports
+      - name: Install isolated Chromium for extension verification
+        run: |
+          python -m pip install "playwright==1.58.0"
+          python -m playwright install chromium --no-shell
+      - name: Run packaged programs and verify Windows clipboard and Chromium capture
         env:
           CLIPBOARD_SMOKE_RUNNER: ${{ runner.environment }}
-        run: python tools/smoke_windows_exe.py --github-clipboard
+          BROWSER_SMOKE_RUNNER: ${{ runner.environment }}
+        run: python tools/smoke_windows_exe.py --github-clipboard --github-browser
       - name: Verify normal Client installs Ollama once on a fresh Windows VM
         if: steps.ollama_changes.outputs.verify == 'true'
         timeout-minutes: 24

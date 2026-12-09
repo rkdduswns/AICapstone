@@ -11,10 +11,11 @@
   <label>연결 토큰 <input id="token" type="password" autocomplete="off"></label>
   <a id="open-key" href="popup.html?setup" target="_blank" rel="noopener">연결 키 파일 선택</a>
   <label id="key-picker" hidden>연결 키 파일 선택 <input id="key-file" type="file"></label>
-  <button id="save">연결 설정 저장</button>
+  <button id="save">연결 확인 및 저장</button>
   <button id="all-sites" disabled>모든 사이트 URL 자동 연결 켜기</button>
   <button id="site" disabled>사이트 확인 중</button>
   <button id="body-site" disabled>이 사이트 본문 자동 저장 켜기</button>
+  <p id="setup-hint" hidden>본문도 저장하려면 원하는 웹페이지에서 강써치 확장을 열고 이 사이트의 본문 자동 저장을 켜 주세요.</p>
   <details><summary>출처 연결 옵션</summary>
     <button id="link">현재 탭 URL 연결</button>
     <button id="capture">현재 페이지 본문까지 연결</button>

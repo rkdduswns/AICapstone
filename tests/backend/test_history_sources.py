@@ -162,6 +162,53 @@ def test_duplicate_capture_updates_body_without_duplicate_rows(runtime):
     assert store.get_browser_content_record(sid).content_text == "바뀐 본문"
 
 
+def test_materials_preserve_each_saved_web_body_and_url_only_snapshot_after_restart(runtime):
+    """같은 작업·주소의 여러 수집 건에서도 선택한 본문과 URL만 저장한 건을 구분한다."""
+    client, state, store, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    url = "https://example.test/project"
+    body_ids = []
+    for title in ("첫 제목", "갱신한 제목", "최종 제목"):
+        page = client.post("/browser/source", headers=AUTH, json={
+            "browser": "chrome", "record_id": rid, "url": url, "page_title": title,
+        }).json()["data"]
+        assert page["activity_record_id"] == rid
+        sid = page["id"]
+        body_ids.append(sid)
+        if title != "최종 제목":
+            stored = client.post("/browser/content", headers=AUTH, json={
+                "browser_source_id": sid, "content_text": title + "의 본문",
+            })
+            assert stored.status_code == 200
+    first, second, url_only = body_ids
+    state.title = "새 작업"
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    state.tick += 2
+    other = client.get("/activity/current").json()["data"]["record_id"]
+    other_sid = source(client, other).json()["data"]["id"]
+
+    with TestClient(create_app(activity_store=ActivityStore(store._db_path), collection_interval=None)) as reopened:
+        materials = reopened.get(f"/records/{rid}/materials").json()["data"]
+        assert materials["primary_material"] == {"kind": "web", "value": url}
+        assert [(row["id"], row["has_content"]) for row in materials["web_pages"]] == [
+            (url_only, False), (second, True), (first, True),
+        ]
+        endpoint = "/records/web-content"
+        latest = reopened.get(endpoint, params={"record_id": rid}).json()["data"]
+        assert latest["content"] is None and "source_id" not in latest
+        for sid, expected in ((first, "첫 제목의 본문"), (second, "갱신한 제목의 본문"), (url_only, None)):
+            selected = reopened.get(endpoint, params={"record_id": rid, "source_id": sid}).json()["data"]
+            assert selected["record_id"] == rid and selected["source_id"] == sid
+            assert (selected["content"]["text"] if selected["content"] else None) == expected
+        for foreign_id in (other_sid, 99999):
+            assert reopened.get(endpoint, params={"record_id": rid, "source_id": foreign_id}).status_code == 404
+        assert reopened.get(endpoint, params={"record_id": rid, "source_id": 0}).status_code == 422
+        assert reopened.put("/privacy/blocked-urls", headers=DESKTOP, json={
+            "blocked_urls": [{"kind": "exact", "value": url}],
+        }).status_code == 200
+        assert reopened.get(endpoint, params={"record_id": rid, "source_id": first}).status_code == 403
+
+
 def test_link_docx_keeps_exact_path_and_saved_body(runtime):
     """사용자가 명시한 작업과 Windows 경로를 저장하고 실제 Client 상세 계약으로 읽는다."""
     client, _, store, _ = runtime

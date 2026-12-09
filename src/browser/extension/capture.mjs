@@ -50,7 +50,8 @@ function readPage(expectedUrl) {
   }
   const truncated = text.length > limit;
   const splitPair = truncated && /[\uD800-\uDBFF]/.test(text[limit - 1]) && /[\uDC00-\uDFFF]/.test(text[limit]);
-  return {url: location.href, title: document.title, text: text.slice(0, splitPair ? limit - 1 : limit), truncated};
+  return {url: location.href, text: text.slice(0, splitPair ? limit - 1 : limit), truncated,
+    retryEmpty: Boolean(visible && !text.trim())};
 }
 
 /** 현재 페이지를 명시적인 작업 ID에 연결한다. 토큰·본문을 로그에 남기지 않는다. */
@@ -66,6 +67,7 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
     const response = await fetcher(base + path, {
       method: payload ? "POST" : "GET",
       redirect: "error",
+      credentials: "omit",
       signal: AbortSignal.timeout(10000),
       headers: payload ? {"Content-Type": "application/json", Authorization: `Bearer ${settings.token}`}
                        : {Accept: "application/json"},
@@ -160,12 +162,20 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
   let hasText = false, truncated = false;
   if (includeBody) {
     try {
-      await confirmTab();
-      const [{result} = {}] = await api.scripting.executeScript({
-        target: {tabId: tab.id}, args: [tab.url], func: readPage,
-      });
-      if (!result || result.url !== tab.url) throw new CaptureError("페이지가 이동했습니다.");
-      await confirmTab();
+      let result;
+      // 탭 로드 완료 뒤 본문을 그리는 페이지는 URL을 한 번 저장한 채 같은 탭에서 잠시 더 확인한다.
+      // 이미 떠났거나 권한을 거둔 탭, 편집 화면의 본문은 다시 읽지 않는다.
+      for (const delay of [0, 500, 1500, 3000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        await confirmTab();
+        const [frame] = await api.scripting.executeScript({
+          target: {tabId: tab.id}, args: [tab.url], func: readPage,
+        });
+        result = frame?.result;
+        if (!result || result.url !== tab.url) throw new CaptureError("페이지가 이동했습니다.");
+        await confirmTab();
+        if (!result.retryEmpty) break;
+      }
       hasText = Boolean(result.text?.trim());
       truncated = hasText && result.truncated === true;
       if (hasText) {

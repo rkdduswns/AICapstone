@@ -22,7 +22,8 @@ class WebSourceChangedError(ValueError):
     """목록 조회 후 같은 작업의 브라우저/URL이 바뀌어 출처를 다시 확인해야 하는 경우."""
 
 
-def read_record_web_content(payload: bytes, record_id: str, page: BrowserPage | None) -> RecordWebContent:
+def read_record_web_content(payload: bytes, record_id: str, page: BrowserPage | None,
+                            source_id: int | None = None) -> RecordWebContent:
     """응답 형태·작업 ID·페이지 출처를 모두 검사한 뒤 표시 가능한 본문만 반환한다.
 
     작업 ID가 같아도 탭 이동으로 URL이 바뀔 수 있다. 목록에서 선택한 브라우저/URL과
@@ -38,9 +39,12 @@ def read_record_web_content(payload: bytes, record_id: str, page: BrowserPage | 
             or type(data.get("api_version")) is not int or data["api_version"] != API_VERSION
             or data.get("record_id") != record_id or "content" not in data):
         raise ValueError("Incompatible web content response")
+    if source_id is not None and (type(data.get("source_id")) is not int or data["source_id"] != source_id):
+        # 구형 서버가 출처 매개변수를 무시해 같은 URL의 최신 본문을 보내도 선택한 자료로 표시하지 않는다.
+        raise ValueError("Unconfirmed web source ID")
     content = data["content"]
     if content is None:
-        return RecordWebContent(record_id, None)
+        return RecordWebContent(record_id, None, source_id=source_id)
     if not isinstance(content, dict):
         raise ValueError("Invalid web content")
     source = read_browser(content.get("page"))
@@ -54,7 +58,8 @@ def read_record_web_content(payload: bytes, record_id: str, page: BrowserPage | 
             or type(truncated) is not bool):
         raise ValueError("Invalid web content text")
     parse_timestamp(content.get("captured_at"))
-    return RecordWebContent(record_id, WebContent(source, content["captured_at"], text, truncated))
+    return RecordWebContent(record_id, WebContent(source, content["captured_at"], text, truncated),
+                            source_id=source_id)
 
 
 class WebContentClient(JsonRequest):
@@ -68,21 +73,27 @@ class WebContentClient(JsonRequest):
         super().__init__(port, parent)
         self.record_id: str | None = None
         self.page: BrowserPage | None = None
+        self.source_id: int | None = None
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
-    def fetch(self, record_id: str, page: BrowserPage | None) -> None:
+    def fetch(self, record_id: str, page: BrowserPage | None, source_id: int | None = None) -> None:
         """출처 URL을 네트워크 목적지로 쓰지 않고 loopback에 인코딩한 작업 ID만 보낸다."""
         self.close()
-        self.record_id, self.page = record_id, page
-        self.get(f"{RECORD_WEB_CONTENT_PATH}?record_id={quote(record_id, safe='')}")
+        self.record_id, self.page, self.source_id = record_id, page, source_id
+        path = f"{RECORD_WEB_CONTENT_PATH}?record_id={quote(record_id, safe='')}"
+        if source_id is not None:
+            if type(source_id) is not int or not 0 < source_id < 2**63:
+                raise ValueError("Invalid web source ID")
+            path += f"&source_id={source_id}"
+        self.get(path)
 
     def _received(self, payload: bytes) -> None:
         """취소된 요청은 무시하고 출처 변경과 일반 계약 오류를 구분해 안내한다."""
         if self.record_id is None:
             return
         try:
-            result = read_record_web_content(payload, self.record_id, self.page)
+            result = read_record_web_content(payload, self.record_id, self.page, self.source_id)
         except WebSourceChangedError:
             self.content_failed.emit("페이지 출처가 변경되었습니다. 최근 기록을 새로고침해 주세요.")
             return
@@ -109,4 +120,4 @@ class WebContentClient(JsonRequest):
     def close(self) -> None:
         """선택 해제/재연결/종료 시 늦은 응답이 이전 출처와 본문을 복원하지 못하게 한다."""
         super().close()
-        self.record_id, self.page = None, None
+        self.record_id, self.page, self.source_id = None, None, None

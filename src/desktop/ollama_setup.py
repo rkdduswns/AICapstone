@@ -42,6 +42,7 @@ class OllamaSetup(QObject):
         self.online = False
         self.phase = "new"
         self.helper = None
+        self.helper_exit_code: int | None = None
         self.log_path: Path | None = None
         self.timer = QTimer(self)
         self.timer.setInterval(500)
@@ -53,6 +54,7 @@ class OllamaSetup(QObject):
 
     def connection_changed(self, connected: bool) -> None:
         """재연결 시 진행 중인 설치를 재사용하고 아직 끝나지 않은 확인만 재개한다."""
+        was_online = self.online
         self.online = connected
         if not connected:
             self.view.model_client.close()
@@ -61,6 +63,9 @@ class OllamaSetup(QObject):
             self.view.model_button.setEnabled(False)
         elif self.phase in ("new", "verify"):
             self._check(self.phase == "verify")
+        elif self.phase == "done" and not was_online:
+            # 연결을 잃은 사이 사용자가 모델을 준비했을 수도 있다. 상태만 확인한다.
+            self._check(True)
         else:
             self.view.model_button.setEnabled(self.phase == "done")
             if self.phase == "installing":
@@ -74,8 +79,6 @@ class OllamaSetup(QObject):
     def _check(self, verify: bool) -> None:
         """다운로드와 분리된 짧은 HTTP 조회로 이미 준비된 모델을 건너뛴다."""
         self.phase = "verifying" if verify else "checking"
-        if not verify:
-            self.log_path = None
         self.view.model_button.setText("AI 모델 확인")
         self.view._check_model()
 
@@ -84,13 +87,11 @@ class OllamaSetup(QObject):
         if self.phase not in ("checking", "verifying"):
             return
         details = self.view.model_client.details
-        if details is None or details[0] not in ("missing", "unreachable"):
+        if self.phase == "verifying" or details is None or details[0] not in ("missing", "unreachable"):
+            # 종료 코드는 도구의 결과다. 실제 사용 가능 여부는 Backend의 모델 조회가 결정한다.
             self._finish(message, retry=not details or details[0] != "ready")
             return
         state, model, endpoint = details
-        if self.phase == "verifying":
-            self._finish("준비를 마쳤지만 설정된 모델을 확인할 수 없습니다.", retry=True)
-            return
         if endpoint is None:
             self._finish(message, retry=True)
             return
@@ -103,6 +104,7 @@ class OllamaSetup(QObject):
         except OSError:
             self._finish("Ollama 준비를 시작할 수 없습니다. 강써치의 설치 파일을 확인해 주세요.", retry=True)
             return
+        self.helper_exit_code = None
         self.phase = "installing"
         label = f"{model} 모델 다운로드 중…" if state == "missing" else f"Ollama 및 {model} 모델 준비 중…"
         self.view.model_status.setText(label)
@@ -117,7 +119,10 @@ class OllamaSetup(QObject):
         try:
             path = Path.home() / ".contexttrace" / "ollama-setup.log"
             path.parent.mkdir(parents=True, exist_ok=True)
-            log = path.open("wb")
+            # 재시도 성공으로 직전 실패 원인이 사라지지 않도록 최신 두 번의 출력을 보관한다.
+            if path.is_file():
+                path.replace(path.with_name("ollama-setup.previous.log"))
+            log = path.open("xb")
             self.log_path = path
         except OSError:
             self.log_path = None
@@ -132,12 +137,13 @@ class OllamaSetup(QObject):
                 log.close()
 
     def _poll_helper(self):
-        """UI를 멈추지 않고 완료 코드를 확인한 뒤 성공했을 때만 실제 모델을 재확인한다."""
+        """도구 종료 후 Backend의 실제 모델을 확인하며 오프라인이면 재연결까지 기다린다."""
         result = self.helper.poll()
         if result is None:
             return
         self.timer.stop()
         self.helper = None
+        self.helper_exit_code = result
         if self.log_path is not None:
             try:
                 with self.log_path.open("r+b") as log:
@@ -150,18 +156,30 @@ class OllamaSetup(QObject):
             except OSError:
                 # 로그 정리 실패가 실행 결과나 모델 상태를 바꾸지는 않는다.
                 pass
-        if result != 0:
-            self._finish(f"Ollama 준비에 실패했습니다(종료 코드 {result}).", retry=True)
-        elif self.online:
+        if self.online:
             self._check(True)
         else:
             self.phase = "verify"
+            self.view.model_status.setText(self._with_diagnostics(
+                "Ollama 준비 도구가 종료됐습니다. Backend 연결 확인을 누르면 모델 상태를 확인합니다."
+            ))
+
+    def _with_diagnostics(self, message: str) -> str:
+        """확인 대기나 실패를 표시할 때는 마지막 준비 시도에서 확인한 진단만 덧붙인다."""
+        if self.helper_exit_code:
+            message += f" 직전 준비 도구 종료 코드 {self.helper_exit_code}."
+        if self.log_path is not None:
+            message += f" 설치 로그 · {self.log_path}"
+        return message
 
     def _finish(self, message: str, *, retry: bool):
         """사용자에게 실제 확인 결과를 표시하며 실패 뒤 자동 설치를 반복하지 않는다."""
         self.phase = "done"
-        if retry and self.log_path is not None:
-            message += f" 설치 로그 · {self.log_path}"
+        if retry:
+            message = self._with_diagnostics(message)
+        else:
+            self.helper_exit_code = None
+            self.log_path = None
         self.view.model_status.setText(message)
         self.view.model_button.setText("AI 준비 재시도" if retry else "AI 모델 확인")
         self.view.model_button.setEnabled(self.online)

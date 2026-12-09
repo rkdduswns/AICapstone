@@ -1,4 +1,4 @@
-import {capturePage, captureErrorMessage} from "./capture.mjs";
+import {CaptureError, captureErrorMessage} from "./capture.mjs";
 import {automaticSiteAccess} from "./automatic.mjs";
 
 const port = document.getElementById("port");
@@ -29,10 +29,46 @@ const settings = await chrome.storage.local.get({port: 8765, token: ""});
 let paired = Boolean(settings.token.trim());
 port.value = settings.port;
 token.value = settings.token;
+/** 지정 포트가 강써치인지 확인한 뒤, 수집을 일으키지 않는 인증 요청으로 키를 확인한다. */
+async function saveConnection() {
+  const value = Number(port.value), key = token.value.trim();
+  if (!Number.isInteger(value) || value < 1 || value > 65535 || !key) {
+    status.textContent = "올바른 포트와 토큰을 입력해 주세요.";
+    return;
+  }
+  const base = "http://127.0.0.1:" + value;
+  const options = {redirect: "error", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(6000)};
+  const isBackend = payload => payload?.ok === true && payload.error === null &&
+    payload.data?.service === "contexttrace-backend" && payload.data.api_version === 1;
+  save.disabled = keyFile.disabled = port.disabled = token.disabled = true;
+  status.textContent = "Backend 연결 키를 확인하는 중입니다.";
+  try {
+    const health = await fetch(base + "/health", options);
+    if (!health.ok || !isBackend(await health.json())) throw new CaptureError("지정한 포트에서 강써치 Backend를 확인하지 못했습니다.");
+    const response = await fetch(base + "/browser/connection", {...options, method: "POST",
+      headers: {"Content-Type": "application/json", Authorization: "Bearer " + key}, body: "{}"});
+    const legacy = response.status === 404 || response.status === 405;
+    if (!legacy) {
+      if (response.status === 401) throw new CaptureError("연결 키가 일치하지 않습니다. 실행 중인 강써치의 연결 키를 선택해 주세요.");
+      const payload = response.ok && await response.json();
+      if (!isBackend(payload) || payload.data.connected !== true) throw new CaptureError("Backend에서 키를 확인하지 못했습니다.");
+    }
+    await chrome.storage.local.set({port: value, token: key});
+    paired = true;
+    await renderSites();
+    status.textContent = legacy ? "설정을 저장했습니다. 연결 키를 확인하려면 최신 Backend를 실행해 주세요." :
+      "Backend 연결을 확인하고 설정을 저장했습니다.";
+  } catch (error) {
+    status.textContent = error instanceof CaptureError ? error.message : "강써치 Backend 실행 상태와 포트를 확인해 주세요.";
+  } finally {
+    save.disabled = keyFile.disabled = port.disabled = token.disabled = false;
+  }
+}
 // 파일 대화상자가 떠도 사라지지 않는 확장 설정 탭에서 키를 선택한다.
 const setup = new URLSearchParams(location.search).has("setup");
 document.getElementById("open-key").hidden = setup;
 document.getElementById("key-picker").hidden = !setup;
+document.getElementById("setup-hint").hidden = !setup;
 keyFile.addEventListener("change", async () => {
   const file = keyFile.files[0];
   if (!file) return;
@@ -42,38 +78,35 @@ keyFile.addEventListener("change", async () => {
     // 단일 bearer 토큰만 가져온다. 문서 본문·여러 줄·파일 이름은 표시하거나 기록하지 않는다.
     if (value.length < 64 || !/^[A-Za-z0-9._~+/-]+=*$/.test(value)) throw new Error();
     token.value = value;
-    status.textContent = "연결 키를 읽었습니다. 연결 설정 저장을 눌러 주세요.";
+    await saveConnection();
   } catch {
     status.textContent = "연결 키를 읽지 못했습니다. 강써치의 browser-token 파일을 선택해 주세요.";
   } finally {
     keyFile.value = "";
   }
 });
-save.addEventListener("click", async () => {
-  const value = Number(port.value);
-  if (!Number.isInteger(value) || value < 1 || value > 65535 || !token.value.trim()) {
-    status.textContent = "올바른 포트와 토큰을 입력해 주세요.";
-    return;
-  }
-  await chrome.storage.local.set({port: value, token: token.value.trim()});
-  paired = true;
-  await renderSites();
-  status.textContent = "연결 설정을 저장했습니다.";
-});
+save.addEventListener("click", saveConnection);
 async function connectPage(includeBody) {
   link.disabled = capture.disabled = save.disabled = true;
   status.textContent = "페이지를 연결하는 중입니다.";
   try {
-    const saved = await chrome.storage.local.get({port: 8765, token: ""});
-    const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
-    const result = await capturePage(chrome, saved, fetch, browser, {includeBody, waitForPage: true});
+    const response = await chrome.runtime.sendMessage({
+      type: "capture-active", body: includeBody, tabId: tab.id, windowId: tab.windowId, url: tab.url,
+    });
+    if (response.error) {
+      status.textContent = response.error;
+      return;
+    }
+    const result = response.result;
     const linked = result.hasText ? "출처와 본문을" : "출처를";
-    const note = result.truncated ? " 길이 제한으로 웹 본문의 일부만 저장했습니다." : "";
+    const note = includeBody && !result.hasText ? " 저장할 수 있는 본문을 찾지 못했습니다." :
+      result.truncated ? " 길이 제한으로 웹 본문의 일부만 저장했습니다." : "";
     status.textContent = `작업 #${result.recordId}에 ${linked} 연결했습니다.${note}`;
   } catch (error) {
     status.textContent = captureErrorMessage(error);
   } finally {
-    link.disabled = capture.disabled = save.disabled = false;
+    link.disabled = capture.disabled = !paired || !url;
+    save.disabled = false;
   }
 }
 link.addEventListener("click", () => connectPage(false));
@@ -95,11 +128,13 @@ async function renderSites() {
   site.textContent = !url ? "일반 웹페이지에서 사이트 설정 가능" :
     access.enabled ? "이 사이트 자동 연결 끄기" : "이 사이트 자동 연결 켜기";
   site.disabled = !url || (!paired && !access.enabled);
-  bodySite.disabled = !access.enabled;
-  bodySite.textContent = access.body ? "이 사이트 본문 자동 저장 끄기" : "이 사이트 본문 자동 저장 켜기";
+  bodySite.disabled = !url || (!paired && !access.body);
+  bodySite.textContent = access.body ? "이 사이트 본문 자동 저장 끄기" :
+    access.enabled ? "이 사이트 본문 자동 저장 켜기" : "이 사이트 URL·본문 자동 연결 켜기";
+  link.disabled = capture.disabled = !url || !paired;
 }
 await renderSites();
-if (!paired) status.textContent = "연결 키 파일을 선택하거나 토큰을 입력한 뒤 연결 설정을 저장해 주세요.";
+if (!paired) status.textContent = "강써치의 연결 키 파일을 선택하거나 토큰을 입력하고 저장해 주세요.";
 
 allSites.addEventListener("click", async () => {
   if (access.allSites) {
@@ -128,10 +163,20 @@ if (url) {
     await renderSites();
   });
   bodySite.addEventListener("click", async () => {
-    if (!access.body && !await chrome.permissions.request({origins})) return;
-    const {bodySites} = await readSites();
+    if (!access.body && !await chrome.permissions.request({origins})) {
+      status.textContent = "브라우저에서 이 사이트의 접근을 허용하면 본문을 저장할 수 있습니다.";
+      return;
+    }
+    const {autoSites, bodySites, excludedSites} = await readSites();
     const others = bodySites.filter(value => value !== origin);
-    await chrome.storage.local.set({bodySites: access.body ? others : [...others, origin]});
+    // 이 사이트의 본문 허용 한 번으로 URL과 본문을 같은 작업에 연결한다. 다른 사이트의 권한은 건드리지 않는다.
+    const changes = {bodySites: access.body ? others : [...others, origin]};
+    if (!access.body && !access.enabled) {
+      if (!access.allSites && !autoSites.includes(origin)) changes.autoSites = [...autoSites, origin];
+      changes.excludedSites = excludedSites.filter(value => value !== origin);
+    }
+    await chrome.storage.local.set(changes);
     await renderSites();
+    status.textContent = access.body ? "이 사이트에서 URL과 본문을 자동 연결합니다." : "이 사이트의 본문 자동 저장을 껐습니다.";
   });
 }

@@ -98,10 +98,15 @@ def install_source_routes(app: FastAPI) -> None:
         return store
 
     @app.get(RECORD_WEB_CONTENT_PATH)
-    async def web_content(record_id: int = Query(ge=1, le=2**63 - 1)):
-        """작업의 최신 출처와 그 출처에 속한 본문만 같은 응답으로 반환한다."""
+    async def web_content(
+        record_id: int = Query(ge=1, le=2**63 - 1),
+        source_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
+    ):
+        """연결 자료에서 고른 출처의 본문을 반환한다. 출처를 생략하면 최신 자료를 조회한다."""
         store = store_and_record(record_id)
-        page = store.get_record_browser(record_id)
+        page = store.get_record_browser(record_id, source_id)
+        if source_id is not None and page is None:
+            raise HTTPException(404)
         policy = app.state.browser_privacy_policy
         safe_url = policy.visible_browser_url(page.browser, page.url) if page else None
         if page is not None and safe_url is None:
@@ -112,7 +117,10 @@ def install_source_routes(app: FastAPI) -> None:
             body.content_text[:MAX_WEB_CONTENT_LENGTH],
             store.browser_content_truncated(page.id) or len(body.content_text) > MAX_WEB_CONTENT_LENGTH,
         ) if body else None
-        return asdict(RecordWebContentResponse(RecordWebContent(str(record_id), content)))
+        response = asdict(RecordWebContentResponse(RecordWebContent(str(record_id), content, source_id=source_id)))
+        if source_id is None:
+            del response["data"]["source_id"]
+        return response
 
     @app.get(RECORD_DOCUMENT_CONTENT_PATH)
     async def document_content(record_id: int = Query(ge=1, le=2**63 - 1)):

@@ -54,6 +54,7 @@ from backend.rag_service import (
 from shared.activity import (
     ACTIVITY_HISTORY_PATH,
     ACTIVITY_PATH,
+    BROWSER_CONNECTION_PATH,
     BROWSER_CONTENT_PATH,
     BROWSER_SOURCE_PATH,
 )
@@ -1289,12 +1290,8 @@ def create_app(
             remove_managed_document_files([path])
         return {"ok": True, "data": {"deleted": True, "document_id": document_id}, "error": None}
 
-    @app.post(BROWSER_SOURCE_PATH)
-    async def save_browser_source(
-        payload: BrowserSourceRequest,
-        authorization: str | None = Header(default=None),
-    ):
-        """Save a sanitized browser page after verifying its bearer token."""
+    def require_browser_token(authorization: str | None) -> None:
+        """확장 연결 확인과 출처·본문 저장에 같은 인증 검사를 적용한다."""
         token = app.state.browser_token
 
         if not token:
@@ -1315,6 +1312,21 @@ def create_app(
                 detail="Invalid or missing bearer token",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+
+    @app.post(BROWSER_CONNECTION_PATH)
+    async def check_browser_connection(authorization: str | None = Header(default=None)):
+        """키와 포트가 실제 Backend와 일치하는지만 확인한다. 작업이나 본문은 저장하지 않는다."""
+        require_browser_token(authorization)
+        return {"ok": True, "error": None,
+                "data": {"service": SERVICE_NAME, "api_version": API_VERSION, "connected": True}}
+
+    @app.post(BROWSER_SOURCE_PATH)
+    async def save_browser_source(
+        payload: BrowserSourceRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        """Save a sanitized browser page after verifying its bearer token."""
+        require_browser_token(authorization)
 
         url = payload.url.strip()
         page_title = payload.page_title.strip()
@@ -1393,26 +1405,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ):
         """현재 출처의 본문·잘림 상태를 저장하고 검색 색인 실패 시 이전 원문을 보존한다."""
-        token = app.state.browser_token
-
-        if not token:
-            raise HTTPException(
-                status_code=503,
-                detail="Browser collection is not configured",
-            )
-
-        scheme, separator, supplied_token = (authorization or "").partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not separator
-            or not supplied_token
-            or not hmac.compare_digest(supplied_token, token)
-        ):
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid or missing bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        require_browser_token(authorization)
 
         content_text = payload.content_text.strip()
         check_collection(content_text)

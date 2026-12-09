@@ -4,12 +4,12 @@ import re
 from html import escape
 from pathlib import PureWindowsPath
 
-from PySide6.QtCore import QFileInfo, QUrl
+from PySide6.QtCore import QFileInfo, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QTextOption
 from PySide6.QtWidgets import QMessageBox, QTextBrowser
 
 from client.time_values import format_timestamp
-from shared.browser_values import normalize_http_url
+from shared.browser_values import normalize_http_url, read_browser
 from shared.records import valid_primary_path
 
 # 문서·미디어는 기본 앱으로 열고 실행 파일·바로가기 등은 폴더만 연다.
@@ -48,12 +48,16 @@ def open_local_material(parent, path):
 class MaterialLinks(QTextBrowser):
     """현재 작업의 자료만 링크로 표시하고 HTML처럼 보이는 제목도 원문으로 보존한다."""
 
+    body_requested = Signal(str, object, object)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setOpenLinks(False)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.targets = {}
+        self.body_targets = {}
         self.document().contentsChanged.connect(self.targets.clear)
+        self.document().contentsChanged.connect(self.body_targets.clear)
         self.anchorClicked.connect(self._open)
 
     def show_materials(self, record_id, original, documents=(), web_pages=(), *, primary=None, detailed=False):
@@ -65,7 +69,7 @@ class MaterialLinks(QTextBrowser):
             if (not isinstance(row, dict) or type(row.get("context_id")) is not int
                     or str(row["context_id"]) != str(record_id)):
                 raise ValueError("다른 작업의 자료입니다.")
-        entries, targets, urls = {}, {}, []
+        entries, targets, body_targets, urls = {}, {}, {}, []
 
         def add(kind, value, heading, note=None):
             if not isinstance(value, str):
@@ -97,6 +101,7 @@ class MaterialLinks(QTextBrowser):
                 entries[key].append(escape(heading))
             if note and escape(note) not in entries[key]:
                 entries[key].append(escape(note))
+            return entries[key]
 
         if primary:
             add(primary.kind, primary.value, "연결 자료 1 · " + ("원본 파일" if primary.kind == "file" else "웹"))
@@ -108,17 +113,37 @@ class MaterialLinks(QTextBrowser):
             add("file", path, f"문서 · {row['file_name']}", note)
         for row in web_pages:
             browser = {"chrome": "Chrome", "edge": "Edge"}.get(row.get("browser"), "웹")
-            note = None
-            if detailed:
-                body = "저장된 본문 있음" if row["has_content"] else "저장된 본문 없음"
-                note = f"{format_timestamp(row['captured_at'])} · {body}"
-            add("web", row["url"], f"{browser} · {row['page_title']}", note)
+            lines = add("web", row["url"], f"{browser} · {row['page_title']}")
+            show_time = detailed or row.get("has_content") is True
+            captured = format_timestamp(row["captured_at"]) if show_time and row.get("captured_at") else ""
+            status = ""
+            if row.get("has_content") is False:
+                status = "본문 미수집"
+            elif row.get("has_content") is True:
+                status = "저장된 본문 있음"
+                source_id = row.get("id")
+                if type(source_id) is int and 0 < source_id < 2**63:
+                    try:
+                        page = read_browser(row)
+                    except ValueError:
+                        page = None  # 옛 출처의 브라우저·주소가 불완전해도 다른 자료는 표시한다.
+                    if page and page.url:
+                        action = QUrl(f"gangsearch://web-content/{row['context_id']}/{source_id}")
+                        body_targets[action] = (str(record_id), source_id, page)
+                        status = f'<a href="{action.toString()}">저장 본문 보기</a>'
+            note = " · ".join(value for value in (escape(captured), status) if value)
+            if note and note not in lines:
+                lines.append(note)
         self.setHtml("<br><br>".join("<br>".join(lines) for lines in entries.values()) or "연결된 자료가 없습니다.")
         self.targets.update(targets)
+        self.body_targets.update(body_targets)
         return tuple(dict.fromkeys(urls))
 
     def _open(self, url):
         """선택이 바뀌거나 규칙이 갱신된 뒤에는 이전 화면의 링크를 열지 않는다."""
+        if url in self.body_targets:
+            self.body_requested.emit(*self.body_targets[url])
+            return
         if url not in self.targets:
             return
         path = self.targets[url]

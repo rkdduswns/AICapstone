@@ -51,10 +51,12 @@ class RecordDetailsDialog(QDialog):
         self.info = self._text_tab("작업 정보")
         self.set_summary(summary)
         self.materials = MaterialLinks()
+        self.materials.body_requested.connect(self.show_web_source)
         self.tabs.addTab(self.materials, "연결 자료")
         if self.primary or self.original_path:
             self.materials.show_materials(self.record_id, self.original_path, primary=self.primary)
         self.web = self._text_tab("최신 웹 본문")
+        self.selected_web_source = None
         self.doc = self._text_tab("최신 문서 본문")
         self.clipboard = ClipboardWidget(port, self)
         self.clipboard.set_record(self.record_id)
@@ -120,6 +122,14 @@ class RecordDetailsDialog(QDialog):
         """작업 목록의 행 번호를 재사용하지 않고 열린 창의 ID로 조회한다."""
         tab = self.tabs.widget(index)
         self.material_timer.stop()
+        if tab is self.web:
+            source_id, page = self.selected_web_source or (None, self.browser)
+            self.web.setPlainText("조회 중…")
+            self.web_client.fetch(self.record_id, page, source_id)
+            return
+        self.web_client.close()
+        self.selected_web_source = None
+        self.tabs.setTabText(self.tabs.indexOf(self.web), "최신 웹 본문")
         if tab in (self.info, self.materials):
             self.material_retries = 5
             self._fetch_materials()
@@ -131,10 +141,20 @@ class RecordDetailsDialog(QDialog):
             return
         self.requested.add(tab)
         tab.setPlainText("조회 중…")
-        if tab is self.web:
-            self.web_client.fetch(self.record_id, self.browser)
-        elif tab is self.doc:
+        if tab is self.doc:
             self.doc_client.fetch(self.record_id, self.document)
+
+    def show_web_source(self, record_id, source_id, page):
+        """선택한 본문은 이 창의 작업 ID와 출처 ID로만 조회하며 외부 사이트를 열지 않는다."""
+        if record_id != self.record_id:
+            return
+        self.selected_web_source = (source_id, page)
+        index = self.tabs.indexOf(self.web)
+        self.tabs.setTabText(index, "선택한 웹 본문")
+        if self.tabs.currentIndex() == index:
+            self._read_tab(index)
+        else:
+            self.tabs.setCurrentIndex(index)
 
     def _materials_received(self, payload):
         """서버가 이 작업에 연결한 문서와 웹페이지의 전체 경로와 수집 시각을 표시한다."""
@@ -153,7 +173,10 @@ class RecordDetailsDialog(QDialog):
         self.set_summary(self.summary)
         if changed:
             self.materials_changed.emit()
-        if (primary is None and "primary_material" in data and self.material_retries > 0
+        waiting_for_body = self.tabs.currentWidget() is self.materials and any(
+            row.get("has_content") is False for row in data["web_pages"]
+        )
+        if ((primary is None or waiting_for_body) and "primary_material" in data and self.material_retries > 0
                 and self.isVisible() and self.tabs.currentWidget() in (self.info, self.materials)):
             self.material_retries -= 1
             self.material_timer.start()

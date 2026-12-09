@@ -33,6 +33,15 @@ CONTENT = WebContent(PAGE, "2026-10-10T10:05:00+09:00", TEXT, False)
 GOOD = asdict(RecordWebContentResponse(RecordWebContent("one", CONTENT)))
 
 
+@pytest.mark.parametrize("echo", [None, "12", True, 11])
+def test_explicit_source_requires_exact_echo(echo):
+    """구형 서버 또는 다른 캡처에서 온 본문은 같은 작업·주소라도 표시하지 않는다."""
+    body = deepcopy(GOOD)
+    body["data"]["source_id"] = echo
+    with pytest.raises(ValueError, match="source ID"):
+        read_record_web_content(json.dumps(body).encode(), "one", PAGE, 12)
+
+
 @pytest.fixture(scope="module")
 def app():
     """Qt 이벤트 루프를 공유하고 테스트 창을 닫아도 다음 테스트를 실행할 수 있게 한다."""
@@ -224,6 +233,10 @@ def test_selected_plain_text_refresh_truncated_and_empty(app, window, server, pa
     wait_for(app, lambda: web.loaded)
     assert "없습니다" in web.status.text() and PAGE.url in web.source.toPlainText()
     assert not web.text.toPlainText()
+    server[1]["contents"]["one"] = CONTENT
+    window.recent.detail_tabs.setCurrentIndex(0)
+    window.recent.detail_tabs.setCurrentWidget(web)
+    wait_for(app, lambda: web.text.toPlainText() == TEXT)
 
 
 @pytest.mark.parametrize("identifier", ["plain", "internal"])

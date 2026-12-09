@@ -159,6 +159,28 @@ test("차단된 URL은 DOM을 읽지 않고, 본문 접근 실패는 허용된 U
   assert.equal(f.calls.filter(call => call.url.endsWith("/browser/source")).length, 1);
   assert.equal(f.calls.filter(call => call.url.endsWith("/browser/content")).length, 0);
 });
+
+test("늦게 표시된 본문은 원래 URL에 한 번만 연결하고, 대기 중 탭을 바꾸면 다시 읽지 않는다", async t => {
+  for (const switchTab of [false, true]) {
+    const f = fixture();
+    f.state.pageText = "";
+    t.mock.method(globalThis, "setTimeout", (resume, delay) => {
+      assert.equal(delay, 500);
+      if (switchTab) f.setTab({id: 9, url: "https://example.test/other"});
+      f.state.pageText = "늦게 표시된 본문";
+      resume();
+    });
+    const pending = capturePage(f.api, settings, f.fetcher);
+    if (switchTab) await assert.rejects(pending, /페이지가 이동/);
+    else assert.equal((await pending).hasText, true);
+    assert.equal(f.state.scriptReads, switchTab ? 1 : 2);
+    assert.equal(f.calls.filter(call => call.url.endsWith("/browser/source")).length, 1);
+    const bodies = f.calls.filter(call => call.url.endsWith("/browser/content"));
+    assert.equal(bodies.length, switchTab ? 0 : 1);
+    if (!switchTab) assert.equal(JSON.parse(bodies[0].options.body).content_text, "늦게 표시된 본문");
+    t.mock.restoreAll();
+  }
+});
 test("로컬 파일과 내부 페이지는 네트워크 요청 전에 거부한다", async () => {
   const f = fixture(); f.setTab({id: 1, url: "file:///C:/private/report.pdf"});
   await assert.rejects(capturePage(f.api, settings, f.fetcher), /일반 웹페이지/);
