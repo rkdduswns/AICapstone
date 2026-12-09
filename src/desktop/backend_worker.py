@@ -29,7 +29,8 @@ def _worker_streams():
             stream.close()
 
 
-def run_worker(port: int, db_path: Path | None, owner_pid: int, stop_event: str) -> int:
+def run_worker(port: int, db_path: Path | None, owner_pid: int, stop_event: str, *,
+               pause_new_database: bool = False) -> int:
     """종료 권한을 확인하고 포트를 선점한 후에만 기존 HTTP 서버와 저장소를 시작한다."""
     if (type(port) is not int or not 1 <= port <= 65535
             or type(owner_pid) is not int or not 1 <= owner_pid <= 0xFFFFFFFF):
@@ -68,7 +69,7 @@ def run_worker(port: int, db_path: Path | None, owner_pid: int, stop_event: str)
 
                 if stop_requested.is_set():
                     return 0
-                store = ActivityStore(db_path) if db_path is not None else None
+                store = ActivityStore(db_path, pause_new_database=pause_new_database)
                 app = create_app(activity_store=store, browser_token=startup_browser_token(db_path))
                 config = uvicorn.Config(
                     app, host="127.0.0.1", port=port, access_log=False, log_config=None,

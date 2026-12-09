@@ -184,6 +184,8 @@ test("늦게 표시된 본문은 원래 URL에 한 번만 연결하고, 대기 �
 test("로컬 파일과 내부 페이지는 네트워크 요청 전에 거부한다", async () => {
   const f = fixture(); f.setTab({id: 1, url: "file:///C:/private/report.pdf"});
   await assert.rejects(capturePage(f.api, settings, f.fetcher), /일반 웹페이지/);
+  f.setTab({id: 1, url: "http://127.0.0.1:8765/browser/setup?extension=" + "a".repeat(32) + "#" + "k".repeat(43)});
+  await assert.rejects(capturePage(f.api, settings, f.fetcher), /일반 웹페이지/);
   assert.equal(f.calls.length, 0);
 });
 test("잘못된 토큰과 활성 작업 변경은 오류로 안내한다", async () => {
@@ -246,6 +248,13 @@ test("한 번 허용한 탭 권한으로 처음 방문한 사이트의 URL을 �
   assert.equal(f.calls.length, 0);
 
   tabs = true;
+  await link();
+  assert.equal(f.calls.length, 0); // 리디렉션 도중의 URL은 저장하지 않는다.
+  f.setTab({...tab, status: "complete", pendingUrl: origin + "/redirect"});
+  await link();
+  assert.equal(f.calls.length, 0);
+  tab.status = "complete";
+  f.setTab(tab);
   await link();
   assert.deepEqual(f.calls.map(call => new URL(call.url).pathname), ["/activity/current", "/browser/source"]);
   assert.equal(JSON.parse(f.calls[1].options.body).url, tab.url);

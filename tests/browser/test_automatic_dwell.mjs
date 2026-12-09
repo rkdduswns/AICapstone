@@ -1,54 +1,147 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-test("빠르게 거친 탭은 건너뛰고 마지막 탭은 후속 이벤트 없이 자동 연결한다", async t => {
-  // 서비스 워커에 실제 확장 이벤트를 전달하고 타이머만 직접 진행한다.
+async function workerFixture(t) {
   const event = () => ({addListener(listener) { this.fire = listener; }});
-  const activated = event();
-  const installed = event(), messages = event();
-  let current = {id: 1, status: "complete", url: "https://example.test/first", title: "처음"};
-  const settings = {autoSites: ["https://example.test"], port: 8765, token: "test"};
-  const writes = [];
-  const openedTabs = [];
+  const active = event(), updates = event(), installed = event(), startup = event(), alarms = event(), changes = event();
+  const tab = {id: 1, windowId: 1, active: true, status: "complete", url: "https://example.test/first", title: "페이지"};
+  const state = {recordId: "3", process: "chrome.exe", focused: true, body: "로딩 중", reads: 0, requests: 0, pendingTabs: []};
+  const settings = {autoSites: ["https://example.test"], bodySites: [], port: 8765, token: "test"};
+  const writes = [], openedTabs = [], activatedTabs = [], scheduled = new Map();
   globalThis.chrome = {
     runtime: {id: "test", getURL: path => "chrome-extension://test/" + path,
-      onInstalled: installed, onMessage: messages},
-    tabs: {onActivated: activated, onUpdated: event(), query: async () => [current],
-      create: async tab => openedTabs.push(tab)},
-    windows: {onFocusChanged: event(), getLastFocused: async () => ({id: 1, focused: true})},
-    storage: {onChanged: event(), local: {get: async () => settings, set: async v => Object.assign(settings, v)},
+      onInstalled: installed, onMessage: event(), onStartup: startup},
+    alarms: {onAlarm: alarms, get: async name => scheduled.get(name), clear: async name => scheduled.delete(name),
+      create: async (name, value) => scheduled.set(name, value)},
+    tabs: {onActivated: active, onUpdated: updates, query: async query => query.url ? state.pendingTabs : [{...tab}],
+      get: async id => state.pendingTabs.find(tab => tab.id === id),
+      update: async (id, options) => activatedTabs.push({id, ...options}), create: async tab => openedTabs.push(tab)},
+    windows: {onFocusChanged: event(), getLastFocused: async () => ({id: 1, focused: state.focused})},
+    storage: {onChanged: changes, local: {get: async () => settings, set: async v => Object.assign(settings, v),
+      setAccessLevel: async value => assert.deepEqual(value, {accessLevel: "TRUSTED_CONTEXTS"})},
       session: {set: async () => {}}},
-    permissions: {contains: async () => true, onAdded: event(), onRemoved: event()},
+    permissions: {contains: async permission => !permission.permissions, onAdded: event(), onRemoved: event()},
+    scripting: {executeScript: async () => {
+      state.reads++;
+      return [{result: {url: tab.url, text: state.body, truncated: false}}];
+    }},
   };
   t.after(() => { delete globalThis.chrome; });
-  const timers = new Set();
+  let clock = 1000;
+  t.mock.method(Date, "now", () => clock);
+  const timers = new Map();
   t.mock.method(globalThis, "setTimeout", (callback, delay) => {
-    assert.equal(delay, 2000);
-    timers.add(callback);
+    timers.set(callback, delay);
     return callback;
   });
   t.mock.method(globalThis, "clearTimeout", callback => timers.delete(callback));
+  const tick = async delay => {
+    assert.equal(timers.size, 1);
+    const [[callback, due]] = timers;
+    assert.equal(due, delay);
+    timers.delete(callback);
+    clock += due;
+    await callback();
+  };
   t.mock.method(globalThis, "fetch", async (url, options) => {
+    state.requests++;
     if (options.body) writes.push(JSON.parse(options.body));
     const data = url.endsWith("/activity/current") ? {
-      collection_status: "collecting", record_id: "3", window: {process_name: "chrome.exe"},
-    } : {id: 1, activity_record_id: "3"};
+      collection_status: "collecting", record_id: state.recordId, window: {process_name: state.process},
+    } : {id: Number(state.recordId), activity_record_id: state.recordId};
     return {ok: true, json: async () => ({ok: true, error: null, data})};
   });
-  await import("../../src/browser/extension/worker.mjs");
-  activated.fire();
-  current = {...current, id: 2, url: "https://example.test/second", title: "두 번째"};
-  activated.fire();
-  assert.equal(timers.size, 1);
-  assert.deepEqual(writes, []);
-  await [...timers][0]();
-  assert.deepEqual(writes.map(source => source.url), [current.url]);
-  await installed.fire({reason: "update"});
-  assert.deepEqual(openedTabs, []);
-  settings.token = "";
-  await installed.fire({reason: "update"});
-  await installed.fire({reason: "install"});
-  assert.deepEqual(openedTabs, [{url: "chrome-extension://test/popup.html?setup"}]);
+  await import("../../src/browser/extension/worker.mjs?" + encodeURIComponent(t.name));
+  return {active, updates, installed, startup, alarms, changes, tab, state, settings, writes, openedTabs, activatedTabs, scheduled, timers, tick};
+}
+
+test("거쳐간 탭과 로딩 중 주소는 건너뛰고, 완료한 주소가 2초 유지되어야 연결한다", async t => {
+  const f = await workerFixture(t);
+  await f.active.fire(f.tab);
+  Object.assign(f.tab, {id: 2, url: "https://example.test/intermediate", status: "loading"});
+  await f.active.fire(f.tab);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.state.requests, 0);
+  Object.assign(f.tab, {url: "https://example.test/articleView.html?idxno=123456", status: "complete"});
+  await f.updates.fire(f.tab.id, {status: "complete"}, f.tab);
+  await f.tick(2000);
+  assert.deepEqual(f.writes.map(source => source.url), [f.tab.url]);
+  await f.updates.fire(99, {status: "loading"}, {...f.tab, windowId: 99});
+  await f.tick(3000);
+  assert.equal(f.writes.length, 1);
+  f.tab.url = "https://example.test/articleView.html?idxno=123457"; // SPA에서 탭 이벤트가 누락된 경우
+  await f.tick(3000);
+  assert.equal(f.writes.length, 1);
+  await f.tick(2000);
+  assert.equal(f.writes[1].url, f.tab.url);
+});
+
+test("현재 탭의 새 작업과 늦게 바뀐 본문을 다시 연결하고 그대로인 본문은 재전송하지 않는다", async t => {
+  const f = await workerFixture(t);
+  f.settings.bodySites = [...f.settings.autoSites];
+  await f.startup.fire();
+  const bodies = () => f.writes.filter(item => item.content_text).map(item => [item.browser_source_id, item.content_text]);
+  await f.tick(2000);
+  f.state.body = "나중에 표시된 기사";
+  await f.tick(3000);
+  await f.tick(3000);
+  assert.equal(f.state.reads, 1);
+  await f.tick(3000);
+  assert.deepEqual(bodies(), [[3, "로딩 중"], [3, f.state.body]]);
+  for (let i = 0; i < 3; i++) await f.tick(3000);
+  assert.equal(f.state.reads, 3);
+  assert.equal(bodies().length, 2);
+  f.state.process = "winword.exe";
+  await f.tick(3000);
+  assert.equal(f.state.reads, 3);
+  f.state.process = "chrome.exe";
+  f.state.recordId = "4"; // 브라우저 탭에서는 아무런 이벤트도 발생하지 않는다.
+  await f.tick(3000);
+  assert.deepEqual(f.writes.slice(-2), [
+    {browser: "chrome", url: f.tab.url, page_title: f.tab.title, record_id: "4"},
+    {browser_source_id: 4, content_text: f.state.body, truncated: false},
+  ]);
+  f.state.focused = false;
+  const requests = f.state.requests;
+  await f.tick(3000);
+  assert.equal(f.timers.size, 0);
+  await f.alarms.fire({name: "check-focused-source"});
+  assert.equal(f.state.requests, requests);
+  f.state.focused = true;
+  await f.alarms.fire({name: "check-focused-source"});
+  f.settings.excludedSites = [...f.settings.autoSites];
+  await f.changes.fire({excludedSites: {}}, "local");
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.state.requests, requests);
+});
+
+test("이전 설정을 유지하고 연결·자동 허용 프로필에만 복구 알람을 둔다", async t => {
+  const f = await workerFixture(t);
+  await f.installed.fire({reason: "update"});
+  assert.deepEqual(f.openedTabs, []);
+  assert.deepEqual([...f.scheduled.values()], [{periodInMinutes: 0.5}]);
+  f.settings.autoSites = [];
+  await f.changes.fire({autoSites: {}}, "local");
+  assert.equal(f.scheduled.size, 0);
+  f.settings.token = "";
+  await f.installed.fire({reason: "update"});
+  await f.installed.fire({reason: "install"});
+  assert.deepEqual(f.openedTabs, [{url: "chrome-extension://test/popup.html?setup"}]);
+});
+
+test("통합 설치가 기다리면 올바른 연결 탭을 활성화하고 키 선택 탭을 열지 않는다", async t => {
+  const f = await workerFixture(t);
+  f.settings.token = "";
+  const id = "ac".repeat(16);
+  chrome.runtime.id = id;
+  const url = "http://127.0.0.1:9876/browser/setup?extension=" + id + "#" + "x".repeat(43);
+  f.state.pendingTabs = [{id: 5, url: url.replace(id, "c".repeat(32))}, {id: 8, url, incognito: true}, {id: 9, url}];
+  await f.installed.fire({reason: "install"});
+  assert.deepEqual(f.openedTabs, []);
+  assert.deepEqual(f.activatedTabs, [{id: 9, active: true}]);
+  f.state.pendingTabs.pop();
+  await f.installed.fire({reason: "update"});
+  assert.deepEqual(f.openedTabs, [{url: "chrome-extension://test/popup.html?setup"}]);
 });
 
 test("사용자가 팝업에서 선택한 원래 창·탭의 URL과 본문을 워커에서 끝까지 등록한다", async t => {
@@ -59,7 +152,8 @@ test("사용자가 팝업에서 선택한 원래 창·탭의 URL과 본문을 �
   let foreground = true;
   const posts = [];
   globalThis.chrome = {
-    runtime: {id: "fixture", getURL: () => popup, onInstalled: event(), onMessage: messages},
+    runtime: {id: "fixture", getURL: () => popup, onInstalled: event(), onMessage: messages, onStartup: event()},
+    alarms: {onAlarm: event()},
     tabs: {onActivated: event(), onUpdated: event(), query: async () => [tab]},
     windows: {onFocusChanged: event(), getLastFocused: async () => ({id: 2, focused: foreground})},
     permissions: {onAdded: event(), onRemoved: event()},

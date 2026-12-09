@@ -1,5 +1,6 @@
 import {CaptureError, captureErrorMessage} from "./capture.mjs";
-import {automaticSiteAccess} from "./automatic.mjs";
+import {automaticSiteAccess, webHosts} from "./automatic.mjs";
+import {activateInstallerTab, pendingInstallerTab} from "./installer.mjs";
 
 const port = document.getElementById("port");
 const token = document.getElementById("token");
@@ -55,6 +56,7 @@ async function saveConnection() {
     }
     await chrome.storage.local.set({port: value, token: key});
     paired = true;
+    document.getElementById("wizard-hint").hidden = resumeSetup.hidden = true;
     await renderSites();
     status.textContent = legacy ? "설정을 저장했습니다. 연결 키를 확인하려면 최신 Backend를 실행해 주세요." :
       "Backend 연결을 확인하고 설정을 저장했습니다.";
@@ -66,6 +68,15 @@ async function saveConnection() {
 }
 // 파일 대화상자가 떠도 사라지지 않는 확장 설정 탭에서 키를 선택한다.
 const setup = new URLSearchParams(location.search).has("setup");
+const resumeSetup = document.getElementById("resume-setup");
+document.getElementById("wizard-hint").hidden = paired;
+if (!paired) resumeSetup.hidden = !await pendingInstallerTab(chrome);
+resumeSetup.addEventListener("click", async () => {
+  if (!await activateInstallerTab(chrome)) {
+    resumeSetup.hidden = true;
+    status.textContent = "강써치의 통합 설정에서 ‘선택한 설정 적용’을 눌러 주세요.";
+  }
+});
 document.getElementById("open-key").hidden = setup;
 document.getElementById("key-picker").hidden = !setup;
 document.getElementById("setup-hint").hidden = !setup;
@@ -114,17 +125,28 @@ capture.addEventListener("click", () => connectPage(true));
 
 // URL만 연결하는 전역 권한과 본문을 읽는 사이트별 호스트 권한을 각각 사용자 클릭에서 요청한다.
 const allSites = document.getElementById("all-sites");
+const allBodies = document.getElementById("all-bodies");
 const site = document.getElementById("site");
 const bodySite = document.getElementById("body-site");
+const siteStatus = document.getElementById("site-status");
 const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
 const url = tab?.url && !tab.incognito && /^https?:\/\//i.test(tab.url) ? new URL(tab.url) : null;
 const tabsPermission = {permissions: ["tabs"]};
 let access;
 async function renderSites() {
-  access = url ? await automaticSiteAccess(chrome, url)
-    : {allSites: await chrome.permissions.contains(tabsPermission)};
+  // 설정 탭에서도 전역 선택 상태를 표시한다.
+  access = await automaticSiteAccess(chrome, url);
+  siteStatus.hidden = !url;
+  if (url) {
+    const state = !paired ? "강써치 연결 필요" : access.missingHost ? "브라우저 사이트 접근 권한 필요" :
+      access.body ? "URL·본문 자동 저장 켜짐" : access.enabled ? "URL 자동 저장 켜짐 / 본문 자동 저장 꺼짐" :
+      "URL·본문 자동 저장 꺼짐";
+    siteStatus.textContent = "현재 사이트 · " + state;
+  }
   allSites.textContent = access.allSites ? "모든 사이트 URL 자동 연결 끄기" : "모든 사이트 URL 자동 연결 켜기";
   allSites.disabled = !access.allSites && !paired;
+  allBodies.textContent = access.allBodies ? "모든 사이트 본문 자동 저장 끄기" : "모든 사이트 본문 자동 저장 켜기";
+  allBodies.disabled = !access.allBodies && !paired;
   site.textContent = !url ? "일반 웹페이지에서 사이트 설정 가능" :
     access.enabled ? "이 사이트 자동 연결 끄기" : "이 사이트 자동 연결 켜기";
   site.disabled = !url || (!paired && !access.enabled);
@@ -134,22 +156,45 @@ async function renderSites() {
   link.disabled = capture.disabled = !url || !paired;
 }
 await renderSites();
-if (!paired) status.textContent = "강써치의 연결 키 파일을 선택하거나 토큰을 입력하고 저장해 주세요.";
+if (!paired) status.textContent = "직접 연결하려면 연결 키를 선택하거나 토큰을 입력하고 저장해 주세요.";
 
 allSites.addEventListener("click", async () => {
   if (access.allSites) {
+    await disableGlobalBody();
+    await chrome.storage.local.set({allUrls: false});
     await chrome.permissions.remove(tabsPermission);
   } else if (!await chrome.permissions.request(tabsPermission)) {
     status.textContent = "탭 권한을 허용하면 모든 사이트의 URL을 자동으로 연결할 수 있습니다.";
     return;
+  } else {
+    await chrome.storage.local.set({allUrls: true});
   }
   await renderSites();
   status.textContent = access.allSites ? "전경 탭의 URL 자동 연결을 켰습니다." : "모든 사이트 URL 자동 연결을 껐습니다.";
 });
+async function disableGlobalBody() {
+  const {globalBody} = await chrome.storage.local.get("globalBody");
+  if (!globalBody) return;
+  await chrome.storage.local.set({globalBody: false});
+  await chrome.permissions.remove({origins: webHosts});
+}
+allBodies.addEventListener("click", async () => {
+  if (access.allBodies) {
+    await disableGlobalBody();
+  } else {
+    if (!await chrome.permissions.request({permissions: ["tabs"], origins: webHosts})) {
+      status.textContent = "모든 사이트 본문을 저장하려면 브라우저의 사이트 접근을 허용해 주세요.";
+      return;
+    }
+    await chrome.storage.local.set({allUrls: true, globalBody: true});
+  }
+  await renderSites();
+  status.textContent = access.allBodies ? "허용한 전경 웹페이지의 URL과 본문을 자동 저장합니다." : "모든 사이트 본문 자동 저장을 껐습니다.";
+});
 if (url) {
   const {origin} = url;
   const origins = [url.protocol + "//" + url.hostname + "/*"];
-  const readSites = () => chrome.storage.local.get({autoSites: [], bodySites: [], excludedSites: []});
+  const readSites = () => chrome.storage.local.get({autoSites: [], bodySites: [], excludedSites: [], bodyExcludedSites: []});
   site.addEventListener("click", async () => {
     if (!access.enabled && !access.allSites && !await chrome.permissions.request({origins})) return;
     const {autoSites, bodySites, excludedSites} = await readSites();
@@ -167,10 +212,12 @@ if (url) {
       status.textContent = "브라우저에서 이 사이트의 접근을 허용하면 본문을 저장할 수 있습니다.";
       return;
     }
-    const {autoSites, bodySites, excludedSites} = await readSites();
+    const {autoSites, bodySites, excludedSites, bodyExcludedSites} = await readSites();
     const others = bodySites.filter(value => value !== origin);
     // 이 사이트의 본문 허용 한 번으로 URL과 본문을 같은 작업에 연결한다. 다른 사이트의 권한은 건드리지 않는다.
-    const changes = {bodySites: access.body ? others : [...others, origin]};
+    const otherExclusions = bodyExcludedSites.filter(value => value !== origin);
+    const changes = {bodySites: access.body ? others : [...others, origin],
+      bodyExcludedSites: access.body ? [...otherExclusions, origin] : otherExclusions};
     if (!access.body && !access.enabled) {
       if (!access.allSites && !autoSites.includes(origin)) changes.autoSites = [...autoSites, origin];
       changes.excludedSites = excludedSites.filter(value => value !== origin);

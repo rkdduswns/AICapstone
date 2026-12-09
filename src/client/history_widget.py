@@ -77,8 +77,9 @@ class HistoryWidget(QWidget):
         layout.addWidget(self.sources)
         self.activities = QListWidget()
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.materials = MaterialLinks()
+        self.materials = MaterialLinks(port=port)
         self.materials.body_requested.connect(self._open_web_source)
+        self.materials.url_restored.connect(self._article_restored)
         self.activities.itemDoubleClicked.connect(self._open_details)
         self.activities.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
         self.activities.currentRowChanged.connect(self._show_materials)
@@ -96,6 +97,7 @@ class HistoryWidget(QWidget):
         """재연결 시 이전 서버의 선택·요청·표시를 비운다."""
         for dialog in self.findChildren(RecordDetailsDialog):
             dialog.close()
+        self.materials.cancel_url_repair()
         for client in (self.list_client, self.delete_client, self.activity_client):
             client.close()
         self.activity_details.clear()
@@ -300,6 +302,10 @@ class HistoryWidget(QWidget):
         item = self.activities.currentItem()
         if self.connected and item and str(item.data(Qt.ItemDataRole.UserRole)) == record_id:
             self._open_details(item).show_web_source(record_id, source_id, page)
+
+    def _article_restored(self):
+        self._show_materials(self.activities.currentRow())
+        self.refresh()
 
     def refresh_materials(self):
         """차단 규칙 변경 직후 옛 대표 URL을 지운 뒤 목록과 현재 작업의 자료를 다시 읽는다."""

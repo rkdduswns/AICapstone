@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "강써치 페이지 연결",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "선택한 현재 페이지를 로컬 강써치 작업 이력에 연결합니다.",
   "permissions": [
     "activeTab",
+    "alarms",
     "scripting",
     "storage"
   ],
@@ -19,6 +20,11 @@
     "service_worker": "worker.mjs",
     "type": "module"
   },
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1/browser/setup", "http://127.0.0.1/browser/setup?extension=*"],
+    "js": ["installer-bridge.js"],
+    "run_at": "document_idle"
+  }],
   "optional_host_permissions": [
     "https://*/*",
     "http://*/*"

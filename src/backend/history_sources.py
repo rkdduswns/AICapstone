@@ -8,6 +8,7 @@ from starlette.exceptions import HTTPException
 from backend.activity_store import ActivityStore
 from backend.activity_tracker import MINIMUM_ACTIVE_SECONDS, ActivityTracker
 from shared.browser import BrowserPage
+from shared.browser_values import article_viewer_without_id
 from shared.document import (
     MAX_DOCUMENT_CONTENT_LENGTH,
     RECORD_DOCUMENT_CONTENT_PATH,
@@ -68,6 +69,14 @@ def save_linked_browser(tracker: ActivityTracker, record_id: int, browser: str,
     store = tracker.store
     previous = store.get_record_browser(record_id)
     if previous and (previous.browser, previous.url) != (browser, url):
+        if (
+            previous.browser == browser and previous.url == article_viewer_without_id(url)
+            and previous.page_title == title and "[REDACTED]" not in title
+            and store.restore_browser_url(
+                record_id, previous.id, previous.url, url, active_title=title, captured_at=captured_at
+            )
+        ):
+            return previous.id, record_id
         activity = tracker.restart_browser_visit(record_id)
         if activity is None or activity.timing is None:
             raise HTTPException(409, detail="Active browser activity changed")

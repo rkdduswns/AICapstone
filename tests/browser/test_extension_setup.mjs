@@ -20,10 +20,11 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
       json: async () => ({ok: true, error: null,
         data: {service: "contexttrace-backend", api_version: 1, ...(verify && {connected: true})}})};
   });
-  const permissions = query => query.permissions || query.origins;
+  const permissions = query => [...(query.permissions || []), ...(query.origins || [])];
   globalThis.document = {getElementById: field};
   globalThis.location = {search: "?setup"};
   globalThis.chrome = {
+    runtime: {id: "ac".repeat(16)},
     tabs: {query: async () => [{id: 7, url: "https://example.test/doc"}]},
     storage: {
       session: {get: async () => ({})}, onChanged: {addListener() {}},
@@ -33,7 +34,8 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
       },
     },
     permissions: {
-      contains: async query => permissions(query).every(p => grants.has(p)),
+      contains: async query => permissions(query).every(p => grants.has(p) ||
+        (p.startsWith("https://") && grants.has("https://*/*"))),
       request: async query => { requested.push(query); permissions(query).forEach(p => grants.add(p)); return true; },
       remove: async query => { permissions(query).forEach(p => grants.delete(p)); return true; },
     },
@@ -42,6 +44,7 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
   await import("../../src/browser/extension/popup.mjs");
   assert.equal(field("key-picker").hidden, false);
   assert.equal(field("all-sites").disabled, true);
+  assert.equal(field("site-status").textContent, "현재 사이트 · 강써치 연결 필요");
   const picker = field("key-file");
   let reads = 0;
   picker.files = [{size: 1025, text: async () => { reads++; return "oversize"; }}];
@@ -78,13 +81,16 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
   await field("all-sites").click();
   assert.deepEqual(requested, [{permissions: ["tabs"]}]);
   assert.equal(field("site").textContent, "이 사이트 자동 연결 끄기");
+  assert.equal(field("site-status").textContent, "현재 사이트 · URL 자동 저장 켜짐 / 본문 자동 저장 꺼짐");
   await field("site").click();
   assert.deepEqual(values.excludedSites, ["https://example.test"]);
+  assert.equal(field("site-status").textContent, "현재 사이트 · URL·본문 자동 저장 꺼짐");
   await field("site").click();
   assert.deepEqual(values.excludedSites, []);
   await field("body-site").click();
   assert.deepEqual(requested.at(-1), {origins: ["https://example.test/*"]});
   assert.deepEqual(values.bodySites, ["https://example.test"]);
+  assert.equal(field("site-status").textContent, "현재 사이트 · URL·본문 자동 저장 켜짐");
   await field("all-sites").click();
   assert.ok(!grants.has("tabs"));
   assert.equal(field("site").textContent, "이 사이트 자동 연결 켜기");
@@ -96,4 +102,17 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
   await field("body-site").click();
   assert.deepEqual(values.bodySites, []);
   assert.deepEqual(values.autoSites, ["https://example.test"]);
+  await field("all-bodies").click();
+  assert.deepEqual(requested.at(-1), {permissions: ["tabs"], origins: ["https://*/*", "http://*/*"]});
+  assert.equal(values.globalBody, true);
+  assert.deepEqual(values.bodyExcludedSites, ["https://example.test"]);
+  assert.equal(field("body-site").textContent, "이 사이트 본문 자동 저장 켜기");
+  await field("body-site").click();
+  assert.deepEqual(values.bodyExcludedSites, []);
+  assert.deepEqual(values.bodySites, ["https://example.test"]);
+  await field("all-bodies").click();
+  assert.equal(values.globalBody, false);
+  assert.ok(!grants.has("https://*/*"));
+  assert.ok(grants.has("tabs"));
+  assert.equal(field("body-site").textContent, "이 사이트 본문 자동 저장 끄기");
 });

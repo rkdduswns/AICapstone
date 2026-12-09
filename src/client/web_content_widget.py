@@ -76,7 +76,7 @@ class WebContentWidget(QWidget):
         if identifier is None:
             message = "작업 기록을 선택해 주세요."
         elif page is None or page.url is None:
-            message = "조회할 웹페이지 URL이 없습니다. 일반 작업·새 탭·구형 기록은 본문을 요청하지 않습니다."
+            message = "연결된 URL이 없습니다."
         else:
             message = "웹 본문 조회 대기"
         self.status.setText(message)

@@ -2,14 +2,15 @@
 
 from dataclasses import asdict
 from pathlib import PureWindowsPath
+from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, Query, Request
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException
 
 from backend.privacy_settings import normalize_blocked_processes, read_blocked_urls
 from shared.browser import UrlBlockRule
-from shared.browser_values import url_rules_etag
+from shared.browser_values import article_viewer_without_id, normalize_http_url, url_rules_etag
 from shared.clipboard import (
     CLIPBOARD_ENTRIES_LIMIT,
     RECORD_CLIPBOARD_PATH,
@@ -28,6 +29,15 @@ from shared.privacy import (
     PrivacyState,
     RecordingStatus,
 )
+
+
+class BrowserUrlCorrection(BaseModel):
+    """선택한 작업·출처의 기존 주소와 사용자가 확인한 원문 주소."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_id: int = Field(ge=1, le=2**63 - 1)
+    expected_url: str = Field(min_length=1, max_length=4096)
+    corrected_url: str = Field(min_length=1, max_length=4096)
 
 
 class PausedRequest(BaseModel):
@@ -70,6 +80,14 @@ class BlockedProcessesRequest(BaseModel):
         return normalize_blocked_processes(names)
 
 
+async def desktop_request(request: Request) -> None:
+    """브라우저에서 보낸 요청을 거부하고 데스크톱의 변경 요청은 JSON으로만 받는다."""
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if (request.headers.get("origin") is not None or request.headers.get("x-contexttrace-client") != "desktop"
+            or (request.method != "GET" and content_type != "application/json")):
+        raise HTTPException(403)
+
+
 def install_client_routes(app: FastAPI) -> None:
     """별도 가상 응답 없이 실제 Backend 상태와 저장 내용을 Client 규격으로 반환한다."""
     def state() -> dict:
@@ -86,15 +104,37 @@ def install_client_routes(app: FastAPI) -> None:
             RecordingStatus(reason == "allowed", reason),
         )))
 
-    async def desktop_write(request: Request) -> None:
-        """브라우저 Origin 요청과 전용 JSON 헤더 없는 설정 변경은 적용 전에 거부한다."""
-        if (request.headers.get("origin") is not None
-                or request.headers.get("x-contexttrace-client") != "desktop"
-                or request.headers.get("content-type", "").split(";")[0].strip().lower()
-                != "application/json"):
+    @app.put("/records/{record_id}/browser-url", dependencies=[Depends(desktop_request)])
+    async def restore_browser_url(record_id: int, payload: BrowserUrlCorrection):
+        """사용자가 고른 과거 작업 한 건에 기존 뷰어가 잃어버린 공개 기사 번호만 복원한다."""
+        if not 0 < record_id <= 2**63 - 1:
+            raise HTTPException(422)
+        store = app.state.activity_tracker.store
+        policy = app.state.browser_privacy_policy
+        record = store.get_record(record_id)
+        source = store.get_record_browser(record_id, payload.source_id)
+        if record is None or source is None:
+            raise HTTPException(404)
+        if (policy.collection_paused or policy.is_blocked(record.application, record.process_name)
+                or any(policy.contains_sensitive_data(text) for text in (
+                    source.page_title, record.window_title, unquote(payload.corrected_url),
+                    unquote(payload.expected_url)))):
             raise HTTPException(403)
+        try:
+            normalize_http_url(payload.corrected_url)  # 인증 정보 또는 모호한 주소는 교정에도 사용하지 않는다.
+            url = policy.sanitize_browser_url(payload.corrected_url)
+        except ValueError as exc:
+            raise HTTPException(422) from exc
+        if article_viewer_without_id(url) != payload.expected_url:
+            raise HTTPException(422)
+        if any(policy.is_blocked_url(value) for value in (source.url, payload.expected_url, payload.corrected_url, url)):
+            raise HTTPException(403)
+        if not store.restore_browser_url(record_id, source.id, payload.expected_url, url):
+            raise HTTPException(409)
+        return {"ok": True, "data": {"record_id": str(record_id), "source_id": source.id, "url": url},
+                "error": None}
 
-    @app.put("/records/{record_id}/original-file", dependencies=[Depends(desktop_write)])
+    @app.put("/records/{record_id}/original-file", dependencies=[Depends(desktop_request)])
     async def designate_original(record_id: int, payload: dict):
         """파일 선택기의 경로만 저장하며 HTTP로 받은 경로를 열지 않는다."""
         path = payload.get("file_path")
@@ -132,25 +172,25 @@ def install_client_routes(app: FastAPI) -> None:
         """현재 설정과 서버가 확인한 기록 가능 상태를 한 응답으로 제공한다."""
         return state()
 
-    @app.put(PAUSED_PATH, dependencies=[Depends(desktop_write)])
+    @app.put(PAUSED_PATH, dependencies=[Depends(desktop_request)])
     async def change_paused(payload: PausedRequest):
         """커밋된 목표값을 적용하며 중복 요청을 토글 명령으로 해석하지 않는다."""
         app.state.update_privacy_settings({"paused": payload.paused})
         return state()
 
-    @app.put(BLOCKED_PROCESSES_PATH, dependencies=[Depends(desktop_write)])
+    @app.put(BLOCKED_PROCESSES_PATH, dependencies=[Depends(desktop_request)])
     async def change_processes(payload: BlockedProcessesRequest):
         """차단 목록만 지속 저장하고 다른 필드의 최신 저장 값을 함께 적용한다."""
         app.state.update_privacy_settings({"blocked_processes": payload.blocked_processes})
         return state()
 
-    @app.put(CLIPBOARD_SETTING_PATH, dependencies=[Depends(desktop_write)])
+    @app.put(CLIPBOARD_SETTING_PATH, dependencies=[Depends(desktop_request)])
     async def change_clipboard(payload: ClipboardSettingRequest):
         """사용 여부를 저장·적용하며 기존 복사 기록은 삭제하지 않는다."""
         app.state.update_privacy_settings({"clipboard_enabled": payload.clipboard_enabled})
         return state()
 
-    @app.put(BLOCKED_URLS_PATH, dependencies=[Depends(desktop_write)])
+    @app.put(BLOCKED_URLS_PATH, dependencies=[Depends(desktop_request)])
     async def change_blocked_urls(payload: BlockedUrlsRequest, request: Request):
         """조건부 변경은 클라이언트가 읽은 URL 규칙이 현재 값과 같을 때만 적용한다."""
         expected = request.headers.get("if-match")

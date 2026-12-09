@@ -25,6 +25,7 @@ from starlette.exceptions import HTTPException
 
 from backend.activity_store import ActivityStore
 from backend.activity_tracker import ActivityTracker
+from backend.browser_setup import EXTENSION_ORIGIN, install_browser_setup_routes
 from backend.client_api import install_client_routes
 from backend.clipboard_collector import ClipboardCollector
 from backend.document_extractor import (
@@ -435,7 +436,7 @@ def create_app(
     )
 
     app.add_middleware(
-        CORSMiddleware, allow_origins=[], allow_origin_regex=r"chrome-extension://[a-p]{32}",
+        CORSMiddleware, allow_origins=[], allow_origin_regex=EXTENSION_ORIGIN,
         allow_methods=["POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"],
         # 확장이 같은 방문을 다시 확인할 수 있도록 대기 시간과 시작 시각을 제공한다.
         expose_headers=["Retry-After", "X-ContextTrace-Visit-Start"], allow_credentials=False,
@@ -443,6 +444,7 @@ def create_app(
     app.state.activity_store = activity_store
     app.state.browser_privacy_policy = policy
     app.state.update_privacy_settings = update_settings
+    install_browser_setup_routes(app)
     install_client_routes(app)
     install_source_routes(app)
 
@@ -1452,6 +1454,11 @@ def create_app(
             if page is None or page.id != payload.browser_source_id:
                 raise HTTPException(409)
             require_browser_activity(tracker, linked_record_id, page.browser)
+
+        # 전경 탭을 정기적으로 확인해도 동일한 캡처의 색인·시각을 교체하지 않는다.
+        existing = store.unchanged_browser_capture(payload.browser_source_id, linked_record_id, content_text, payload.truncated)
+        if existing is not None:
+            return {"ok": True, "data": existing, "error": None}
 
         previous_body = store.get_browser_content_record(payload.browser_source_id)
         previous_truncated = store.browser_content_truncated(payload.browser_source_id)

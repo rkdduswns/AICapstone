@@ -26,6 +26,7 @@ def main() -> None:
                         help="사용할 SQLite 파일 경로. 생략하면 사용자 데이터 폴더를 사용합니다.")
     parser.add_argument("--check-embedding", action="store_true", help="배포 E5 실제 CPU 추론 점검")
     parser.add_argument("--backend-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--pause-new-database", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--owner-pid", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--stop-event", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -33,7 +34,10 @@ def main() -> None:
         from desktop.backend_worker import run_worker
         if not args.stop_event:
             parser.error("missing worker control")
-        raise SystemExit(run_worker(args.port, args.db_path, args.owner_pid, args.stop_event))
+        raise SystemExit(run_worker(args.port, args.db_path, args.owner_pid, args.stop_event,
+                                    pause_new_database=args.pause_new_database))
+    if args.pause_new_database:
+        parser.error("--pause-new-database requires --backend-worker")
     if args.check_embedding:
         from backend.embedding import EmbeddingService
 

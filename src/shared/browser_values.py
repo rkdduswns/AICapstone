@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from ipaddress import IPv6Address
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import SplitResult, unquote_plus, urlsplit, urlunsplit
 
 from shared.browser import MAX_BLOCKED_URLS, MAX_URL_LENGTH, BrowserPage, UrlBlockRule
 
@@ -51,6 +51,41 @@ def normalize_http_url(value: str) -> str:
     if port is not None and port != (80 if parts.scheme == "http" else 443):
         host += f":{port}"
     return urlunsplit((parts.scheme, host, parts.path or "/", parts.query, parts.fragment))
+
+
+def _is_article_viewer(parts: SplitResult) -> bool:
+    return (parts.scheme in {"http", "https"}
+            and parts.hostname in {"gameple.co.kr", "www.gameple.co.kr"}
+            and parts.path == "/news/articleView.html"
+            and parts.port in {None, 80 if parts.scheme == "http" else 443})
+
+
+def article_query(parts: SplitResult) -> str:
+    """게임플 기사 뷰어에서 문서를 지정하는 단일 숫자만 허용한다. 다른 쿼리는 저장하지 않는다."""
+    if not _is_article_viewer(parts) or ";" in parts.query:
+        return ""
+    # 인코딩된 키가 같은 ID를 추가 지정하면 어느 기사를 가리키는지 단정할 수 없다.
+    identifiers = [item for item in parts.query.split("&")
+                   if unquote_plus(item.partition("=")[0]).casefold() == "idxno"]
+    if len(identifiers) == 1 and re.fullmatch(r"idxno=[0-9]{1,20}", identifiers[0]):
+        return identifiers[0]
+    return ""
+
+
+def article_viewer_without_id(url: str) -> str | None:
+    """실제 기사 번호가 있는 주소에서 이전 버전이 보존했던 공통 뷰어 경로를 얻는다."""
+    parts = urlsplit(url)
+    return parts._replace(query="", fragment="").geturl() if article_query(parts) else None
+
+
+def is_legacy_article_viewer(url: str) -> bool:
+    """기사 번호가 빠진 과거 주소만 수동 복구 대상으로 표시한다."""
+    try:
+        normalize_http_url(url)
+        parts = urlsplit(url)
+        return _is_article_viewer(parts) and parts._replace(query="", fragment="").geturl() == url
+    except (TypeError, ValueError):
+        return False
 
 
 def read_browser(value: object) -> BrowserPage | None:

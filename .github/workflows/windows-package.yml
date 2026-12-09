@@ -47,6 +47,14 @@ jobs:
       - run: python -m ruff check src tests tools
       - name: Build two standalone executables
         run: python tools/build_windows.py
+      - name: Build the per-user Windows installer
+        run: |
+          $inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $inno)) {
+            choco install innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -notin 0,3010) { throw "Inno Setup installation failed: $LASTEXITCODE" }
+          }
+          python tools/build_windows_installer.py
       - name: Check source and packaged setup scripts in Windows PowerShell
         shell: powershell
         env:
@@ -62,11 +70,12 @@ jobs:
         run: |
           python -m pip install "playwright==1.58.0"
           python -m playwright install chromium --no-shell
-      - name: Run packaged programs and verify Windows clipboard and Chromium capture
+      - name: Verify install, upgrade, Chromium onboarding, clipboard and uninstall
         env:
+          SETUP_SMOKE_RUNNER: ${{ runner.environment }}
           CLIPBOARD_SMOKE_RUNNER: ${{ runner.environment }}
           BROWSER_SMOKE_RUNNER: ${{ runner.environment }}
-        run: python tools/smoke_windows_exe.py --github-clipboard --github-browser
+        run: python tools/verify_windows_installer.py --verify-packaged-app
       - name: Verify normal Client installs Ollama once on a fresh Windows VM
         if: steps.ollama_changes.outputs.verify == 'true'
         timeout-minutes: 24
@@ -78,6 +87,13 @@ jobs:
         with:
           name: 강써치-Windows-x64
           path: dist/강써치-Windows-x64.zip
+          compression-level: 0
+          retention-days: 30
+      - name: Save verified Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: 강써치-Windows-설치
+          path: dist/강써치-설치.exe
           compression-level: 0
           retention-days: 30
       - name: Save packaging diagnostics

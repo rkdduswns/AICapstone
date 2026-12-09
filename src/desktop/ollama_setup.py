@@ -192,3 +192,13 @@ class OllamaSetup(QObject):
         self.timer.stop()
         self.view.model_client.close()
         self.online = False
+
+    def detach(self, connected: bool) -> None:
+        """자동 준비를 끄면 설치 재시도 버튼을 원래의 읽기 전용 모델 확인으로 되돌린다."""
+        self.phase = "done"
+        self.close()
+        self.view.model_client.result.disconnect(self._checked)
+        self.view.model_button.clicked.disconnect(self.retry)
+        self.view.model_button.clicked.connect(self.view._check_model)
+        self.view.model_button.setText("AI 모델 확인")
+        self.view.model_button.setEnabled(connected)

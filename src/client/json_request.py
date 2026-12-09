@@ -26,9 +26,9 @@ class JsonRequest(QObject):
         self.reply: QNetworkReply | None = None
         self.timed_out = False
 
-    def get(self, path: str) -> None:
+    def get(self, path: str, *, desktop: bool = False) -> None:
         """본문 없이 조회하며 기존 상태/기록 API의 동작을 유지한다."""
-        self._request(path)
+        self._request(path, desktop=desktop)
 
     def put(self, path: str, payload: bytes, *, if_match: str | None = None) -> None:
         """명시한 설정값을 JSON으로 전송하며 자동 재전송하지 않는다."""
@@ -43,13 +43,15 @@ class JsonRequest(QObject):
         self._request(path, method="DELETE")
 
     def _request(self, path: str, payload: bytes | None = None, method: str | None = None,
-                 *, if_match: str | None = None) -> None:
+                 *, if_match: str | None = None, desktop: bool = False) -> None:
         """고정된 loopback 주소에 요청하며 진행 중인 요청을 중복 생성하지 않는다."""
         if self.reply is not None:
             return
         self.timed_out = False
         request = QNetworkRequest(QUrl(f"http://127.0.0.1:{self.port}{path}"))
         request.setRawHeader(b"Accept", b"application/json")
+        if desktop:
+            request.setRawHeader(b"X-ContextTrace-Client", b"desktop")
         if if_match is not None:
             request.setRawHeader(b"If-Match", if_match.encode("ascii"))
         # 다른 주소로의 이동을 따르지 않고 API 오류로 처리한다.

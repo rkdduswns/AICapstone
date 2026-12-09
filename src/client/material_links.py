@@ -1,15 +1,25 @@
 """작업에 등록된 파일과 웹 주소를 사용자가 선택했을 때만 연다."""
 
+import json
 import re
 from html import escape
 from pathlib import PureWindowsPath
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QFileInfo, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QTextOption
-from PySide6.QtWidgets import QMessageBox, QTextBrowser
+from PySide6.QtWidgets import QInputDialog, QMessageBox, QTextBrowser
 
+from client.json_request import JsonRequest
 from client.time_values import format_timestamp
-from shared.browser_values import normalize_http_url, read_browser
+from shared.browser_values import (
+    article_query,
+    article_viewer_without_id,
+    is_legacy_article_viewer,
+    normalize_http_url,
+    read_browser,
+)
+from shared.protocol import DEFAULT_PORT
 from shared.records import valid_primary_path
 
 # 문서·미디어는 기본 앱으로 열고 실행 파일·바로가기 등은 폴더만 연다.
@@ -49,15 +59,22 @@ class MaterialLinks(QTextBrowser):
     """현재 작업의 자료만 링크로 표시하고 HTML처럼 보이는 제목도 원문으로 보존한다."""
 
     body_requested = Signal(str, object, object)
+    url_restored = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, port=DEFAULT_PORT):
         super().__init__(parent)
         self.setOpenLinks(False)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.targets = {}
         self.body_targets = {}
+        self.repair_targets = {}
+        self.pending_repair = None
+        self.repair_client = JsonRequest(port, self)
+        self.repair_client.received.connect(self._repair_received)
+        self.repair_client.failed.connect(self._repair_failed)
         self.document().contentsChanged.connect(self.targets.clear)
         self.document().contentsChanged.connect(self.body_targets.clear)
+        self.document().contentsChanged.connect(self.repair_targets.clear)
         self.anchorClicked.connect(self._open)
 
     def show_materials(self, record_id, original, documents=(), web_pages=(), *, primary=None, detailed=False):
@@ -69,7 +86,7 @@ class MaterialLinks(QTextBrowser):
             if (not isinstance(row, dict) or type(row.get("context_id")) is not int
                     or str(row["context_id"]) != str(record_id)):
                 raise ValueError("다른 작업의 자료입니다.")
-        entries, targets, body_targets, urls = {}, {}, {}, []
+        entries, targets, body_targets, repair_targets, urls = {}, {}, {}, {}, []
 
         def add(kind, value, heading, note=None):
             if not isinstance(value, str):
@@ -118,7 +135,12 @@ class MaterialLinks(QTextBrowser):
             captured = format_timestamp(row["captured_at"]) if show_time and row.get("captured_at") else ""
             status = ""
             if row.get("has_content") is False:
-                status = "본문 미수집"
+                status = "URL만 저장됨"
+                source_id = row.get("id")
+                if type(source_id) is int and 0 < source_id < 2**63 and is_legacy_article_viewer(row["url"]):
+                    action = QUrl(f"gangsearch://repair-article/{row['context_id']}/{source_id}")
+                    repair_targets[action] = (str(record_id), source_id, row["url"])
+                    status += f' · <a href="{action.toString()}">기사 주소 복구</a>'
             elif row.get("has_content") is True:
                 status = "저장된 본문 있음"
                 source_id = row.get("id")
@@ -137,10 +159,70 @@ class MaterialLinks(QTextBrowser):
         self.setHtml("<br><br>".join("<br>".join(lines) for lines in entries.values()) or "연결된 자료가 없습니다.")
         self.targets.update(targets)
         self.body_targets.update(body_targets)
+        self.repair_targets.update(repair_targets)
         return tuple(dict.fromkeys(urls))
+
+    def cancel_url_repair(self):
+        self.pending_repair = None
+        self.repair_client.close()
+
+    def _repair_url(self, action):
+        if self.pending_repair is not None:
+            return
+        target = self.repair_targets[action]
+        record_id, source_id, expected = target
+        value, accepted = QInputDialog.getText(self, "기사 주소 복구", "브라우저에서 복사한 원문 기사 주소를 붙여넣으세요.")
+        if not accepted or self.repair_targets.get(action) != target:
+            return
+        try:
+            supplied = value.strip()
+            normalized = normalize_http_url(supplied)
+            if article_viewer_without_id(normalized) != normalize_http_url(expected):
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(self, "기사 주소 복구", "같은 사이트의 기사 번호(idxno)가 포함된 주소를 입력하세요.")
+            return
+        canonical = expected + "?" + article_query(urlsplit(normalized))
+        self.pending_repair = (action, target, canonical)
+        payload = {"source_id": source_id, "expected_url": expected, "corrected_url": supplied}
+        self.repair_client.put(f"/records/{record_id}/browser-url", json.dumps(payload).encode("utf-8"))
+
+    def _repair_received(self, payload):
+        if self.pending_repair is None:
+            return
+        _, target, canonical = self.pending_repair
+        try:
+            body = json.loads(payload)
+            if (not isinstance(body, dict) or body.get("ok") is not True or "error" not in body
+                    or body["error"] is not None or body.get("data") != {
+                        "record_id": target[0], "source_id": target[1], "url": canonical}):
+                raise ValueError
+        except (TypeError, ValueError):
+            self._repair_failed("response", 0)
+            return
+        self.pending_repair = None
+        self.url_restored.emit()
+
+    def _repair_failed(self, reason, status):
+        if self.pending_repair is None:
+            return
+        action, target, _ = self.pending_repair
+        self.pending_repair = None
+        if self.repair_targets.get(action) != target:
+            return
+        message = {
+            403: "수집이 일시 정지되었거나 이 주소가 개인정보 설정에 의해 차단되었습니다.",
+            404: "선택한 작업이나 자료를 찾을 수 없습니다.",
+            409: "자료가 변경되었거나 이미 본문이 저장되어 있습니다. 연결 자료를 다시 확인하세요.",
+            422: "같은 사이트의 기사 번호(idxno)가 포함된 원문 주소를 확인하세요.",
+        }.get(status, "저장 결과를 확인할 수 없습니다. 연결 자료를 다시 확인하세요.")
+        QMessageBox.warning(self, "기사 주소 복구", message)
 
     def _open(self, url):
         """선택이 바뀌거나 규칙이 갱신된 뒤에는 이전 화면의 링크를 열지 않는다."""
+        if url in self.repair_targets:
+            self._repair_url(url)
+            return
         if url in self.body_targets:
             self.body_requested.emit(*self.body_targets[url])
             return

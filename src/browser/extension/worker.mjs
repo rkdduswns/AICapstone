@@ -1,47 +1,120 @@
 import {captureErrorMessage, capturePage} from "./capture.mjs";
-import {linkActiveSource} from "./automatic.mjs";
+import {focusedSource, linkActiveSource, samePage} from "./automatic.mjs";
+import {activateInstallerTab, openInstallerTab} from "./installer.mjs";
 
+let installerHandoff;
 // 첫 설치와 이전 버전에서 아직 연결하지 않은 프로필에만 설정을 한 번 안내한다.
 chrome.runtime.onInstalled.addListener(async ({reason}) => {
   if (reason !== "install" && reason !== "update") return;
+  await startProfile();
+  if (await activateInstallerTab(chrome) || await installerHandoff) return;
   const {token, setupPromptShown} = await chrome.storage.local.get(["token", "setupPromptShown"]);
   if (token || setupPromptShown) return;
   await chrome.storage.local.set({setupPromptShown: true});
   await chrome.tabs.create({url: chrome.runtime.getURL("popup.html?setup")});
 });
 
-/** 탭·창이 바뀌면 앞선 전송을 취소하고, 마지막 변화 후 2초 머문 페이지 한 건만 확인한다. */
-let timer, revision = 0;
-function update() {
-  const visit = ++revision;
-  clearTimeout(timer);
-  timer = setTimeout(async () => {
-    const current = () => visit === revision;
-    let notice;
-    try {
-      const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
-      const result = await linkActiveSource(chrome, browser, fetch, current);
-      if (result) notice = result.hasText ? "URL과 본문을 연결했습니다." :
-        result.requestedBody ? "URL을 연결했습니다. 저장할 수 있는 본문을 찾지 못했습니다." : "URL을 연결했습니다.";
-    } catch (error) {
-      notice = captureErrorMessage(error);
-    }
-    // 이미 떠난 탭의 실패나 주소·작업 ID·본문을 세션에 남기지 않는다.
-    if (current() && notice) await chrome.storage.session.set({automaticNotice: notice});
-  }, 2000);
+const ALARM = "check-focused-source";
+const DWELL_MS = 2000;
+const POLL_MS = 3000;
+let timer, revision = 0, watching = false, windowId, lastNotice;
+
+async function showNotice(message) {
+  if (!message || message === lastNotice) return;
+  lastNotice = message;
+  await chrome.storage.session.set({automaticNotice: message});
 }
-chrome.tabs.onActivated.addListener(update);
-chrome.tabs.onUpdated.addListener((_id, change, tab) => {
-  // 문서 재로드 없는 페이지 이동도 새 URL로 연결한다.
-  if (tab.active && (change.url || change.status)) update();
+
+function stop() {
+  revision++;
+  clearTimeout(timer);
+  watching = false;
+  windowId = undefined;
+}
+
+// 주소·본문은 저장하지 않고 이 전경 방문의 작업과 본문 지문만 메모리에서 비교한다.
+async function update() {
+  stop();
+  const visit = revision;
+  const current = () => visit === revision;
+  watching = true;
+  const {token} = await chrome.storage.local.get("token");
+  if (!current()) return;
+  if (!token) { stop(); return; }
+  async function check(previous, checkpoint, failures) {
+    if (!current()) return;
+    let page;
+    try {
+      page = await focusedSource(chrome);
+      if (!current()) return;
+      if (!page) { stop(); return; }
+      windowId = page.tab.windowId;
+      if (!samePage(page, previous)) {
+        // 탭 이벤트를 받지 못한 SPA 주소 변경에도 새 주소에서 온전히 2초 체류했는지 확인한다.
+        timer = setTimeout(() => check(page, {}, 0), DWELL_MS);
+        return;
+      }
+      const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
+      const result = await linkActiveSource(chrome, browser, fetch, current, page, checkpoint);
+      if (!current()) return;
+      if (result) await showNotice(result.hasText ? "URL과 본문을 연결했습니다." :
+        result.requestedBody ? "URL을 연결했습니다. 저장할 수 있는 본문을 찾지 못했습니다." : "URL을 연결했습니다.");
+      failures = 0;
+    } catch (error) {
+      if (!current()) return;
+      await showNotice(captureErrorMessage(error));
+      failures++;
+    }
+    if (!current()) return;
+    if (!page || failures >= 3) { stop(); return; }
+    timer = setTimeout(() => check(page, checkpoint, failures), POLL_MS);
+  }
+  await check(undefined, {}, 0);
+}
+
+// MV3 워커가 멈췄거나 초기 탭 이벤트가 없더라도, 자동 연결을 켠 프로필만 다시 확인한다.
+let configuration = 0;
+async function configure() {
+  const version = ++configuration;
+  const [settings, tabsAllowed] = await Promise.all([
+    chrome.storage.local.get(["token", "autoSites", "allUrls"]), chrome.permissions.contains({permissions: ["tabs"]}),
+  ]);
+  if (version !== configuration) return;
+  if (settings.token && ((tabsAllowed && settings.allUrls !== false) || settings.autoSites?.length)) {
+    const alarm = await chrome.alarms.get(ALARM);
+    if (version !== configuration) return;
+    if (!alarm) await chrome.alarms.create(ALARM, {periodInMinutes: 0.5});
+  } else {
+    await chrome.alarms.clear(ALARM);
+  }
+  if (version === configuration) await update();
+}
+async function startProfile() {
+  // 웹페이지에 주입한 스크립트에는 연결 키와 설정에 접근할 권한이 필요하지 않다.
+  await chrome.storage.local.setAccessLevel({accessLevel: "TRUSTED_CONTEXTS"});
+  await configure();
+}
+chrome.runtime.onStartup.addListener(startProfile);
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === ALARM && !watching) return update();
 });
-chrome.windows.onFocusChanged.addListener(update);
+chrome.tabs.onActivated.addListener(info => {
+  if (windowId === undefined || info.windowId === windowId) return update();
+});
+chrome.tabs.onUpdated.addListener((_id, change, tab) => {
+  if (tab.active && (windowId === undefined || tab.windowId === windowId) && (change.url || change.status)) return update();
+});
+chrome.windows.onFocusChanged.addListener(id => id === chrome.windows.WINDOW_ID_NONE ? stop() : update());
 // 브라우저 설정에서 권한을 회수해도 대기 중인 자동 전송을 즉시 무효화한다.
-chrome.permissions.onAdded.addListener(update);
-chrome.permissions.onRemoved.addListener(update);
+function settingsChanged() {
+  stop();
+  return configure();
+}
+chrome.permissions.onAdded.addListener(settingsChanged);
+chrome.permissions.onRemoved.addListener(settingsChanged);
 // 상태를 팝업에 전달하기 위한 세션 저장은 새 캡처를 일으키지 않는다.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && ["token", "port", "autoSites", "bodySites", "excludedSites"].some(key => key in changes)) update();
+  if (area === "local" && ["token", "port", "autoSites", "bodySites", "excludedSites", "bodyExcludedSites", "globalBody", "allUrls"].some(key => key in changes)) return settingsChanged();
 });
 
 /** 팝업을 닫아도 사용자가 선택한 탭의 연결은 워커가 마친다. 원래 창과 URL이 계속 전경일 때만 진행한다. */
@@ -58,6 +131,11 @@ async function captureRequestedTab(message) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message?.type === "open-installer-setup") {
+    installerHandoff = openInstallerTab(chrome, sender).catch(() => false);
+    installerHandoff.then(() => reply({}));
+    return true;
+  }
   if (message?.type !== "capture-active" || typeof message.body !== "boolean" ||
       sender.id !== chrome.runtime.id || sender.url?.split("?")[0] !== chrome.runtime.getURL("popup.html")) return;
   captureRequestedTab(message).then(result => reply({result}), error => reply({error: captureErrorMessage(error)}));

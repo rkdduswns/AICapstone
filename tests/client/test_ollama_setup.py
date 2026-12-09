@@ -15,6 +15,35 @@ MODEL = "sample/model:3b"
 ENDPOINT = "http://127.0.0.1:21434"
 
 
+def test_installer_starts_checks_on_consent_and_restores_manual_status_on_opt_out(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window = ApplicationWindow()
+    supervisor = BackendSupervisor(window, 8765, prepare_ollama=True, setup_requested=True)
+    probes = []
+    monkeypatch.setattr(window.management.model_client, "check", lambda: probes.append(True))
+    try:
+        supervisor.state = "ready_owned"
+        supervisor._connection_changed(True)
+        assert supervisor.ollama is None and not probes
+        supervisor.configure_ollama(True)
+        supervisor.configure_ollama(True)
+        assert supervisor.ollama is not None and len(probes) == 1
+        supervisor.configure_ollama(False)
+        assert supervisor.ollama is None
+        supervisor._connection_changed(False)
+        supervisor.state = "ready_owned"
+        supervisor._connection_changed(True)
+        assert len(probes) == 1
+        window.management.model_button.click()
+        assert len(probes) == 2
+        supervisor.configure_ollama(True)
+        assert len(probes) == 3
+    finally:
+        supervisor.stop()
+        window.close()
+        app.processEvents()
+
+
 @pytest.fixture
 def desktop(monkeypatch, tmp_path):
     """설치 프로세스와 HTTP 경계를 대체해 호스트의 Ollama·모델 저장소를 건드리지 않는다."""

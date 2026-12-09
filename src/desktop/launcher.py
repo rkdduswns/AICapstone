@@ -15,6 +15,7 @@ from PySide6.QtCore import (
     QObject,
     QStandardPaths,
     QTimer,
+    Signal,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -25,6 +26,8 @@ from desktop.ollama_setup import OllamaSetup
 from desktop.windows_control import WindowsStopSignal
 
 _REQUEST_TYPE = JsonRequest
+_SETUP_FRAME = b"setup\n"
+_SETUP_ACK = b"opened\n"
 
 
 def _lock_path(port: int) -> str:
@@ -34,7 +37,8 @@ def _lock_path(port: int) -> str:
     return str(Path(directory) / f"gangsearch-desktop-{user}-{port}.lock")
 
 
-def worker_command(port: int, stop_event: str, db_path: Path | None = None) -> list[str]:
+def worker_command(port: int, stop_event: str, db_path: Path | None = None, *,
+                   pause_new_database: bool = False) -> list[str]:
     """배포본은 옆의 Backend EXE, 소스 실행은 같은 Python의 backend 모듈을 쓴다."""
     command = ([str(Path(sys.executable).with_name("강써치-Backend.exe"))]
                if getattr(sys, "frozen", False) else [sys.executable, "-m", "backend"])
@@ -42,21 +46,28 @@ def worker_command(port: int, stop_event: str, db_path: Path | None = None) -> l
                 "--stop-event", stop_event]
     if db_path is not None:
         command += ["--db-path", str(db_path)]
+    if pause_new_database:
+        command.append("--pause-new-database")
     return command
 
 
 class BackendSupervisor(QObject):
     """기존 서비스는 조회만 하고 직접 시작한 프로세스만 정상 종료·강제 정리한다."""
 
-    def __init__(self, window, port: int, db_path: Path | None = None, *, prepare_ollama: bool = False) -> None:
+    setup_activated = Signal()
+
+    def __init__(self, window, port: int, db_path: Path | None = None, *,
+                 prepare_ollama: bool = False, setup_requested: bool = False) -> None:
         """화면을 먼저 표시한 뒤 준비 상태를 확인하며 창 종료와 중복 실행을 감시한다."""
         super().__init__(window)
         self.window = window
         self.port = port
         self.db_path = db_path
         self.state = "new"
+        self._setup_requested = setup_requested
+        self._connected = False
         self.process: subprocess.Popen | None = None
-        self.ollama = OllamaSetup(window) if prepare_ollama else None
+        self.ollama = OllamaSetup(window) if prepare_ollama and not setup_requested else None
         self.control: WindowsStopSignal | None = None
         self.shutdown_clean = True
         self._locked = False
@@ -75,6 +86,9 @@ class BackendSupervisor(QObject):
         self.activation = QLocalServer(self)
         self.activation.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self.activation.newConnection.connect(self._activate_existing)
+        self.upgrade_timer = QTimer(self)
+        self.upgrade_timer.setInterval(1200)
+        self.upgrade_timer.timeout.connect(self._resume_install)
         application = QApplication.instance()
         if application is not None:
             application.aboutToQuit.connect(self.stop)
@@ -95,10 +109,16 @@ class BackendSupervisor(QObject):
             return
         if not self.lock.tryLock(0):
             if self.lock.error() == QLockFile.LockError.LockFailedError:
-                # 잠금 소유자에게 창 열기만 요청한다. 다른 명령이나 데이터는 받지 않는다.
-                signal = QLocalSocket()
+                signal = QLocalSocket(self)
                 signal.connectToServer(self.socket_name)
-                if not signal.waitForConnected(750):
+                connected = signal.waitForConnected(750)
+                if self._setup_requested:
+                    if connected:
+                        self._forward_setup(signal)
+                    else:
+                        self._wait_for_previous()
+                    return
+                if not connected:
                     QMessageBox.information(self.window, "강써치", "강써치가 이미 실행 중입니다. 트레이에서 열어 주세요.")
                 signal.disconnectFromServer()
                 QTimer.singleShot(0, QApplication.instance().quit)
@@ -109,6 +129,50 @@ class BackendSupervisor(QObject):
         self.activation.listen(self.socket_name)
         self._probe_port()
 
+    def _forward_setup(self, peer):
+        """기존 앱에서 설정 창을 열었다는 확인이 올 때만 설치 실행을 끝낸다."""
+        self.state = "forwarding_setup"
+        timer = QTimer(peer)
+        timer.setSingleShot(True)
+
+        def check():
+            if self.state != "forwarding_setup":
+                return
+            if peer.canReadLine() and bytes(peer.readLine(32)) == _SETUP_ACK:
+                self.state = "forwarded"
+                timer.stop()
+                peer.disconnectFromServer()
+                QTimer.singleShot(0, QApplication.instance().quit)
+            elif peer.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+                self._wait_for_previous()
+
+        timer.timeout.connect(self._wait_for_previous)
+        peer.setReadBufferSize(32)
+        peer.readyRead.connect(check)
+        peer.disconnected.connect(check)
+        timer.start(1800)
+        peer.write(_SETUP_FRAME)
+        peer.flush()
+        check()
+
+    def _wait_for_previous(self):
+        """설정 명령을 모르는 이전 버전은 사용자가 트레이에서 종료할 때까지 기다린다."""
+        if self.state not in {"new", "forwarding_setup"}:
+            return
+        self.state = "waiting_previous"
+        self._show_status("이전 버전 종료 대기", "트레이에서 이전 강써치를 종료하면 통합 설정을 이어갑니다.", busy=True)
+        self.window.search.show_request_error("트레이에서 이전 강써치의 ‘강써치 종료’를 누르면 통합 설정을 이어갑니다.")
+        self.upgrade_timer.start()
+
+    def _resume_install(self):
+        """이전 인스턴스의 잠금이 해제된 뒤에만 새 서버를 확인하고 동의 화면을 연다."""
+        if self.state == "waiting_previous" and self.lock.tryLock(0):
+            self.upgrade_timer.stop()
+            self._locked = True
+            self.activation.listen(self.socket_name)
+            self._probe_port()
+            self.setup_activated.emit()
+
     def _probe_port(self) -> None:
         """처음 시작할 때와 재연결할 때 모두 포트의 현재 소유 관계부터 다시 확인한다."""
         self.state = "probing"
@@ -116,12 +180,38 @@ class BackendSupervisor(QObject):
         self.probe.get("/health")
 
     def _activate_existing(self) -> None:
-        """중복 실행은 원래 창을 복원하고 새 백엔드를 만들지 않는다."""
+        """기존 클라이언트의 빈 연결도 창을 복원하고, 설치 실행은 설정 화면을 요청한다."""
         while self.activation.hasPendingConnections():
             socket = self.activation.nextPendingConnection()
-            socket.disconnectFromServer()
+            self.window.restore_window()
+            self._read_activation(socket)
+
+    def _read_activation(self, socket: QLocalSocket) -> None:
+        """사용자 전용 소켓에서 한 줄만 처리하며 부분 수신과 빈 구버전 요청을 허용한다."""
+        socket.setReadBufferSize(len(_SETUP_FRAME) + 1)
+        deadline = QTimer(socket)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(socket.abort)
+        deadline.start(1000)
+
+        def receive():
+            if socket.canReadLine() or socket.bytesAvailable() > len(_SETUP_FRAME):
+                setup = bytes(socket.readAll()) == _SETUP_FRAME
+                if setup:
+                    socket.write(_SETUP_ACK)
+                    socket.flush()
+                    self.setup_activated.emit()
+                if isinstance(socket, QLocalSocket):
+                    socket.disconnectFromServer()
+                else:
+                    socket.close()
+
+        socket.readyRead.connect(receive)
+        socket.disconnected.connect(receive)
+        socket.disconnected.connect(socket.deleteLater)
+        if socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
             socket.deleteLater()
-        self.window.restore_window()
+        receive()
 
     def _request_check(self, _checked: bool = False) -> None:
         """재시도도 단일 실행 잠금과 지정 DB·소유 서버 검증을 그대로 거친다."""
@@ -148,8 +238,20 @@ class BackendSupervisor(QObject):
         if not connected and self.state == "ready_external":
             self.state = "failed"
             self.window.management.button.setEnabled(True)
+        self._connected = connected and self.state in {"ready_external", "ready_owned"}
         if self.ollama is not None:
-            self.ollama.connection_changed(connected and self.state in {"ready_external", "ready_owned"})
+            self.ollama.connection_changed(self._connected)
+
+    def configure_ollama(self, enabled: bool) -> None:
+        """설정 화면의 선택을 현재 연결에도 적용하고 이미 실행 중인 외부 서비스는 계속 둔다."""
+        if enabled and self.ollama is None:
+            self.ollama = OllamaSetup(self.window)
+            if self._connected:
+                self.ollama.connection_changed(True)
+        elif not enabled and self.ollama is not None:
+            self.ollama.detach(self._connected)
+            self.ollama.deleteLater()
+            self.ollama = None
 
     def _health_received(self, payload: bytes) -> None:
         """같은 API의 엄격한 식별 검증을 사용하고 준비 신호가 없는 worker는 신뢰하지 않는다."""
@@ -193,7 +295,8 @@ class BackendSupervisor(QObject):
             # 서로 독립된 두 EXE가 상대의 압축 해제 폴더를 재사용하지 않게 한다.
             environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             self.process = subprocess.Popen(
-                worker_command(self.port, self.control.name, self.db_path),
+                worker_command(self.port, self.control.name, self.db_path,
+                               pause_new_database=self._setup_requested),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -309,6 +412,7 @@ class BackendSupervisor(QObject):
         if self.state == "stopped":
             return
         self.state = "stopped"
+        self.upgrade_timer.stop()
         if self.ollama is not None:
             self.ollama.close()
         self.poll_timer.stop()

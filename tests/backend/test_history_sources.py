@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from backend.activity_store import ActivityStore
 from backend.activity_tracker import ActivityTracker
 from backend.app import create_app
+from backend.privacy import PrivacyPolicy
 from client.document_content_client import read_record_document_content
 from client.records_client import read_recent_records
 from client.search_client import read_search_results
@@ -165,6 +166,137 @@ def test_duplicate_capture_updates_body_without_duplicate_rows(runtime):
             json={"browser_source_id": sid, "content_text": text}).status_code == 200
     assert len(store.get_recent_browser_source_records()) == 1
     assert store.get_browser_content_record(sid).content_text == "바뀐 본문"
+
+
+def test_repeat_body_poll_preserves_capture_and_index_until_text_changes(runtime):
+    """같은 페이지를 재확인할 때마다 저장 시각·검색 근거가 교체되는 회귀를 막는다."""
+    client, _, store, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    sid = source(client, rid).json()["data"]["id"]
+    payload = {"browser_source_id": sid, "content_text": "완성된 안내문"}
+    first = client.post("/browser/content", headers=AUTH, json=payload).json()["data"]
+    chunks = store.get_search_chunks(first["search_source_id"])
+    assert chunks
+    repeated = client.post("/browser/content", headers=AUTH, json=payload).json()["data"]
+    assert repeated == first
+    assert store.get_search_chunks(first["search_source_id"]) == chunks
+    # 텍스트가 같아도 잘림 상태가 달라졌다면 실제 갱신으로 처리한다.
+    limited = client.post("/browser/content", headers=AUTH, json={**payload, "truncated": True})
+    assert limited.status_code == 200 and store.browser_content_truncated(sid)
+    # 정책 때문에 색인이 무효화됐다면 같은 본문을 다시 보내도 유효한 색인을 만들어 준다.
+    with sqlite3.connect(store._db_path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("DELETE FROM search_sources WHERE browser_source_id = ?", (sid,))
+    restored = client.post("/browser/content", headers=AUTH, json={**payload, "truncated": True}).json()["data"]
+    assert store.get_search_chunks(restored["search_source_id"])
+
+
+@pytest.mark.parametrize("pathname", ["/field-notes", "/field-notes.html"])
+def test_return_to_same_page_links_new_task_without_changing_url_path(runtime, pathname):
+    """같은 주소와 제목을 다시 보더라도 새 작업에 URL과 해당 방문의 본문을 별도로 등록한다."""
+    client, state, _, _ = runtime
+    url = "https://example.test" + pathname
+    first = client.get("/activity/current").json()["data"]["record_id"]
+    first_source = source(client, first, url + "?utm_source=test#top").json()["data"]
+    state.process = "notepad.exe"
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    state.tick += 3
+    other = client.get("/activity/current").json()["data"]["record_id"]
+    state.process = "chrome.exe"
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    state.tick += 3
+    second = client.get("/activity/current").json()["data"]["record_id"]
+    assert first != second
+    second_source = source(client, second, url + "?utm_source=return#top").json()["data"]
+    assert first_source["url"] == second_source["url"] == url
+    assert first_source["id"] != second_source["id"]
+    posted = client.post("/browser/content", headers=AUTH, json={
+        "browser_source_id": second_source["id"], "content_text": "두 번째 방문에 수집한 본문",
+    })
+    assert posted.status_code == 200
+    for rid, sid, has_body in ((first, first_source["id"], False), (second, second_source["id"], True)):
+        details = client.get(f"/records/{rid}/materials").json()["data"]
+        assert details["primary_material"] == {"kind": "web", "value": url}
+        page, = details["web_pages"]
+        assert page["id"] == sid and page["has_content"] is has_body
+    assert not client.get(f"/records/{other}/materials").json()["data"]["web_pages"]
+
+
+ARTICLE_VIEWER = "https://www.gameple.co.kr/news/articleView.html"
+
+
+@pytest.mark.parametrize("query", [
+    "idxno=123456&idxno=123457", "%69dxno=123456&idxno=123457", "idxno=%32%31",
+    "idxno=１２３", "idxno=123456789012345678901", "idxno=token-value", "idxno=",
+])
+def test_ambiguous_or_non_numeric_article_selector_is_never_persisted(query):
+    """단일 공개 기사 번호만 예외로 보존하며 중복·인코딩·민감 값은 남기지 않는다."""
+    assert PrivacyPolicy().sanitize_browser_url(ARTICLE_VIEWER + "?" + query) == ARTICLE_VIEWER
+
+
+def test_article_identity_is_retained_after_navigation_body_capture_and_restart(runtime):
+    """같은 제목과 HTML 경로를 쓴 다른 기사도 각자의 번호·작업·본문으로 다시 열린다."""
+    client, state, store, _ = runtime
+    first = client.get("/activity/current").json()["data"]["record_id"]
+    url = ARTICLE_VIEWER + "?idxno=123456"
+    sent = source(client, first, ARTICLE_VIEWER + "?utm_source=test&idxno=123456&token=private#position")
+    assert sent.status_code == 200 and sent.json()["data"]["url"] == url
+    first_source = sent.json()["data"]["id"]
+    assert client.post("/browser/content", headers=AUTH, json={
+        "browser_source_id": first_source, "content_text": "첫 기사 본문",
+    }).status_code == 200
+    other_url = ARTICLE_VIEWER + "?idxno=123457"
+    assert source(client, first, other_url).status_code == 409
+    state.tick += 2
+    second = client.get("/activity/current").json()["data"]["record_id"]
+    second_source = source(client, second, other_url).json()["data"]["id"]
+    assert first != second and first_source != second_source
+    with TestClient(create_app(activity_store=ActivityStore(store._db_path), collection_interval=None)) as reopened:
+        for rid, sid, location in ((first, first_source, url), (second, second_source, other_url)):
+            data = reopened.get(f"/records/{rid}/materials").json()["data"]
+            assert data["primary_material"] == {"kind": "web", "value": location}
+            page, = data["web_pages"]
+            assert page["url"] == location and page["id"] == sid
+        saved = reopened.get("/records/web-content", params={"record_id": first, "source_id": first_source})
+        assert saved.json()["data"]["content"]["page"]["url"] == url
+    # 다른 호스트나 뷰어 경로, 일반 HTML에 붙은 같은 키에는 예외를 확대하지 않는다.
+    for unrelated in (ARTICLE_VIEWER.replace("gameple.co.kr", "example.test"),
+                      ARTICLE_VIEWER.replace(".kr/", ".kr:8080/"),
+                      ARTICLE_VIEWER.replace("articleView", "other")):
+        assert PrivacyPolicy().sanitize_browser_url(unrelated + "?idxno=123456") == unrelated
+
+
+def test_live_bare_article_viewer_can_only_be_completed_before_a_body_is_attached(runtime):
+    """현재 작업의 빈 뷰어 링크만 보완하고, 이미 본문이 있는 과거 기사의 주소는 추측하지 않는다."""
+    client, state, store, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    bare = source(client, rid, ARTICLE_VIEWER).json()["data"]["id"]
+    full_url = ARTICLE_VIEWER + "?idxno=123456"
+    completed = source(client, rid, full_url).json()["data"]
+    assert completed["id"] == bare and completed["activity_record_id"] == rid and completed["url"] == full_url
+    assert len(client.get(f"/records/{rid}/materials").json()["data"]["web_pages"]) == 1
+    state.title = "다른 작업"
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    state.tick += 2
+    other = client.get("/activity/current").json()["data"]["record_id"]
+    prior = source(client, other, ARTICLE_VIEWER).json()["data"]["id"]
+    assert client.post("/browser/content", headers=AUTH, json={
+        "browser_source_id": prior, "content_text": "출처 확인 전의 본문",
+    }).status_code == 200
+    assert source(client, other, full_url).status_code == 409
+    assert store.get_browser_source_record(prior).url == ARTICLE_VIEWER
+    assert store.get_browser_content_record(prior).content_text == "출처 확인 전의 본문"
+
+
+def test_exact_viewer_block_covers_article_locators(runtime):
+    """예전에 뷰어 주소 전체를 차단했다면 숫자 기사 주소를 보존한 뒤에도 차단을 적용한다."""
+    client, _, _, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    allow = ARTICLE_VIEWER + "?idxno=123456"
+    assert client.put("/privacy/blocked-urls", headers=DESKTOP, json={
+        "blocked_urls": [{"kind": "exact", "value": ARTICLE_VIEWER}],
+    }).status_code == 200
+    assert source(client, rid, allow + "&utm_source=test").status_code == 403
 
 
 def test_materials_preserve_each_saved_web_body_and_url_only_snapshot_after_restart(runtime):

@@ -42,11 +42,7 @@ class SourceOptions(QFrame):
         """URL을 사용자 요청으로만 열고 확장이 실제로 관측한 탭에서 등록을 마치게 한다."""
         dialog = QInputDialog(self)
         dialog.setWindowTitle("URL 등록")
-        dialog.setLabelText(
-            "열 주소를 입력하세요. Chrome·Edge에서 강써치 확장의 ‘현재 탭 URL 연결’을 누르면 "
-            "해당 브라우저 작업에 저장됩니다. 본문도 확장에서 저장할 수 있습니다.\n"
-            "선택한 과거 작업에 URL을 직접 추가하는 기능은 아직 없습니다."
-        )
+        dialog.setLabelText("연결할 웹 주소를 입력하세요.")
         dialog.setOkButtonText("브라우저에서 계속")
         if not dialog.exec():
             return

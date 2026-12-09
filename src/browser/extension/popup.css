@@ -6,3 +6,5 @@ input, button { box-sizing: border-box; width: 100%; padding: 8px; font: inherit
 button { margin-top: 8px; cursor: pointer; }
 #capture { background: #244dc5; color: white; border: 0; border-radius: 6px; }
 #status { overflow-wrap: anywhere; }
+#onboarding { width: min(460px, calc(100% - 48px)); margin: 10vh auto; }
+#apply { background: #244dc5; color: white; border: 0; border-radius: 6px; }

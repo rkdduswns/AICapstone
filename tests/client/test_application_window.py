@@ -1,6 +1,7 @@
 """일반 실행의 작은 검색 창과 기존 관리 화면 사이의 연결을 검증한다."""
 
 import json
+import socket
 import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtNetwork import QHostAddress, QTcpServer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -467,15 +469,73 @@ def test_close_keeps_pending_answer_and_notifies_without_contents(shell, monkeyp
     shell.tray = None
 
 
-def test_second_launch_restores_existing_window_without_starting_backend(app, tmp_path, monkeypatch):
+def test_installer_resumes_when_previous_portable_exits(app, tmp_path, monkeypatch):
+    """설정 명령을 받지 못하는 구버전의 잠금이 풀리면 재실행 없이 설치를 이어간다."""
+    from PySide6.QtCore import QLockFile
+
+    from desktop import launcher
+
+    lock_path = str(tmp_path / "previous-version.lock")
+    monkeypatch.setattr(launcher, "_lock_path", lambda port: lock_path)
+    previous = QLockFile(lock_path)
+    assert previous.tryLock(0)
+    window = ApplicationWindow()
+    supervisor = launcher.BackendSupervisor(window, 8765, setup_requested=True)
+    opened, probes = [], []
+    supervisor.setup_activated.connect(lambda: opened.append(True))
+    monkeypatch.setattr(supervisor.probe, "get", probes.append)
+    try:
+        supervisor.start()
+        assert supervisor.state == "waiting_previous" and not probes and not opened
+        previous.unlock()
+        supervisor._resume_install()
+        assert supervisor.state == "probing" and probes == ["/health"] and opened == [True]
+    finally:
+        previous.unlock()
+        supervisor.stop()
+        window.close()
+
+
+def test_setup_activation_waits_for_a_complete_frame(app):
+    """Qt 소켓에서 분할 전달된 설정 명령을 한 번 처리하고 확인을 보낸다."""
+    from desktop.launcher import BackendSupervisor
+
+    window = ApplicationWindow()
+    supervisor = BackendSupervisor(window, 8765)
+    requests = []
+    supervisor.setup_activated.connect(lambda: requests.append(True))
+    server = QTcpServer()
+    assert server.listen(QHostAddress.SpecialAddress.LocalHost, 0)
+    try:
+        for suffix in (b"tings\n", b"tup\n"):
+            with socket.create_connection(("127.0.0.1", server.serverPort()), timeout=2) as peer:
+                assert server.waitForNewConnection(2000)
+                supervisor._read_activation(server.nextPendingConnection())
+                peer.sendall(b"se")
+                QTest.qWait(30)
+                assert not requests
+                peer.sendall(suffix)
+                QTest.qWait(30)
+                if suffix == b"tup\n":
+                    assert peer.recv(16) == b"opened\n"
+        assert requests == [True]
+    finally:
+        server.close()
+        supervisor.stop()
+        window.close()
+
+
+@pytest.mark.parametrize("setup_requested", [False, True])
+def test_second_launch_restores_existing_window_without_starting_backend(app, tmp_path, monkeypatch, setup_requested):
     """같은 사용자·포트에 두 번째 창을 열면 소유 창만 복원하고 worker는 생기지 않는다."""
     from desktop import launcher
     monkeypatch.setattr(launcher, "_lock_path", lambda port: str(tmp_path / f"gs-{tmp_path.name}-{port}.lock"))
     first = ApplicationWindow()
     second = ApplicationWindow()
     owner = launcher.BackendSupervisor(first, 8765)
-    duplicate = launcher.BackendSupervisor(second, 8765)
-    probes, notices = [], []
+    duplicate = launcher.BackendSupervisor(second, 8765, setup_requested=setup_requested)
+    probes, notices, setup_requests = [], [], []
+    owner.setup_activated.connect(lambda: setup_requests.append(True))
     monkeypatch.setattr(launcher.QMessageBox, "information", lambda *args: notices.append(args[-1]))
     monkeypatch.setattr(owner.probe, "get", probes.append)
     monkeypatch.setattr(duplicate.probe, "get", lambda _: pytest.fail("duplicate probe"))
@@ -486,6 +546,14 @@ def test_second_launch_restores_existing_window_without_starting_backend(app, tm
         QTest.qWait(60)
         if owner.activation.isListening():
             assert first.isVisible() and not notices
+            assert setup_requests == ([True] if setup_requested else [])
+        elif setup_requested:
+            assert duplicate.state == "waiting_previous" and duplicate.upgrade_timer.isActive()
+            owner.stop()
+            monkeypatch.setattr(duplicate.probe, "get", probes.append)
+            duplicate._resume_install()
+            assert duplicate.state == "probing" and duplicate.lock.isLocked()
+            return
         else:
             # Unix 소켓이 차단된 환경에서는 기존 창 위치를 안내하되 중복 서버는 만들지 않는다.
             assert notices and "이미 실행 중" in notices[0]

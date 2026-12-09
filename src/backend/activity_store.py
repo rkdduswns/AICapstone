@@ -60,7 +60,7 @@ def _standalone_window_title(metadata_json: str | None, page_title: str) -> str:
 class ActivityStore(ActivityDeletionMixin):
     """Persist activity, clipboard, browser, and document records."""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, pause_new_database: bool = False) -> None:
         # 표시명 변경 후에도 기존 기록·보호 설정을 같은 DB에서 읽는다.
         self._db_path = (
             Path(db_path)
@@ -68,7 +68,7 @@ class ActivityStore(ActivityDeletionMixin):
             else Path.home() / ".contexttrace" / "activity.db"
         )
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.initialize()
+        self.initialize(pause_new_database=pause_new_database)
 
     def _connect(self) -> sqlite3.Connection:
         """Open a database connection with row access and foreign keys enabled."""
@@ -77,13 +77,17 @@ class ActivityStore(ActivityDeletionMixin):
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
-    def initialize(self) -> None:
+    def initialize(self, *, pause_new_database: bool = False) -> None:
         """기존 원문·실제 연결을 보존하면서 세션·검색 스키마를 추가하고 파생 자료 수명을 관리한다."""
         connection = self._connect()
         try:
             with connection:
                 # 열 추가와 기존 행 연결을 한 번에 커밋하고, 동시 시작한 서버의 마이그레이션을 직렬화한다.
                 connection.execute("BEGIN IMMEDIATE")
+                # 스키마 커밋과 최초 일시정지를 한 번에 기록한다. 설정 행이 없는 구버전도 기존 DB다.
+                pause_at_creation = pause_new_database and not connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_records'"
+                ).fetchone()
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS activity_records (
@@ -313,6 +317,10 @@ class ActivityStore(ActivityDeletionMixin):
                     "CREATE TABLE IF NOT EXISTS privacy_settings ("
                     "singleton INTEGER PRIMARY KEY CHECK(singleton = 1), payload TEXT NOT NULL)"
                 )
+                if pause_at_creation:
+                    defaults = StoredPrivacySettings(paused=True, blocked_processes=[], clipboard_enabled=False)
+                    connection.execute("INSERT OR IGNORE INTO privacy_settings(singleton,payload) VALUES (1,?)",
+                                       (defaults.model_dump_json(),))
 
                 connection.execute(
                     """
@@ -1471,6 +1479,35 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
+    def restore_browser_url(self, record_id: int, source_id: int, expected_url: str,
+                            corrected_url: str, *, active_title: str | None = None,
+                            captured_at: str | None = None) -> bool:
+        """본문 없는 출처의 이전 주소를 확인하고 같은 작업·출처에 기사의 위치를 복원한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                # 활성 탭 재확인은 사용자가 출처를 지정하지 않으므로 작업 내 유일한 같은 제목만 허용한다.
+                updated = connection.execute("""
+                    UPDATE browser_source_records SET url=:url, captured_at=COALESCE(:captured_at, captured_at)
+                    WHERE id=:source_id AND url=:previous
+                        AND EXISTS (SELECT 1 FROM record_browser_sources
+                                    WHERE source_id=:source_id AND record_id=:record_id)
+                        AND (:title IS NULL OR (page_title=:title AND NOT EXISTS (
+                            SELECT 1 FROM record_browser_sources WHERE source_id<>:source_id AND record_id=:record_id)))
+                        AND NOT EXISTS (SELECT 1 FROM browser_content_records WHERE browser_source_id=:source_id)
+                        AND NOT EXISTS (SELECT 1 FROM search_sources WHERE browser_source_id=:source_id)
+                """, {"url": corrected_url, "captured_at": captured_at, "source_id": source_id,
+                      "previous": expected_url, "title": active_title, "record_id": record_id})
+                if updated.rowcount == 1 or active_title is not None:
+                    return updated.rowcount == 1
+                # 먼저 성공한 수동 요청의 재전송은 새로 생긴 본문이나 수집 시각을 건드리지 않는다.
+                return connection.execute("""
+                    SELECT 1 FROM record_browser_sources l JOIN browser_source_records b ON b.id=l.source_id
+                    WHERE l.record_id=? AND l.source_id=? AND b.url=?
+                """, (record_id, source_id, corrected_url)).fetchone() is not None
+        finally:
+            connection.close()
+
     def get_browser_source_record(
         self,
         browser_source_id: int,
@@ -1575,6 +1612,24 @@ class ActivityStore(ActivityDeletionMixin):
                     "SELECT id FROM browser_content_records WHERE browser_source_id = ?",
                     (browser_source_id,),
                 ).fetchone()[0]
+        finally:
+            connection.close()
+
+    def unchanged_browser_capture(self, source_id: int, record_id: int | None,
+                                  text: str, truncated: bool) -> dict | None:
+        """같은 출처·본문·잘림 상태에 유효한 색인이 있으면 캡처 시각과 청크를 유지한다."""
+        connection = self._connect()
+        try:
+            row = connection.execute("""
+                SELECT body.id, body.browser_source_id, body.captured_at, source.id AS search_source_id
+                FROM browser_content_records body JOIN search_sources source
+                    ON source.browser_source_id=body.browser_source_id
+                WHERE body.browser_source_id=? AND source.context_id IS ? AND body.content_text=?
+                    AND body.truncated=? AND EXISTS (
+                        SELECT 1 FROM search_chunks chunk WHERE chunk.search_source_id=source.id
+                    )
+            """, (source_id, record_id, text, int(truncated))).fetchone()
+            return dict(row) if row is not None else None
         finally:
             connection.close()
 

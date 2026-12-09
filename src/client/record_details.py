@@ -50,8 +50,9 @@ class RecordDetailsDialog(QDialog):
         layout.addWidget(self.tabs)
         self.info = self._text_tab("작업 정보")
         self.set_summary(summary)
-        self.materials = MaterialLinks()
+        self.materials = MaterialLinks(port=port)
         self.materials.body_requested.connect(self.show_web_source)
+        self.materials.url_restored.connect(self._article_restored)
         self.tabs.addTab(self.materials, "연결 자료")
         if self.primary or self.original_path:
             self.materials.show_materials(self.record_id, self.original_path, primary=self.primary)
@@ -104,6 +105,11 @@ class RecordDetailsDialog(QDialog):
         """기록을 열 때 해당 ID의 최신 연결 상태를 요청한다."""
         super().showEvent(event)
         self._read_tab(self.tabs.currentIndex())
+
+    def _article_restored(self):
+        self.material_client.close()
+        self._fetch_materials()
+        self.materials_changed.emit()
 
     def _fetch_materials(self):
         """열려 있는 정보·자료 탭에서만 조회하며 다른 작업이나 숨겨진 창을 폴링하지 않는다."""
@@ -217,5 +223,6 @@ class RecordDetailsDialog(QDialog):
     def _stop_requests(self):
         """닫거나 연결이 초기화된 창으로 늦은 응답이 전달되지 않게 한다."""
         self.material_timer.stop()
+        self.materials.cancel_url_repair()
         for client in (self.material_client, self.web_client, self.doc_client, self.clipboard.client):
             client.close()

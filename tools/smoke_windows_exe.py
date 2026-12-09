@@ -62,6 +62,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--github-clipboard", action="store_true", help="GitHub 제공 VM에서 실제 Windows 복사를 검사")
     parser.add_argument("--github-browser", action="store_true", help="GitHub 제공 VM에서 실제 Chromium 웹 자료를 검사")
+    parser.add_argument("--installed-package", type=Path, help="설치한 Backend 및 확장 폴더로 네이티브 연동 검사")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     if sys.platform != "win32":
@@ -69,7 +70,7 @@ def main() -> None:
     if args.github_browser and (os.environ.get("GITHUB_ACTIONS") != "true"
                                 or os.environ.get("BROWSER_SMOKE_RUNNER") != "github-hosted"):
         raise SystemExit("실제 브라우저 전경 검사는 GitHub 제공 Windows VM에서만 실행합니다.")
-    output = ROOT / "dist/강써치-Windows-x64"
+    output = args.installed_package or ROOT / "dist/강써치-Windows-x64"
     environment = {key: value for key, value in os.environ.items()
                    if key not in {"PYTHONPATH", "PYTHONHOME", "QT_PLUGIN_PATH",
                                   "QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_PLATFORM",
@@ -87,6 +88,9 @@ def main() -> None:
         subprocess.run([str(backend), "--check-embedding"], cwd=work, env=environment,
                        check=True, timeout=150)
         checks["packaged_e5_korean_inference"] = True
+        if args.installed_package:
+            backend = output / backend.name
+            checks["installed_backend_and_extension"] = True
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -138,10 +142,14 @@ def main() -> None:
                     clipboard_task, saved_copies = verify_clipboard(port, request)
                     checks["windows_clipboard_to_selected_record"] = True
                 if args.github_browser:
-                    from smoke_browser_extension import verify_extension
+                    from smoke_browser_extension import verify_extension, verify_onboarding
+                    from windows_smoke_focus import other_window
 
-                    visits = verify_extension(work, port, browser_key_file, output / "browser-extension")
+                    visits = verify_extension(work, port, browser_key_file, output / "browser-extension", other_window)
                     checks["chromium_url_and_consented_web_content"] = True
+                    checks["chromium_redirect_spa_revisit_and_reopen"] = True
+                    verify_onboarding(work, port, output / "browser-extension")
+                    checks["chromium_installer_pairing_and_cross_site_body"] = True
                 docx = io.BytesIO()
                 document = Document()
                 document.add_paragraph("강써치 DOCX smoke")

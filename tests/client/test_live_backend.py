@@ -5,12 +5,13 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 import uvicorn
 from docx import Document
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QSettings, Qt, QUrl
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from backend.activity_store import ActivityStore
@@ -18,6 +19,7 @@ from backend.activity_tracker import ActivityTracker
 from backend.app import create_app
 from client.application_window import ApplicationWindow
 from client.documents_client import DocumentsClient
+from client.onboarding import SetupDialog, extension_folder, unpacked_extension_id
 from client.record_details import RecordDetailsDialog
 from client.window import MainWindow
 
@@ -79,6 +81,47 @@ def live_backend(tmp_path):
             server.should_exit = True
             thread.join(timeout=5)
             assert not thread.is_alive()
+
+
+def test_installer_sets_privacy_model_and_confirms_browser(app, live_backend, tmp_path, monkeypatch):
+    """실제 Qt·HTTP·DB를 사용해 설정값과 브라우저 최종 승인이 모두 확인된 경우만 완료한다."""
+    port, _, _ = live_backend
+    settings = QSettings(str(tmp_path / "setup.ini"), QSettings.Format.IniFormat)
+    opened, models = [], []
+    monkeypatch.setattr("client.onboarding.open_setup_browser",
+                        lambda browser, link: opened.append((browser, urlsplit(link))) or True)
+    dialog = SetupDialog(port, settings)
+    dialog.model_choice.connect(models.append)
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as api:
+        desktop = {"X-ContextTrace-Client": "desktop"}
+        api.put("/privacy/paused", headers=desktop, json={"paused": True}).raise_for_status()
+        dialog.show()
+        wait_for(app, lambda: dialog.mode == "ready")
+        assert not dialog.activity.isChecked() and not dialog.clipboard.isChecked()
+        dialog._select_all()
+        dialog.browser.setCurrentText("Edge")
+        for allowed in (False, True):
+            dialog.apply_button.click()
+            wait_for(app, lambda: dialog.mode == "browser")
+            assert not settings.value("complete", False, type=bool)
+            browser, location = opened[-1]
+            ext_id = unpacked_extension_id(extension_folder())
+            assert browser == "Edge" and location.hostname == "127.0.0.1" and location.port == port
+            assert parse_qs(location.query) == {"extension": [ext_id]}
+            current = api.get("/privacy").json()["data"]["settings"]
+            assert current["clipboard_enabled"] and not current["paused"] and models[-1] is True
+            origin = {"Origin": "chrome-extension://" + ext_id}
+            grant = api.post("/browser/setup/claim", headers=origin, json={"code": location.fragment}).raise_for_status()
+            choices = grant.json()["data"]
+            assert choices["collect_urls"] is True and choices["collect_body"] is True
+            api.post("/browser/setup/complete", headers=origin,
+                     json={"receipt": choices["receipt"], "granted": allowed}).raise_for_status()
+            dialog._poll()
+            wait_for(app, lambda: dialog.mode == "ready")
+            assert settings.value("complete", False, type=bool) is allowed
+        assert opened[0][1].fragment != opened[1][1].fragment
+        assert set(settings.allKeys()) == {"browser", "ollama", "complete"}
+    dialog.close()
 
 
 @pytest.fixture
@@ -406,7 +449,7 @@ def test_linked_body_actions_read_the_selected_capture(app, window, live_backend
     history.refresh()
     wait_for(app, lambda: len(history.materials.body_targets) == 2 and
              "https://example.test/links" in history.materials.toPlainText())
-    assert "본문 미수집" in history.materials.toPlainText()
+    assert "URL만 저장됨" in history.materials.toPlainText()
     opened = []
     monkeypatch.setattr("client.material_links.QDesktopServices.openUrl", lambda target: opened.append(target) or True)
     def open_body(links, source_id):

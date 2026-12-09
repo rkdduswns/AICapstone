@@ -18,6 +18,7 @@ def verify_clipboard(port, request):
     import win32gui
     import win32process
     from PySide6.QtWidgets import QApplication
+    from windows_smoke_focus import activate
 
     from client.recent_records import RecentRecordsWidget
 
@@ -38,27 +39,6 @@ def verify_clipboard(port, request):
                 return value
             time.sleep(0.03)
         raise AssertionError(label)
-
-    def activate(source):
-        """VM에서 전경 권한을 확인하고 획득 실패는 수집 성공과 구분한다."""
-        foreground = win32gui.GetForegroundWindow()
-        if foreground == source:
-            return True
-        thread = win32api.GetCurrentThreadId()
-        other = win32process.GetWindowThreadProcessId(foreground)[0] if foreground else thread
-        attached = False
-        try:
-            if other != thread:
-                win32process.AttachThreadInput(thread, other, True)
-                attached = True
-            win32gui.BringWindowToTop(source)
-            win32gui.SetForegroundWindow(source)
-        except win32gui.error:
-            return False
-        finally:
-            if attached:
-                win32process.AttachThreadInput(thread, other, False)
-        return win32gui.GetForegroundWindow() == source
 
     def open_editor(title, text):
         """독립된 네이티브 최상위 창과 EDIT를 만들고 실제 전경·포커스가 확인될 때만 진행한다."""

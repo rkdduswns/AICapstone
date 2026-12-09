@@ -2,8 +2,7 @@
 
 저장된 페이지 본문과 수집 시각을 확인하는 후속 기능은 [Phase 8 웹 본문 계약](web-content-api.md)을 따른다.
 
-상태: 2026-12-05 현재 Backend에서 URL 규칙의 저장·복원, 브라우저 출처/본문 수신 차단, 조건·의미 검색/RAG 제외를 연결했다.
-Chrome/Edge 확장 설치와 실제 Windows 브라우저에서의 수집·차단 수동 검증은 남아 있다. 전송·설치는 [이력 연결 계약](history-source-linking.md)을 따른다.
+Backend는 URL 규칙의 저장·복원, 브라우저 출처/본문 수신 차단, 조건·의미 검색/RAG 제외를 처리한다. 설치 파일과 ZIP의 Chrome/Edge 확장은 데스크톱에서 선택한 범위에 따라 자동으로 연결된다. [Windows 설치 안내](windows-exe.md) · [이력 연결 계약](history-source-linking.md)
 기획의 `ContextRecord.url` 개념을 브라우저 종류·페이지 제목·URL을 가진 선택적 `browser` 객체로 구체화했다.
 Windows 창 제목과 페이지 제목을 구분하고 기존 기록 응답을 유지하기 위한 구조다. 기획 원문과 저장 모델은 변경하지 않는다.
 
@@ -17,7 +16,7 @@ Windows 창 제목과 페이지 제목을 구분하고 기존 기록 응답을 �
   "browser": {
     "browser": "chrome",
     "page_title": "가상 참고 자료",
-    "url": "https://example.com/research?topic=sample#intro"
+    "url": "https://example.com/research"
   }
 }
 ```
@@ -33,6 +32,19 @@ Client는 URL 원문을 일반 텍스트로 표시하며 창 제목에서 주소
 URL을 자동 실행하지 않고, 제목의 HTML 모양 문자열도 원문 그대로 표시한다.
 선택 변경/새로고침/오류/연결 재확인에서는 이전 출처를 지운다.
 잘못된 브라우저 객체/URL을 부분 표시하지 않고 기록 응답 전체를 실패 처리한다.
+
+## 설치 마법사와 확장 연결
+
+| 경로 | 호출자와 역할 |
+|---|---|
+| `POST /browser/setup/start` | 데스크톱이 설치 폴더의 `extension_id`와 선택한 `collect_urls`·`collect_body`를 보낸다. 10분간 유효한 1회용 코드를 발급하고 직전 요청을 무효화한다. |
+| `GET /browser/setup` | 선택한 브라우저에 여는 로컬 안내 페이지. 코드는 주소의 fragment로 전달되며 안내 HTML에는 키가 없다. |
+| `POST /browser/setup/claim` | 등록한 확장의 Origin과 코드가 일치하면 해당 확장에만 로컬 연결 키, 수집 범위, 완료 확인용 영수증을 전달한다. |
+| `POST /browser/setup/check` | 확장이 브라우저 설정을 저장하기 직전에 자신의 영수증으로 연결 요청이 아직 유효한지 검사한다. 진행 중이면 `claimed`를 반환하며 만료 시간은 연장하지 않는다. |
+| `POST /browser/setup/complete` | 같은 확장이 브라우저에서 권한을 받은 결과와 영수증을 보낸다. |
+| `GET /browser/setup/status` | 데스크톱이 `idle`, `waiting`, `claimed`, `complete`, `denied` 상태를 확인한다. |
+
+시작·상태 조회는 `X-ContextTrace-Client: desktop` 헤더를 사용하고 브라우저 Origin은 거부한다. 연결 키를 수동으로 설정한 확장은 기존 `POST /browser/connection`으로 연결을 확인할 수 있다.
 
 ## URL 차단 설정
 
@@ -70,7 +82,7 @@ URL을 자동 실행하지 않고, 제목의 HTML 모양 문자열도 원문 그
 | `kind` | 입력 예 | Backend 적용 범위 |
 |---|---|---|
 | `domain` | `example.com` | 호스트가 정확히 같거나 `.` 경계의 하위 도메인. `a.example.com` 포함, `evil-example.com` 제외. 스킴·포트와 무관 |
-| `exact` | `https://example.com/path?q=a#top` | 정규화한 전체 URL 일치. 경로·쿼리·fragment 대소문자 및 값 구분 |
+| `exact` | `https://example.com/path?q=a#top` | 정규화한 전체 URL 일치. 게임플 공통 기사 경로를 차단한 기존 규칙은 그 경로의 기사 번호가 있는 주소에도 적용한다. |
 | `prefix` | `https://example.com/private/` | 정규화한 URL이 입력값으로 시작. `/private`는 `/private-other`도 포함하므로 폴더 범위는 `/private/` 입력 |
 
 입력 앞뒤 공백을 제거하고 도메인은 소문자 IDNA 표기로 통일한다.
@@ -84,7 +96,7 @@ HTTP(S) URL은 최대 8,192자이며 호스트가 필수다. 인증 정보, 공�
 경로/쿼리/fragment의 대소문자, percent encoding, query 순서는 바꾸지 않는다.
 `prefix`에는 값이 있는 쿼리/fragment를 허용하지 않는다. 빈 `?`/`#` 구분자는 정규화 시 제거된다.
 일반 regex, `*` 패턴, 경로 dot-segment/percent encoding 동치 변환은 이번 계약에 포함하지 않는다.
-기록에서 추가한 규칙은 저장된 주소를 기준으로 한다. 수집할 때는 방문 주소와 쿼리·fragment를 제거한 저장 주소를 모두 확인한다. 직접 입력한 쿼리 전용 규칙은 원래 쿼리가 이미 제거된 과거 기록까지 구별할 수 없다.
+기록에서 추가한 규칙은 저장된 주소를 기준으로 한다. 수집할 때는 방문 주소와 저장 주소 양쪽에서 차단 규칙을 확인한다. 일반 주소는 쿼리·fragment를 제거한다. `gameple.co.kr`와 `www.gameple.co.kr`의 기본 포트 `/news/articleView.html`은 기사 식별에 필요한 `idxno` 하나만 보존한다. 값은 인코딩되지 않은 ASCII 숫자 1~20자리여야 하고, 중복 값과 추가 인자·fragment는 저장하지 않는다. 구버전에서 기사 번호를 잃은 자료는 원문 URL을 확인한 사용자가 **기사 주소 복구**로 해당 자료를 지정할 수 있다. [작업별 복구 방법](history-source-linking.md)
 
 규칙은 `(kind, value)` 기준 중복 제거 및 문자열 오름차순으로 전송한다.
 서버 응답은 이 정규형이어야 한다. 반대로 최근 기록의 URL은 유효성만 검사하고 표시 원문을 유지한다.
