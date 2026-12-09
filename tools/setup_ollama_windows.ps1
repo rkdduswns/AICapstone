@@ -22,14 +22,17 @@ function Invoke-Checked([string]$File, [string[]]$Arguments) {
 
 # 기존 설치 경로를 먼저 확인해 준비된 앱을 다시 설치하지 않는다.
 function Get-OllamaPath {
-    $Command = Get-Command "ollama.exe" -ErrorAction SilentlyContinue
+    $Command = Get-Command "ollama.exe" -CommandType Application -ErrorAction SilentlyContinue
     if ($Command) { return $Command.Source }
     $Candidates = @(
         (Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"),
         (Join-Path $env:LOCALAPPDATA "Ollama\ollama.exe"),
         (Join-Path $env:ProgramFiles "Ollama\ollama.exe")
     )
-    return ($Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+    if ($env:OLLAMA_INSTALL_DIR) {
+        $Candidates = @((Join-Path $env:OLLAMA_INSTALL_DIR "ollama.exe")) + $Candidates
+    }
+    return ($Candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
 }
 
 # 이 주소는 Backend가 실제 사용하는 HTTP loopback 하나만 가리켜야 한다.
@@ -74,22 +77,38 @@ function Invoke-OllamaApi([string]$Route, [int]$TimeoutMs, [string]$Body) {
 function Get-OllamaTags {
     try {
         $Tags = Invoke-OllamaApi "/api/tags" 3000
-        if ($Tags.models -is [array]) { return $Tags }
     } catch [Net.WebException] {
         if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
+        if ($_.Exception.Status -eq [Net.WebExceptionStatus]::ConnectFailure -and
+            $_.Exception.GetBaseException() -is [Net.Sockets.SocketException] -and
+            $_.Exception.GetBaseException().SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) {
+            return $null
+        }
+        throw
     }
-    return $null
+    if ($Tags.models -isnot [array]) { throw "Ollama 모델 목록을 확인할 수 없습니다." }
+    return $Tags
 }
 
 function Install-Ollama {
     $InstallerScript = Join-Path $env:TEMP ("gangsearch-ollama-" + [guid]::NewGuid().ToString("N") + ".ps1")
     Write-Step "공식 Ollama 설치 프로그램 다운로드"
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $PreviousUninstall = $env:OLLAMA_UNINSTALL
     try {
+        $env:OLLAMA_UNINSTALL = $null
         Invoke-WebRequest -Uri "https://ollama.com/install.ps1" -OutFile $InstallerScript -UseBasicParsing
+        $Signature = Get-AuthenticodeSignature -LiteralPath $InstallerScript
+        if ($Signature.Status -ne "Valid" -or
+            $Signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne "Ollama Inc.") {
+            throw "공식 Ollama 설치 프로그램의 서명을 확인할 수 없습니다."
+        }
         $PowerShell = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
         Invoke-Checked $PowerShell @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $InstallerScript)
-    } finally { Remove-Item -LiteralPath $InstallerScript -Force -ErrorAction SilentlyContinue }
+    } finally {
+        $env:OLLAMA_UNINSTALL = $PreviousUninstall
+        Remove-Item -LiteralPath $InstallerScript -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # 첫 다운로드 중 앱을 다시 열어도 다음 도우미는 준비된 상태를 재확인한다.

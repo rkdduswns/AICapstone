@@ -16,7 +16,7 @@ ENDPOINT = "http://127.0.0.1:21434"
 
 
 @pytest.fixture
-def desktop(monkeypatch):
+def desktop(monkeypatch, tmp_path):
     """설치 프로세스와 HTTP 경계를 대체해 호스트의 Ollama·모델 저장소를 건드리지 않는다."""
     app = QApplication.instance() or QApplication([])
     window = ApplicationWindow()
@@ -26,6 +26,7 @@ def desktop(monkeypatch):
     probes, starts = [], []
     child = SimpleNamespace(returncode=None)
     child.poll = lambda: child.returncode
+    monkeypatch.setattr(ollama_setup.Path, "home", lambda: tmp_path)
     monkeypatch.setenv("SystemRoot", "C:/Windows")
     monkeypatch.setattr(ollama_setup.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(window.management.model_client, "check", lambda: probes.append(True))
@@ -131,3 +132,43 @@ def test_unavailable_status_api_preserves_backend_connection(desktop):
     setup.view.model_client._failed("http", 404)
     assert setup.online and starts == [] and setup.view.model_button.isEnabled()
     assert "최신 강써치" in setup.view.model_status.text()
+
+
+def test_failed_helper_keeps_bounded_diagnostics_and_replaces_previous_log(desktop, tmp_path, monkeypatch):
+    """실제 자식에게 전달될 출력 파일에 쓴 마지막 오류를 남기고 새 시도마다 파일을 비운다."""
+    supervisor, setup, _, _, child, respond = desktop
+    path = tmp_path / ".contexttrace" / "ollama-setup.log"
+    content = b"A" * (ollama_setup._MAX_SETUP_LOG_BYTES + 200) + b"setup failed"
+    outputs = []
+
+    def failing_process(command, **options):
+        log = options["stdout"]
+        assert log.name == str(path) and log.tell() == 0
+        assert options["stderr"] == ollama_setup.subprocess.STDOUT
+        log.write(content)
+        outputs.append(log)
+        return child
+
+    monkeypatch.setattr(ollama_setup.subprocess, "Popen", failing_process)
+    supervisor._connection_changed(True)
+    respond("missing")
+    assert outputs[0].closed
+    child.returncode = 7
+    setup._poll_helper()
+    assert path.read_bytes() == content[-ollama_setup._MAX_SETUP_LOG_BYTES:]
+    assert str(path) in setup.view.model_status.text() and "종료 코드 7" in setup.view.model_status.text()
+    setup.view.model_button.click()
+    respond("missing")
+    assert len(outputs) == 2 and path.read_bytes() == content
+
+
+def test_diagnostics_permission_failure_does_not_block_setup(desktop, tmp_path):
+    """로그 폴더가 파일에 가려져도 설치를 실행하고 열 수 없는 로그 경로를 표시하지 않는다."""
+    supervisor, setup, _, starts, child, respond = desktop
+    (tmp_path / ".contexttrace").write_text("fixture", encoding="utf-8")
+    supervisor._connection_changed(True)
+    respond("missing")
+    assert starts[0][1]["stdout"] == ollama_setup.subprocess.DEVNULL
+    child.returncode = 1
+    setup._poll_helper()
+    assert "종료 코드 1" in setup.view.model_status.text() and "설치 로그" not in setup.view.model_status.text()

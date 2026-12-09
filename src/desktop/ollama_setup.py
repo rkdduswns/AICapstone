@@ -12,6 +12,7 @@ from shared.rag import normalize_ollama_endpoint
 
 _MODEL_PART = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _MODEL = re.compile(rf"(?:{_MODEL_PART}/)*{_MODEL_PART}(?::{_MODEL_PART})?")
+_MAX_SETUP_LOG_BYTES = 64 * 1024
 
 
 def setup_command(model: str, endpoint: object) -> list[str]:
@@ -41,6 +42,7 @@ class OllamaSetup(QObject):
         self.online = False
         self.phase = "new"
         self.helper = None
+        self.log_path: Path | None = None
         self.timer = QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self._poll_helper)
@@ -72,6 +74,8 @@ class OllamaSetup(QObject):
     def _check(self, verify: bool) -> None:
         """다운로드와 분리된 짧은 HTTP 조회로 이미 준비된 모델을 건너뛴다."""
         self.phase = "verifying" if verify else "checking"
+        if not verify:
+            self.log_path = None
         self.view.model_button.setText("AI 모델 확인")
         self.view._check_model()
 
@@ -92,8 +96,7 @@ class OllamaSetup(QObject):
             return
         try:
             command = setup_command(model, endpoint)
-            self.helper = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+            self._start_helper(command)
         except ValueError:
             self._finish("모델 또는 로컬 서버 주소를 확인할 수 없습니다. Backend 설정을 확인해 주세요.", retry=True)
             return
@@ -108,6 +111,24 @@ class OllamaSetup(QObject):
         self.window.search.connection_button.setToolTip(label + " 현재 작업·연결에서 상태를 확인할 수 있습니다.")
         self.timer.start()
 
+    def _start_helper(self, command):
+        """설치 도우미의 출력만 파일로 보내고, 로그를 열 수 없어도 모델 준비를 진행한다."""
+        log = None
+        try:
+            path = Path.home() / ".contexttrace" / "ollama-setup.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            log = path.open("wb")
+            self.log_path = path
+        except OSError:
+            self.log_path = None
+        try:
+            self.helper = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
+                                           stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+        finally:
+            # 자식이 가진 출력 핸들은 독립적이므로 앱이 먼저 닫혀도 메시지를 기록할 수 있다.
+            if log is not None:
+                log.close()
+
     def _poll_helper(self):
         """UI를 멈추지 않고 완료 코드를 확인한 뒤 성공했을 때만 실제 모델을 재확인한다."""
         result = self.helper.poll()
@@ -115,8 +136,20 @@ class OllamaSetup(QObject):
             return
         self.timer.stop()
         self.helper = None
+        if self.log_path is not None:
+            try:
+                with self.log_path.open("r+b") as log:
+                    if log.seek(0, os.SEEK_END) > _MAX_SETUP_LOG_BYTES:
+                        log.seek(-_MAX_SETUP_LOG_BYTES, os.SEEK_END)
+                        tail = log.read(_MAX_SETUP_LOG_BYTES)
+                        log.seek(0)
+                        log.write(tail)
+                        log.truncate()
+            except OSError:
+                # 로그 정리 실패가 실행 결과나 모델 상태를 바꾸지는 않는다.
+                pass
         if result != 0:
-            self._finish("Ollama 준비에 실패했습니다. 인터넷 연결과 디스크 여유 공간을 확인해 주세요.", retry=True)
+            self._finish(f"Ollama 준비에 실패했습니다(종료 코드 {result}).", retry=True)
         elif self.online:
             self._check(True)
         else:
@@ -125,6 +158,8 @@ class OllamaSetup(QObject):
     def _finish(self, message: str, *, retry: bool):
         """사용자에게 실제 확인 결과를 표시하며 실패 뒤 자동 설치를 반복하지 않는다."""
         self.phase = "done"
+        if retry and self.log_path is not None:
+            message += f" 설치 로그 · {self.log_path}"
         self.view.model_status.setText(message)
         self.view.model_button.setText("AI 준비 재시도" if retry else "AI 모델 확인")
         self.view.model_button.setEnabled(self.online)

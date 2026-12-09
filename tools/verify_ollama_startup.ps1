@@ -12,6 +12,7 @@ $clientExe = Join-Path $package '강써치-Client.exe'
 $model = 'qwen2.5:3b'
 $modelDir = Join-Path $env:USERPROFILE '.ollama/models'
 $eventId = 'GangSearchOllamaProcessStart'
+$exitEventId = 'GangSearchOllamaProcessStop'
 $report = [ordered]@{ model = $model; first_ready = $false; restart_ready = $false }
 $report.commit = (Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $package 'BUILD.json') | ConvertFrom-Json).commit
 $client = $null
@@ -39,6 +40,15 @@ function Wait-ModelReady($Process, [int]$Minutes) {
             $reply = Read-LocalJson 'http://127.0.0.1:8765/ai/status'
             if ($reply.ok -and $reply.data.status -eq 'ready' -and $reply.data.model -eq $model) { return $entry.digest }
         }
+        if (-not $entry) {
+            $helperIds = @(Get-SetupStartEvents $Process | ForEach-Object { $_.SourceEventArgs.NewEvent.ProcessId })
+            $finished = Get-Event -SourceIdentifier $exitEventId -ErrorAction SilentlyContinue |
+                Where-Object { $_.SourceEventArgs.NewEvent.ProcessId -in $helperIds } | Select-Object -Last 1
+            if ($finished -and $finished.TimeGenerated.ToUniversalTime() -lt [DateTime]::UtcNow.AddSeconds(-4)) {
+                $report.helper_exit_code = $finished.SourceEventArgs.NewEvent.ExitStatus
+                throw "Setup helper exited ($($report.helper_exit_code)) before the configured model was ready."
+            }
+        }
         if ([DateTime]::UtcNow -ge $nextProgress) {
             Write-Host "Waiting for the packaged Client to prepare $model ($([DateTime]::UtcNow.ToString('HH:mm:ss')) UTC)"
             $nextProgress = [DateTime]::UtcNow.AddMinutes(1)
@@ -48,13 +58,17 @@ function Wait-ModelReady($Process, [int]$Minutes) {
     throw "Timed out waiting for configured model in Ollama and packaged Backend."
 }
 
-function Get-SetupStarts($Process) {
+function Get-SetupStartEvents($Process) {
     # 첫 실행에서도 같은 이벤트를 확인해 재실행 시의 0건 판정을 검증한다.
     $ids = @($Process.Id)
     $ids += @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Process.Id) AND Name='강써치-Client.exe'" |
               Select-Object -ExpandProperty ProcessId)
-    return @(Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue |
-             Where-Object { $_.SourceEventArgs.NewEvent.ParentProcessId -in $ids }).Count
+    Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue |
+        Where-Object { $_.SourceEventArgs.NewEvent.ParentProcessId -in $ids }
+}
+
+function Get-SetupStarts($Process) {
+    return @(Get-SetupStartEvents $Process).Count
 }
 
 function Get-ModelFiles {
@@ -79,6 +93,7 @@ try {
     }
     $report.clean_start = $true
     Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName='powershell.exe'" -SourceIdentifier $eventId
+    Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName='powershell.exe'" -SourceIdentifier $exitEventId
     $client = Start-Process -FilePath $clientExe -WorkingDirectory $package -WindowStyle Hidden -PassThru
     $report.digest = Wait-ModelReady $client 17
     $report.first_ready = $true
@@ -108,6 +123,18 @@ try {
     python (Join-Path $PSScriptRoot 'verify_packaged_answer.py')
     if ($LASTEXITCODE -ne 0) { throw 'Packaged Korean DOCX question and answer verification failed.' }
     $report.korean_docx_answer_cited = $true
+} catch {
+    $report.ollama_exe_present = [bool]($locations | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+    $report.ollama_process_names = @(Get-Process -Name 'ollama*' -ErrorAction SilentlyContinue |
+                                     Select-Object -ExpandProperty ProcessName -Unique)
+    $report.model_bytes = [long](Get-ChildItem -LiteralPath $modelDir -Recurse -File -ErrorAction SilentlyContinue |
+                                 Measure-Object -Property Length -Sum).Sum
+    $helperLog = Join-Path $env:USERPROFILE '.contexttrace/ollama-setup.log'
+    if (Test-Path -LiteralPath $helperLog) {
+        $report.helper_log_tail = @(Get-Content -LiteralPath $helperLog -Encoding utf8 -Tail 18 |
+                                    ForEach-Object { $_.Substring(0, [Math]::Min($_.Length, 320)) })
+    }
+    throw
 } finally {
     $diagnostic = Read-LocalJson 'http://127.0.0.1:8765/ai/status'
     $localTags = Read-LocalJson 'http://127.0.0.1:11434/api/tags'
@@ -116,5 +143,6 @@ try {
     if ($client -and -not $client.HasExited) { $report.last_client_setup_starts = Get-SetupStarts $client }
     Stop-TestClient $client
     Unregister-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue
+    Unregister-Event -SourceIdentifier $exitEventId -ErrorAction SilentlyContinue
     $report | ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'build/ollama-startup.json')
 }
