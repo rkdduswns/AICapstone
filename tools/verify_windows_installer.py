@@ -164,6 +164,8 @@ def main():
         return
     import pythoncom
     import pywintypes
+    import win32con
+    import win32file
     from win32com.shell import shell, shellcon
 
     install = Path(os.environ["LOCALAPPDATA"]) / "Programs/GangSearch"
@@ -240,11 +242,27 @@ def main():
             profile_before = (profile.exists(), files_under(profile))
         [uninstaller] = install.glob("unins*.exe")
         run(uninstaller, "uninstall.log")
+        # 최초 unins 프로세스가 종료된 뒤 별도 임시 사본이 파일과 로그를 마저 정리한다.
+        log = Path(temporary) / "uninstall.log"
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if not uninstaller.exists() and log.exists():
+                try:
+                    handle = win32file.CreateFile(str(log), win32con.GENERIC_READ, 0, None,
+                                                  win32con.OPEN_EXISTING, win32con.FILE_ATTRIBUTE_NORMAL, None)
+                except pywintypes.error as error:
+                    if error.winerror not in (32, 33):  # 공유/잠금 해제 대기
+                        raise
+                else:
+                    handle.Close()
+                    break
+            time.sleep(0.15)
+        else:
+            raise AssertionError("Uninstaller did not finish self-removal and release its log")
         assert all(not (install / relative).exists() for relative in expected)
         assert not group.exists() and (profile.exists(), files_under(profile)) == profile_before
         assert note.read_text(encoding="ascii") == "synthetic user file"
         note.unlink()
-        install.rmdir()
     print(f"Verified per-user install and upgrade of {len(expected)} files, both shortcuts, "
           "and uninstall preserving user files.")
 
