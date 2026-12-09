@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 예외를 각각 변경한다", async t => {
+  if (!navigator.locks) {
+    Object.defineProperty(navigator, "locks", {configurable: true, value: {request: (_name, callback) => callback()}});
+    t.after(() => { delete navigator.locks; });
+  }
   // 확장 API에서 사용할 가상의 권한·설정만 제공하고 실제 브라우저 프로필에는 접근하지 않는다.
   const fields = new Map();
   const field = id => {
@@ -60,7 +64,9 @@ test("선택한 키 파일만 읽고 저장 후 URL 전체 허용과 사이트 �
   picker.files = [new Blob([key + "\n"])];
   await picker.change();
   assert.equal(field("token").value, key);
-  assert.deepEqual(values, {port: 18765, token: key});
+  assert.equal(values.port, 18765);
+  assert.equal(values.token, key);
+  assert.ok(values.setupRevision);
   assert.deepEqual(requests.map(r => r.url), ["http://127.0.0.1:18765/health", "http://127.0.0.1:18765/browser/connection"]);
   assert.equal(requests[0].options.headers, undefined);
   assert.equal(requests[1].options.headers.Authorization, "Bearer " + key);

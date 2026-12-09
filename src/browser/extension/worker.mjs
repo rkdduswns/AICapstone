@@ -1,4 +1,4 @@
-import {captureErrorMessage, capturePage} from "./capture.mjs";
+import {CaptureError, captureErrorMessage, capturePage} from "./capture.mjs";
 import {focusedSource, linkActiveSource, samePage} from "./automatic.mjs";
 import {activateInstallerTab, openInstallerTab} from "./installer.mjs";
 
@@ -92,6 +92,11 @@ async function configure() {
 async function startProfile() {
   // 웹페이지에 주입한 스크립트에는 연결 키와 설정에 접근할 권한이 필요하지 않다.
   await chrome.storage.local.setAccessLevel({accessLevel: "TRUSTED_CONTEXTS"});
+  // 이전 버전의 탭 권한을 명시적 범위로 옮긴다. 이후 새 권한 요청만으로 수집이 켜지지 않는다.
+  const {allUrls} = await chrome.storage.local.get("allUrls");
+  if (allUrls === undefined) {
+    await chrome.storage.local.set({allUrls: await chrome.permissions.contains({permissions: ["tabs"]})});
+  }
   await configure();
 }
 chrome.runtime.onStartup.addListener(startProfile);
@@ -111,10 +116,18 @@ function settingsChanged() {
   return configure();
 }
 chrome.permissions.onAdded.addListener(settingsChanged);
-chrome.permissions.onRemoved.addListener(settingsChanged);
+chrome.permissions.onRemoved.addListener(async removed => {
+  stop();
+  if (removed.permissions?.includes("tabs")) {
+    await chrome.storage.local.set({allUrls: false, globalBody: false});
+  } else if (removed.origins?.some(origin => origin === "https://*/*" || origin === "http://*/*")) {
+    await chrome.storage.local.set({globalBody: false});
+  }
+  await configure();
+});
 // 상태를 팝업에 전달하기 위한 세션 저장은 새 캡처를 일으키지 않는다.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && ["token", "port", "autoSites", "bodySites", "excludedSites", "bodyExcludedSites", "globalBody", "allUrls"].some(key => key in changes)) return settingsChanged();
+  if (area === "local" && ["token", "port", "autoSites", "bodySites", "excludedSites", "bodyExcludedSites", "globalBody", "allUrls", "setupPending"].some(key => key in changes)) return settingsChanged();
 });
 
 /** 팝업을 닫아도 사용자가 선택한 탭의 연결은 워커가 마친다. 원래 창과 URL이 계속 전경일 때만 진행한다. */
@@ -125,7 +138,8 @@ async function captureRequestedTab(message) {
     const [tab] = await chrome.tabs.query({active: true, windowId: win.id});
     if (tab?.id === message.tabId && tab.url === message.url && !tab.incognito) return tab;
   };
-  const settings = await chrome.storage.local.get({port: 8765, token: ""});
+  const settings = await chrome.storage.local.get({port: 8765, token: "", setupPending: false});
+  if (settings.setupPending) throw new CaptureError("설치 프로그램에서 브라우저 연결을 마쳐 주세요.");
   const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
   return capturePage(chrome, settings, fetch, browser, {includeBody: message.body, activeTab, waitForPage: true});
 }

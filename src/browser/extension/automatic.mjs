@@ -5,8 +5,8 @@ export const webHosts = ["https://*/*", "http://*/*"];
 
 /** 모든 본문 저장도 사용자 설정과 브라우저가 현재 부여한 권한을 함께 확인한다. */
 export async function automaticSiteAccess(api, url) {
-  const [{autoSites = [], bodySites = [], excludedSites = [], bodyExcludedSites = [], globalBody = false, allUrls}, tabsAllowed] = await Promise.all([
-    api.storage.local.get(["autoSites", "bodySites", "excludedSites", "bodyExcludedSites", "globalBody", "allUrls"]),
+  const [{autoSites = [], bodySites = [], excludedSites = [], bodyExcludedSites = [], globalBody = false, allUrls, setupPending}, tabsAllowed] = await Promise.all([
+    api.storage.local.get(["autoSites", "bodySites", "excludedSites", "bodyExcludedSites", "globalBody", "allUrls", "setupPending"]),
     api.permissions.contains({permissions: ["tabs"]}),
   ]);
   const allSites = tabsAllowed && allUrls !== false;
@@ -18,7 +18,7 @@ export async function automaticSiteAccess(api, url) {
   const excluded = excludedSites.includes(url.origin);
   const host = (configured || body) &&
     await api.permissions.contains({origins: [url.protocol + "//" + url.hostname + "/*"]});
-  const enabled = !excluded && (allSites || (configured && host));
+  const enabled = !setupPending && !excluded && (allSites || (configured && host));
   return {allSites, allBodies, enabled, body: enabled && body && host, missingHost: !excluded && configured && !allSites && !host};
 }
 

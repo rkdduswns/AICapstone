@@ -28,13 +28,14 @@ from shared.privacy import CLIPBOARD_SETTING_PATH, PAUSED_PATH, PRIVACY_PATH
 def extension_folder() -> Path:
     """배포본과 개발 실행에 포함된 실제 브라우저 확장 폴더를 찾는다."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / "browser-extension"
+        return (Path(sys.executable).parent / "browser-extension").resolve()
     return Path(__file__).resolve().parents[1] / "browser" / "extension"
 
 
 def unpacked_extension_id(directory: Path) -> str:
     """Chromium이 압축 해제 확장 ID를 만드는 방식으로 선택한 설치 경로에 연결을 한정한다."""
-    path = str(directory.resolve())
+    # Chromium은 입력한 절대 경로의 대소문자와 Windows 짧은 폴더명을 그대로 해시한다.
+    path = str(directory.absolute())
     if os.name == "nt":
         if len(path) > 1 and path[1] == ":":
             path = path[0].upper() + path[1:]

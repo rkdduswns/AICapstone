@@ -43,7 +43,8 @@ test("설치 코드는 일치하는 loopback 설치 페이지의 최상위 탭�
 });
 
 test("설치 적용 버튼과 브라우저 권한 승인 뒤에만 키·수집 범위를 저장하고 결과 재전송을 지원한다", async t => {
-  let choice, accepted, grants, fields, writes, requests, removed, completed, reportOffline, revoked = false;
+  let choice, accepted, grants, fields, writes, requests, removed, completed, reportOffline;
+  let revoked = false, replacedAfterCheck = false, hostGranted = true, tabsGranted = true;
   const state = {excludedSites: ["https://never.test"], token: "old", allUrls: false};
   const field = id => fields[id] ||= {disabled: true, addEventListener(event, handler) {this[event] = handler;}};
   globalThis.document = {getElementById: field};
@@ -53,10 +54,19 @@ test("설치 적용 버튼과 브라우저 권한 승인 뒤에만 키·수집 �
     location.hash = "";
   }};
   globalThis.chrome = {
-    storage: {local: {set: async data => {writes.push(data); Object.assign(state, data);}}},
-    permissions: {request: async data => {grants.push(data); return accepted;},
-      contains: async () => true, remove: async item => removed.push(item)},
+    storage: {local: {get: async keys => Array.isArray(keys) || typeof keys === "string" ? {...state} : {...keys, ...state},
+      set: async data => {writes.push(data); Object.assign(state, data);}}},
+    permissions: {request: async data => {
+      grants.push(data);
+      if (accepted) { tabsGranted = true; if (data.origins) hostGranted = true; }
+      return accepted;
+    }, contains: async data => data.origins ? hostGranted : tabsGranted,
+      remove: async item => {removed.push(item); if (item.origins) hostGranted = false; else tabsGranted = false; return true;}},
   };
+  if (!navigator.locks) {
+    Object.defineProperty(navigator, "locks", {configurable: true, value: {request: (_name, callback) => callback()}});
+    t.after(() => { delete navigator.locks; });
+  }
   t.after(() => {
     for (const name of ["document", "location", "history", "chrome"]) delete globalThis[name];
   });
@@ -80,6 +90,7 @@ test("설치 적용 버튼과 브라우저 권한 승인 뒤에만 키·수집 �
     if (action === "complete") {
       assert.equal(body.receipt, receipt);
       completed.push(body.granted);
+      if (replacedAfterCheck) return {ok: false, status: 403};
       if (reportOffline) throw new Error();
     }
     const data = action === "claim" ? {...choice, token: "new", receipt} :
@@ -102,14 +113,23 @@ test("설치 적용 버튼과 브라우저 권한 승인 뒤에만 키·수집 �
   assert.deepEqual(writes, []);
   assert.equal(state.token, "old");
   assert.deepEqual(completed, [false]);
+  hostGranted = false; // 이전에 승인한 URL 권한만 있다.
   await open(true, true, true);
   revoked = true;
   await field("apply").click();
   assert.deepEqual(requests, ["claim", "check"]);
   assert.deepEqual(writes, []);
   assert.equal(state.token, "old");
+  assert.ok(tabsGranted && !hostGranted);
   assert.equal(field("apply").hidden, true);
   revoked = false;
+  await open(true, true, true);
+  replacedAfterCheck = true;
+  await field("apply").click();
+  assert.equal(state.token, "old");
+  assert.equal(state.allUrls, false);
+  assert.ok(tabsGranted && !hostGranted);
+  replacedAfterCheck = false;
   await open(true, false, true);
   await field("cancel").click();
   assert.deepEqual(grants, []);
@@ -119,14 +139,16 @@ test("설치 적용 버튼과 브라우저 권한 승인 뒤에만 키·수집 �
   reportOffline = true;
   await field("apply").click();
   assert.equal(writes.length, 1);
-  assert.deepEqual(state, {token: "new", port: 18765, allUrls: true, globalBody: true, setupPromptShown: true,
+  const {setupRevision, ...defaults} = state;
+  assert.ok(setupRevision);
+  assert.deepEqual(defaults, {token: "new", port: 18765, allUrls: true, globalBody: true, setupPromptShown: true, setupPending: true,
     excludedSites: ["https://never.test"]});
   reportOffline = false;
   await field("apply").click();
   assert.deepEqual(requests, ["claim", "check", "complete", "complete"]);
   assert.deepEqual(completed, [true, true]);
   assert.equal(grants.length, 1);
-  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[1], {setupPending: false});
   await open(true, false, true);
   await field("apply").click();
   assert.deepEqual(grants, [{permissions: ["tabs"]}]);
@@ -135,7 +157,7 @@ test("설치 적용 버튼과 브라우저 권한 승인 뒤에만 키·수집 �
   await open(false, false, true);
   await field("apply").click();
   assert.deepEqual(grants, []);
-  assert.deepEqual(removed, [{origins: webHosts}, {permissions: ["tabs"]}]);
+  assert.deepEqual(removed, [{permissions: ["tabs"]}]); // URL 전용을 적용할 때 이미 전체 호스트 권한을 해제했다.
   assert.equal(state.allUrls, false);
   await open(false, true, true);
   assert.equal(field("apply").disabled, true);
@@ -151,6 +173,10 @@ test("전체 본문은 실제 전역·사이트 권한과 동의가 모두 있�
     q.permissions ? tabs : q.origins.length === 2 ? broad : host}};
   const access = site => automaticSiteAccess(api, new URL("https://" + site));
   assert.equal((await access("new.test")).body, true);
+  settings.setupPending = true;
+  assert.equal((await access("new.test")).enabled, false);
+  assert.equal((await access("url-only.test")).enabled, false);
+  settings.setupPending = false;
   assert.equal((await access("url-only.test")).body, false);
   assert.equal((await access("no-body.test")).body, false);
   assert.equal((await access("excluded.test")).enabled, false);

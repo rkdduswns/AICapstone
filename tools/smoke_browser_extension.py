@@ -102,6 +102,8 @@ def prepare_extension(extension_source: Path, extension: Path, *, all_hosts=Fals
 
 
 def launch_profile(playwright, profile, extension, headless):
+    # 설치 마법사가 사용자에게 표시하는 것과 똑같이 긴 정규 경로를 Chromium에 전달한다.
+    extension = extension.resolve()
     return playwright.chromium.launch_persistent_context(
         str(profile), channel="chromium", headless=headless,
         args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}",
@@ -183,6 +185,7 @@ def verify_extension(work: Path, port: int, key_file: Path, extension_source: Pa
                 for row in before:
                     materials = client.get(f"/records/{row['id']}/materials").raise_for_status().json()["data"]
                     assert all(source["url"] != PROVISIONAL_URL for source in materials["web_pages"])
+                held.pop().fulfill(status=204, body="")
                 final_url = BODY_URL + "&utm_source=synthetic"
                 page.evaluate("url => location.replace(url)", final_url)
                 page.wait_for_url(final_url)
@@ -235,7 +238,10 @@ def verify_onboarding(work, port, extension_source, *, headless=False):
             worker = (context.service_workers or [context.wait_for_event("serviceworker")])[0]
             page = initial_tab(context, worker)
             extension_id = worker.evaluate("chrome.runtime.id")
-            assert extension_id == unpacked_extension_id(extension)
+            expected_id = unpacked_extension_id(extension.resolve())
+            assert extension_id == expected_id, (
+                f"Temporary extension path={extension}, resolved={extension.resolve()}, "
+                f"Chrome ID={extension_id}, desktop ID={expected_id}")
             assert worker.evaluate("chrome.storage.local.get('token').then(s => !s.token)")
             client.put("/privacy/paused", headers=desktop, json={"paused": True}).raise_for_status()
             options = {"collect_urls": True, "collect_body": True, "extension_id": extension_id}

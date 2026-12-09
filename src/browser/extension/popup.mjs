@@ -26,10 +26,12 @@ const last = await chrome.storage.session.get("automaticNotice");
 if (!updated) showAutomatic(last.automaticNotice);
 
 /** 로컬 확장 저장소만 사용하며 웹사이트나 동기화 저장소에 토큰을 전달하지 않는다. */
-const settings = await chrome.storage.local.get({port: 8765, token: ""});
-let paired = Boolean(settings.token.trim());
+const settings = await chrome.storage.local.get({port: 8765, token: "", setupPending: false});
+let paired = Boolean(settings.token.trim()) && !settings.setupPending;
 port.value = settings.port;
 token.value = settings.token;
+const saveScope = changes => navigator.locks.request("browser-setup", () =>
+  chrome.storage.local.set({...changes, setupRevision: crypto.randomUUID()}));
 /** 지정 포트가 강써치인지 확인한 뒤, 수집을 일으키지 않는 인증 요청으로 키를 확인한다. */
 async function saveConnection() {
   const value = Number(port.value), key = token.value.trim();
@@ -54,7 +56,7 @@ async function saveConnection() {
       const payload = response.ok && await response.json();
       if (!isBackend(payload) || payload.data.connected !== true) throw new CaptureError("Backend에서 키를 확인하지 못했습니다.");
     }
-    await chrome.storage.local.set({port: value, token: key});
+    await saveScope({port: value, token: key, setupPending: false});
     paired = true;
     document.getElementById("wizard-hint").hidden = resumeSetup.hidden = true;
     await renderSites();
@@ -161,13 +163,13 @@ if (!paired) status.textContent = "직접 연결하려면 연결 키를 선택�
 allSites.addEventListener("click", async () => {
   if (access.allSites) {
     await disableGlobalBody();
-    await chrome.storage.local.set({allUrls: false});
+    await saveScope({allUrls: false});
     await chrome.permissions.remove(tabsPermission);
   } else if (!await chrome.permissions.request(tabsPermission)) {
     status.textContent = "탭 권한을 허용하면 모든 사이트의 URL을 자동으로 연결할 수 있습니다.";
     return;
   } else {
-    await chrome.storage.local.set({allUrls: true});
+    await saveScope({allUrls: true});
   }
   await renderSites();
   status.textContent = access.allSites ? "전경 탭의 URL 자동 연결을 켰습니다." : "모든 사이트 URL 자동 연결을 껐습니다.";
@@ -175,7 +177,7 @@ allSites.addEventListener("click", async () => {
 async function disableGlobalBody() {
   const {globalBody} = await chrome.storage.local.get("globalBody");
   if (!globalBody) return;
-  await chrome.storage.local.set({globalBody: false});
+  await saveScope({globalBody: false});
   await chrome.permissions.remove({origins: webHosts});
 }
 allBodies.addEventListener("click", async () => {
@@ -186,7 +188,7 @@ allBodies.addEventListener("click", async () => {
       status.textContent = "모든 사이트 본문을 저장하려면 브라우저의 사이트 접근을 허용해 주세요.";
       return;
     }
-    await chrome.storage.local.set({allUrls: true, globalBody: true});
+    await saveScope({allUrls: true, globalBody: true});
   }
   await renderSites();
   status.textContent = access.allBodies ? "허용한 전경 웹페이지의 URL과 본문을 자동 저장합니다." : "모든 사이트 본문 자동 저장을 껐습니다.";
