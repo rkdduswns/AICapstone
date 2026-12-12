@@ -372,13 +372,13 @@ def test_noncollecting_rejects_stale_timing(status):
 
 
 def test_timing_http_updates_transition_failure_and_recovery(app, window, fake_server):
-    """실제 HTTP에서 누적값 갱신·재방문·오류 제거·복구를 함께 검증한다."""
+    """실제 HTTP에서 작업 전환 시 현지 날짜·시분과 누적 시간이 갱신되는지 확인한다."""
     settings = fake_server[1]
     settings["body"] = timed_body()
     window.check()
     wait_for(app, lambda: window.active_duration.text() == "00:01:05")
-    expected_start = datetime.fromisoformat("2026-10-01T10:00:00+09:00").astimezone()
-    assert window.started_at.text() == expected_start.isoformat(sep=" ", timespec="seconds")
+    expected_start = datetime.fromisoformat("2026-10-01T10:00:00+09:00").astimezone().strftime("%Y-%m-%d %H:%M")
+    assert window.started_at.text() == expected_start
     # 시간이 흘러도 서버 값이 같으면 활성 시간을 임의로 늘리지 않는다.
     received = []
     window.activity.activity_received.connect(lambda activity: received.append(activity))
@@ -390,10 +390,11 @@ def test_timing_http_updates_transition_failure_and_recovery(app, window, fake_s
     settings["body"]["data"]["window"]["application"] = "Visual Studio Code"
     wait_for(app, lambda: window.application.text() == "Visual Studio Code")
     assert window.active_duration.text() == "00:00:00"
-    assert window.started_at.text() != expected_start.isoformat(sep=" ", timespec="seconds")
+    next_start = datetime.fromisoformat("2026-10-01T10:05:00+09:00").astimezone()
+    assert window.started_at.text() == next_start.strftime("%Y-%m-%d %H:%M")
     settings["body"] = timed_body(duration=70000)
     wait_for(app, lambda: window.active_duration.text() == "00:01:10")
-    assert window.started_at.text() == expected_start.isoformat(sep=" ", timespec="seconds")
+    assert window.started_at.text() == expected_start
     settings["body"] = timed_body(duration=-1)
     wait_for(app, lambda: window.collection_status.text().startswith("호환되지 않는"))
     assert window.started_at.text() == window.active_duration.text() == "—"

@@ -1,14 +1,20 @@
 
 """Integration tests for the evidence-grounded RAG API."""
 
+from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
+
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.activity_store import ActivityStore
 from backend.app import create_app
+from backend.ollama_answer_generator import OllamaAnswerGenerator
 from backend.privacy import PrivacyPolicy
 from shared.activity import ActiveWindow
 from shared.document import LocalDocument
-from shared.rag import RAGAnswer
+from shared.protocol import API_VERSION, SERVICE_NAME
+from shared.rag import AI_STATUS_PATH, RAGAnswer
 from shared.search_data import DocumentChunk, SourceMetadata
 
 MODEL_NAME = "intfloat/multilingual-e5-small"
@@ -61,6 +67,7 @@ def _add_document(
     tmp_path,
     *,
     name: str = "database-notes.pdf",
+    upload_name: str | None = None,
     text: str = (
         "Database indexing improves query performance "
         "by reducing the amount of data scanned."
@@ -91,6 +98,8 @@ def _add_document(
         extracted_text=text,
         captured_at=captured_at,
         context_id=context_id,
+        file_name=upload_name,
+        stored_file_path=str(path) if upload_name else None,
     )
 
     metadata = SourceMetadata(
@@ -148,6 +157,26 @@ def _client(
     )
 
 
+def test_ai_status_reads_tags_only_on_request_and_skips_injected_generators(tmp_path):
+    """일반 상태 확인과 대역 실행은 실제 PC의 Ollama에 접근하지 않는다."""
+    store = ActivityStore(tmp_path / "activity.db")
+    with patch("backend.ollama_answer_generator.urlopen") as opened:
+        unknown = _client(store).get(AI_STATUS_PATH).json()
+        assert unknown == {"ok": True, "data": {"status": "unknown", "model": None,
+                          "service": SERVICE_NAME, "api_version": API_VERSION}, "error": None}
+        client = _client(store, generator=OllamaAnswerGenerator(base_url="http://127.0.0.1:11779", model="example:3b"))
+        assert client.get("/health").status_code == 200
+        opened.assert_not_called()
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"models":[{"name":"example:3b"}]}'
+        opened.return_value = response
+        result = client.get(AI_STATUS_PATH).json()
+        assert result["data"] == {"status": "ready", "model": "example:3b",
+                                  "service": SERVICE_NAME, "api_version": API_VERSION,
+                                  "endpoint": "http://127.0.0.1:11779"}
+        opened.assert_called_once()
+
+
 def test_rag_api_returns_answer_and_actual_evidence(tmp_path):
     store = ActivityStore(tmp_path / "activity.db")
     document_id = _add_document(store, tmp_path)
@@ -175,13 +204,37 @@ def test_rag_api_returns_answer_and_actual_evidence(tmp_path):
     assert generator.evidence_ids == [f"chunk-{document_id}"]
 
 
-def test_rag_api_returns_insufficient_evidence_when_no_records_exist(tmp_path):
+@pytest.mark.parametrize(("upload_name", "expected"), [
+    ("촬영 계획서.docx", "촬영 계획서.docx"),
+    ("촬영-alice@example.com.docx", "저장된 문서"),
+    (r"C:\다른 폴더\제목.docx", "저장된 문서"),
+])
+def test_rag_managed_copy_cites_actual_safe_upload_name(tmp_path, upload_name, expected):
+    """원본 위치를 제공하지 않은 업로드도 실제 문서 이름을 모델과 화면에 전달한다."""
+    store = ActivityStore(tmp_path / "activity.db")
+    _add_document(store, tmp_path, name="adfb3e429e124a0e94ff.docx", upload_name=upload_name,
+                  text="기말 티저는 강의동 스튜디오에서 촬영한다.")
+    generator = Mock()
+    generator.generate.side_effect = lambda q, evidence: RAGAnswer("강의동 스튜디오입니다.", [evidence[0].id])
+    result = _client(store, generator=generator).post("/records/answer", json={"query": "티저 촬영 장소는?"})
+    assert result.status_code == 200
+    evidence = result.json()["data"]["evidence"][0]
+    assert evidence["title"] == expected
+    assert evidence["source"]["original_file_path"] is None
+    assert generator.generate.call_args.args[1][0].title == expected
+
+
+def test_rag_api_explains_missing_body_and_skips_models_for_title_only_history(tmp_path):
+    """작업 제목만 수집한 PC에서는 E5와 Ollama를 호출하지 않고 본문 저장 방법을 안내한다."""
     store = ActivityStore(tmp_path / "activity.db")
     generator = FakeAnswerGenerator()
+    store.save_record(ActiveWindow("Editor", "editor.exe", 12, "촬영 회의록"),
+                      "2026-12-08T10:00:00Z", "2026-12-08T10:02:00Z", 120000)
 
-    response = _client(store, generator=generator).post(
+    client = _client(store, generator=generator)
+    response = client.post(
         "/records/answer",
-        json={"query": "Explain an unknown topic"},
+        json={"query": "회의록에 나온 촬영 장소는 어디야?"},
     )
 
     assert response.status_code == 200
@@ -189,7 +242,9 @@ def test_rag_api_returns_insufficient_evidence_when_no_records_exist(tmp_path):
     data = response.json()["data"]
     assert data["insufficient_evidence"] is True
     assert data["evidence"] == []
-    assert data["answer"]
+    assert "검색할 본문이 없어 Ollama를 호출하지 않았습니다" in data["answer"]
+    assert "PDF·DOCX" in data["answer"]
+    assert client.app.state.embedding_service.queries == []
     assert generator.queries == []
     assert generator.evidence_ids == []
 
@@ -280,7 +335,7 @@ def test_rag_api_rejects_invalid_source_type_and_limit(tmp_path):
     assert invalid_limit.status_code == 422
 
 
-def test_rag_api_returns_service_unavailable_when_generator_fails(tmp_path):
+def test_rag_api_distinguishes_generation_failure_from_index_failure(tmp_path):
     store = ActivityStore(tmp_path / "activity.db")
     _add_document(store, tmp_path)
     generator = FakeAnswerGenerator(should_fail=True)
@@ -290,4 +345,66 @@ def test_rag_api_returns_service_unavailable_when_generator_fails(tmp_path):
         json={"query": "database indexing"},
     )
 
-    assert response.status_code == 503
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "OLLAMA_GENERATION_FAILED"
+    assert generator.queries == ["database indexing"]
+
+
+def test_ollama_declines_with_evidence_or_reports_missing_model(tmp_path):
+    """자료 검색 후 모델이 근거를 인용하지 않은 경우와 모델 미설치를 구분한다."""
+    store = ActivityStore(tmp_path / "activity.db")
+    _add_document(store, tmp_path, text="촬영 장소는 강의동 3층 스튜디오로 정했다.")
+    question = {"query": "촬영 장소는 어디야?"}
+    generator = Mock()
+    generator.generate.return_value = RAGAnswer("판단할 수 없습니다.", [])
+    response = _client(store, generator=generator).post("/records/answer", json=question)
+    assert response.status_code == 200
+    assert response.json()["data"]["insufficient_evidence"] is True
+    assert "Ollama가 검색된 본문에서" in response.json()["data"]["answer"]
+    related = response.json()["data"]["evidence"]
+    assert len(related) == 1 and "강의동 3층" in related[0]["text"]
+    assert related[0]["context_id"] == "1" and related[0]["source"]["kind"] == "document"
+    generator.generate.assert_called_once()
+
+    ollama_client = _client(store, generator=OllamaAnswerGenerator())
+    with patch("backend.ollama_answer_generator.urlopen",
+               side_effect=HTTPError("http://127.0.0.1/api/chat", 404, "Not Found", {}, None)):
+        response = ollama_client.post("/records/answer", json=question)
+    assert response.status_code == 424
+    assert response.json()["error"]["code"] == "OLLAMA_MODEL_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("change", ["delete", "block", "replace", "relink"])
+@pytest.mark.parametrize("citation", ["both", "time_only", "none"])
+def test_rag_invalidates_entire_response_if_any_model_input_changes(tmp_path, change, citation):
+    """모델이 장소 문서를 인용하지 않아도 답변·열람 후보 어디에도 변경 전 자료를 남기지 않는다."""
+    store = ActivityStore(tmp_path / "activity.db")
+    place = _add_document(store, tmp_path, name="place.pdf", text="집결지는 은방울역입니다.")
+    clock = _add_document(store, tmp_path, name="time.pdf", text="세 시에 모입니다.", process="chrome.exe")
+    policy = PrivacyPolicy()
+    generator = Mock()
+
+    def generate(query, evidence):
+        """입력 선정 뒤에 사용자가 삭제하거나 정책·원본을 바꾸는 시점을 재현한다."""
+        assert {row.id for row in evidence} == {f"chunk-{place}", f"chunk-{clock}"}
+        if change == "delete":
+            store.delete_activity_record(1)
+        elif change == "block":
+            policy.blocked_applications.add("code.exe")
+        elif change == "replace":
+            with store._connect() as db:
+                db.execute("UPDATE search_chunks SET text='장소 변경' WHERE id=?", (f"chunk-{place}",))
+        else:
+            with store._connect() as db:
+                db.execute("UPDATE search_sources SET context_id=2 WHERE document_id=?", (place,))
+        refs = {"none": [], "both": [f"chunk-{place}", f"chunk-{clock}"], "time_only": [f"chunk-{clock}"]}
+        return RAGAnswer("은방울역에서 세 시에 모입니다.", refs[citation])
+
+    generator.generate.side_effect = generate
+    response = _client(store, policy=policy, generator=generator).post(
+        "/records/answer", json={"query": "집결지와 시간은?"}
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["insufficient_evidence"] and data["evidence"] == []
+    assert "변경" in data["answer"] and "은방울역" not in data["answer"]

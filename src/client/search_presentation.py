@@ -38,6 +38,8 @@ def chunk_source(chunk: DocumentChunk) -> tuple[str, str, str]:
     if source.browser is not None:
         return source.browser.page_title or title, "웹", source.browser.url or ""
     if source.document is not None:
+        if chunk.citation_title:
+            return chunk.citation_title, source.document.file_type.upper(), source.original_file_path or ""
         return title, source.document.file_type.upper(), source.document.file_path
     return title, "", ""
 
@@ -60,7 +62,7 @@ def chunk_metadata(chunk: DocumentChunk) -> str:
             lines.append(f"Backend 응답 시각 · {format_timestamp(source.reported_time)}")
         return "\n".join(lines)
     if source.document and not source.original_file_path:
-        address += " (원본 경로 미확인)"
+        address = f"{address} (원본 경로 미확인)" if address else "원본 경로 미확인"
     if chunk.context_id is None:
         return (f"{title}\n출처 ({kind}) · {address}\n"
                 f"작업 연결 없음 · 페이지 수집 시각 {format_timestamp(source.captured_at)}\n"

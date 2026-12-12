@@ -1,5 +1,6 @@
 """소스 경로 없이 실제 Windows EXE의 HTTP·문서 추출·Qt 연결을 검증한다."""
 
+import argparse
 import io
 import json
 import os
@@ -58,10 +59,18 @@ def stop(process: subprocess.Popen) -> None:
 
 def main() -> None:
     """빌드 산출물 사본을 한글/공백 경로에서 실행하고 실제 결과만 JSON에 기록한다."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--github-clipboard", action="store_true", help="GitHub 제공 VM에서 실제 Windows 복사를 검사")
+    parser.add_argument("--github-browser", action="store_true", help="GitHub 제공 VM에서 실제 Chromium 웹 자료를 검사")
+    parser.add_argument("--installed-package", type=Path, help="설치한 Backend 및 확장 폴더로 네이티브 연동 검사")
+    args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     if sys.platform != "win32":
         raise SystemExit("Windows EXE 검증은 Windows에서 실행해 주세요.")
-    output = ROOT / "dist/강써치-Windows-x64"
+    if args.github_browser and (os.environ.get("GITHUB_ACTIONS") != "true"
+                                or os.environ.get("BROWSER_SMOKE_RUNNER") != "github-hosted"):
+        raise SystemExit("실제 브라우저 전경 검사는 GitHub 제공 Windows VM에서만 실행합니다.")
+    output = args.installed_package or ROOT / "dist/강써치-Windows-x64"
     environment = {key: value for key, value in os.environ.items()
                    if key not in {"PYTHONPATH", "PYTHONHOME", "QT_PLUGIN_PATH",
                                   "QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_PLATFORM",
@@ -79,6 +88,9 @@ def main() -> None:
         subprocess.run([str(backend), "--check-embedding"], cwd=work, env=environment,
                        check=True, timeout=150)
         checks["packaged_e5_korean_inference"] = True
+        if args.installed_package:
+            backend = output / backend.name
+            checks["installed_backend_and_extension"] = True
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -117,9 +129,28 @@ def main() -> None:
                 assert health["data"]["service"] == "contexttrace-backend"
                 assert health["data"]["version"]
                 checks["health_metadata"] = True
+                # 환경 변수를 설정하지 않은 일반 EXE도 확장에서 선택할 키 파일을 준비한다.
+                browser_key_file = work / "browser-token"
+                browser_key = browser_key_file.read_bytes()
+                assert len(browser_key.strip()) >= 64
                 assert request("/activity/current")["ok"] is True
                 assert request("/records/recent?limit=20")["ok"] is True
                 checks["activity_and_sqlite"] = True
+                if args.github_clipboard:
+                    from clipboard_windows_smoke import verify_clipboard
+
+                    clipboard_task, saved_copies = verify_clipboard(port, request)
+                    checks["windows_clipboard_to_selected_record"] = True
+                if args.github_browser:
+                    from smoke_browser_extension import verify_extension, verify_onboarding
+                    from windows_smoke_focus import other_window
+
+                    visits = verify_extension(work, port, browser_key_file, output / "browser-extension", other_window)
+                    checks["chromium_url_and_consented_web_content"] = True
+                    checks["chromium_redirect_spa_revisit_and_reopen"] = True
+                    verify_onboarding(work, port, output / "browser-extension")
+                    checks["chromium_installer_pairing_and_cross_site_body"] = True
+                    checks["chromium_distinct_visits_and_url_blocking"] = True
                 docx = io.BytesIO()
                 document = Document()
                 document.add_paragraph("강써치 DOCX smoke")
@@ -155,8 +186,21 @@ def main() -> None:
                         assert time.monotonic() < deadline, "Backend EXE 재시작 시간 초과"
                         time.sleep(0.1)
                 assert request("/privacy")["data"]["settings"]["paused"] is True
+                assert browser_key_file.read_bytes() == browser_key
+                checks["extension_key_persistence"] = True
                 assert len(request("/documents")["data"]["documents"]) == 2
                 checks["privacy_restart_persistence"] = True
+                if args.github_clipboard:
+                    copies = request(f"/records/clipboard?record_id={clipboard_task}")["data"]
+                    assert copies["record_id"] == clipboard_task and copies["entries"] == saved_copies
+                    checks["clipboard_restart_persistence"] = True
+                if args.github_browser:
+                    import httpx
+                    from smoke_browser_extension import verify_saved_pages
+
+                    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as browser_client:
+                        verify_saved_pages(browser_client, *visits)
+                    checks["chromium_record_materials_restart_persistence"] = True
                 result_path = work / "client-result.json"
                 client = subprocess.Popen([str(work / "강써치-Client.exe"), "--port", str(port),
                                            "--smoke-test-result", str(result_path)], cwd=work,
@@ -173,6 +217,17 @@ def main() -> None:
                 stop(process)
                 # 실패 로그도 CI 콘솔에 남기되 가상 데이터만 사용한다.
                 print((work / "backend.log").read_text(encoding="utf-8", errors="replace"))
+        # 기존 서버가 없는 포트에서 Client EXE만 실행하고, 직접 시작한 worker의 정상 종료도 확인한다.
+        with socket.socket() as fresh:
+            fresh.bind(("127.0.0.1", 0))
+            managed_port = fresh.getsockname()[1]
+        managed_result = work / "managed.json"
+        subprocess.run([str(work / "강써치-Client.exe"), "--port", str(managed_port),
+                        "--smoke-test-result", str(managed_result), "--smoke-owned-db", str(work / "소유.db")],
+                       cwd=work, env=environment, timeout=130, check=True)
+        assert json.loads(managed_result.read_text(encoding="utf-8"))["owned_backend_stopped"]
+        assert (work / "소유.db").exists()
+        checks["client_starts_and_stops_background_backend"] = True
         assert (work / "검증.db").exists()
     (ROOT / "build/package-smoke.json").write_text(json.dumps(checks, indent=2), encoding="utf-8")
     print(json.dumps(checks))

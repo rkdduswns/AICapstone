@@ -1,19 +1,20 @@
 """개인정보 설정 입력과 서버에서 확인한 보호 상태를 분리해 표시한다."""
 
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtCore import QDateTime, Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from client.ordered_tabs import OrderedTabs
 from client.privacy_client import PrivacyClient, normalize_processes
 from client.url_rules_widget import UrlRulesWidget
+from client.url_values import normalize_rule, normalize_rules
 from shared.privacy import PrivacyState
 
 
@@ -29,11 +30,18 @@ def plain_label(text: str) -> QLabel:
 class PrivacyWidget(QWidget):
     """입력 초안은 자동 조회로 덮어쓰지 않고 실제 적용된 상태만 제어 버튼에 사용한다."""
 
+    block_feedback = Signal(str)
+    search_rules_changed = Signal()
+    record_rules_changed = Signal()
+
     def __init__(self, port: int, parent: QWidget | None = None) -> None:
         """항상 보이는 상태/일시정지 버튼과 탭 안의 목록 편집 화면을 준비한다."""
         super().__init__(parent)
         self.connected = False
         self.state: PrivacyState | None = None
+        self.last_search_rules = None
+        self.pending_program = None
+        self.pending_url = None
         self.dirty = False
         self.applied_text = ""
         self.client = PrivacyClient(port, self)
@@ -61,15 +69,18 @@ class PrivacyWidget(QWidget):
         clipboard_row.addWidget(self.clipboard_status, 1)
         clipboard_row.addWidget(self.clipboard_toggle)
         layout.addLayout(clipboard_row)
-        layout.addWidget(plain_label("클립보드 기록을 켜도 전체 일시정지와 차단 설정이 우선합니다."))
+        layout.addWidget(plain_label(
+            "URL 차단 규칙을 쓰면 Chrome·Edge는 확장이 확인한 허용 탭만 기록합니다. "
+            "복사한 탭은 구분할 수 없어 두 브라우저의 복사 기록은 중지됩니다."))
         # 프로그램과 URL 초안은 독립적으로 적용한다. 안쪽 탭으로 나눠 창 높이를 유지한다.
-        self.rule_tabs = QTabWidget()
         programs = QWidget()
         program_layout = QVBoxLayout(programs)
-        self.rule_tabs.addTab(programs, "프로그램 차단")
         self.urls = UrlRulesWidget()
         self.urls.apply_requested.connect(self.client.set_blocked_urls)
-        self.rule_tabs.addTab(self.urls, "URL 차단")
+        self.rule_tabs = OrderedTabs("privacy", {
+            "programs": (programs, "프로그램 차단"),
+            "urls": (self.urls, "URL 차단"),
+        })
         layout.addWidget(self.rule_tabs, 1)
         program_layout.addWidget(plain_label("차단 프로그램 · 실행 파일 이름을 한 줄에 하나씩 입력"))
         self.editor = QPlainTextEdit()
@@ -96,7 +107,10 @@ class PrivacyWidget(QWidget):
 
     def set_connected(self, connected: bool) -> None:
         """재연결 때 이전 확인값을 버리되 아직 적용하지 않은 입력은 유지한다."""
+        self.pending_program = None
+        self.pending_url = None
         self.client.stop()
+        self.last_search_rules = None
         self.connected = connected
         self.state = None
         if not self.dirty:
@@ -133,6 +147,56 @@ class PrivacyWidget(QWidget):
         self.validation.clear()
         self.client.set_blocked_processes(names)
 
+    def block_program(self, name):
+        """확인된 서버 목록에 한 항목만 추가하고 편집 중인 차단 초안은 보존한다."""
+        if not self.connected or self.state is None or self.client.operation != "read":
+            self.block_feedback.emit("개인정보 설정을 확인한 뒤 다시 시도해 주세요.")
+            return
+        current = self.state.settings.blocked_processes
+        try:
+            name, = normalize_processes([name])
+            names = normalize_processes([*current, name])
+        except ValueError as error:
+            self.block_feedback.emit(str(error))
+            return
+        if name in current:
+            self.block_feedback.emit(f"{name}은 이미 차단되어 있습니다.")
+            return
+        self.pending_program = name
+        self.client.set_blocked_processes(names)
+
+    def block_url(self, url: str) -> None:
+        """선택한 웹 출처의 전체 URL만 추가하고 목록 편집 초안은 별도로 보존한다."""
+        if not self.urls.editable or self.client.operation != "read":
+            self.block_feedback.emit("URL 차단을 지원하는 서버의 개인정보 설정을 확인해 주세요.")
+            return
+        try:
+            self.pending_url = normalize_rule("exact", url)
+        except ValueError as error:
+            self.block_feedback.emit(str(error))
+            return
+        self.client.read_before_url_add()
+
+    def _append_url(self, rules) -> None:
+        """서버에서 방금 확인한 규칙과 병합하며 중복·상한·미지원이면 쓰지 않는다."""
+        rule = self.pending_url
+        if rule is None:
+            return
+        if rules is None:
+            message = "현재 서버는 URL 차단을 지원하지 않습니다."
+        elif rule in rules:
+            message = "이미 차단된 URL입니다."
+        else:
+            try:
+                merged = normalize_rules([*rules, rule])
+            except ValueError as error:
+                message = str(error)
+            else:
+                self.client.set_blocked_urls(merged, previous=rules)
+                return
+        self.pending_url = None
+        self.block_feedback.emit(message)
+
     def _edited(self) -> None:
         """입력과 적용값을 비교하며 폴링 도중에도 사용자의 초안을 보존한다."""
         self.dirty = self.editor.toPlainText() != self.applied_text
@@ -156,6 +220,9 @@ class PrivacyWidget(QWidget):
 
     def _changing(self) -> None:
         """서버 응답 전에는 일시정지나 차단이 성공했다고 표시하지 않는다."""
+        # 차단 설정 쓰기 중 도착할 옛 검색 응답과 이미 표시한 답변을 함께 폐기한다.
+        if self.client.operation in {"blocked", "urls"}:
+            self.search_rules_changed.emit()
         self.state = None
         self.summary.setText("기록 상태 확인 중 · 설정 적용 요청 중")
         self.notice.setText("설정 적용 요청 중 — 서버 확인을 기다리고 있습니다.")
@@ -163,16 +230,35 @@ class PrivacyWidget(QWidget):
 
     def _show_state(self, state: PrivacyState, operation: str) -> None:
         """확인된 설정·판정만 표시하고 별도 필드 변경 중의 입력 초안은 보존한다."""
+        # 다른 클라이언트의 차단 변경도 폴링으로 확인하면 이전 근거를 비운다.
+        rules = (state.settings.blocked_processes, state.settings.blocked_urls)
+        if self.last_search_rules is not None and self.last_search_rules != rules:
+            self.search_rules_changed.emit()
+            self.record_rules_changed.emit()
+        self.last_search_rules = rules
         self.state = state
-        self.urls.show_rules(state.settings.blocked_urls, operation)
+        added_url = self.pending_url if operation == "urls" else None
+        self.urls.show_rules(state.settings.blocked_urls, operation, added_url)
+        if added_url:
+            self.pending_url = None
+            self.block_feedback.emit("URL 차단을 적용했습니다.")
         self.applied_text = "\n".join(state.settings.blocked_processes)
-        if not self.dirty or operation == "blocked":
+        added = self.pending_program if operation == "blocked" else None
+        if added:
+            self.pending_program = None
+            self.block_feedback.emit(f"프로그램 차단 적용 · {added}")
+        if added and self.dirty:
+            draft = self.editor.toPlainText()
+            if added not in {line.strip().lower() for line in draft.splitlines()}:
+                self._set_editor(draft.rstrip() + "\n" + added if draft.strip() else added)
+        elif not self.dirty or operation == "blocked":
             self._set_editor(self.applied_text)
         self.dirty = self.editor.toPlainText() != self.applied_text
         messages = {
             "allowed": "기록 가능", "paused": "기록 일시정지됨",
+            "self_excluded": "기록 제외 · 강써치 사용 중",
             "blocked_program": "기록 차단 · 차단 프로그램",
-            "blocked_url": "기록 차단 · 차단 URL",
+            "blocked_url": "기록 보류 · 차단 URL 또는 미확인 주소",
             "sensitive_content": "기록 차단 · 민감 문자열",
             "no_active_window": "기록 대기 · 활성 창 없음",
             "unsupported": "기록 불가 · 미지원 환경", "error": "기록 불가 · 보호 검사 오류",
@@ -180,14 +266,19 @@ class PrivacyWidget(QWidget):
         self.summary.setText(messages[state.recording.reason] + " · 마지막 확인 결과")
         self.toggle.setText("기록 재개" if state.settings.paused else "기록 일시정지")
         self.checked_at.setText("마지막 상태 확인: "
-                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"))
-        self.notice.setText("서버 설정을 확인했습니다." if operation == "read"
+                               + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm"))
+        self.notice.setText("서버 설정을 확인했습니다." if operation in {"read", "url-add-read"}
                             else "설정 적용을 확인했습니다.")
         self._update_controls()
+        if operation == "url-add-read":
+            self._append_url(state.settings.blocked_urls)
 
     def _show_error(self, message: str) -> None:
         """통신 실패를 보호 성공으로 오인하지 않도록 기존 판정을 즉시 무효화한다."""
         self.state = None
+        if self.pending_program or self.pending_url:
+            self.pending_program = self.pending_url = None
+            self.block_feedback.emit(message)
         self.summary.setText("기록 상태 미확인 · 개인정보 보호 탭에서 확인")
         self.notice.setText(message)
         self._update_controls()
@@ -209,6 +300,8 @@ class PrivacyWidget(QWidget):
         clipboard_status = ("미확인" if self.state is None else "기능 미지원")
         if enabled is not None:
             clipboard_status = "켜짐" if enabled else "꺼짐"
+            if enabled and self.state.settings.blocked_urls:
+                clipboard_status += " (Chrome·Edge 제외)"
         self.clipboard_status.setText("클립보드 기록 · " + clipboard_status)
         if self.state is None:
             self.toggle.setText("기록 일시정지")

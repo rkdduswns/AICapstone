@@ -8,8 +8,32 @@ from client.document_values import read_document
 from client.json_request import JsonRequest
 from client.time_values import parse_timestamp
 from client.url_values import read_browser
+from shared.browser_values import normalize_http_url
 from shared.protocol import API_VERSION, DEFAULT_PORT, SERVICE_NAME
-from shared.records import RECENT_RECORDS_LIMIT, RECENT_RECORDS_PATH, ContextRecord
+from shared.records import (
+    RECENT_RECORDS_LIMIT,
+    RECENT_RECORDS_PATH,
+    ContextRecord,
+    PrimaryMaterial,
+    valid_primary_path,
+)
+
+
+def read_primary_material(raw: object) -> PrimaryMaterial | None:
+    """순번을 준 서버의 파일 경로·HTTP(S) 주소만 받는다. 구형 응답은 순번 미제공이다."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("value"), str):
+        raise ValueError("Invalid primary material")
+    kind, value = raw.get("kind"), raw["value"]
+    if kind == "web":
+        normalize_http_url(value)
+    elif kind == "file":
+        if not valid_primary_path(value):
+            raise ValueError("Invalid primary file path")
+    else:
+        raise ValueError("Unknown primary material kind")
+    return PrimaryMaterial(kind, value)
 
 
 def read_recent_records(payload: bytes) -> list[ContextRecord]:
@@ -53,10 +77,13 @@ def read_context_records(rows: object, limit: int = RECENT_RECORDS_LIMIT) -> lis
         for field, minimum in (("active_duration_ms", 0), ("foreground_count", 1)):
             if type(row.get(field)) is not int or row[field] < minimum:
                 raise ValueError("Invalid record count or duration")
+        if row.get("original_file_path") is not None and not isinstance(row["original_file_path"], str):
+            raise ValueError("Invalid original path")
         records.append(ContextRecord(**{field: row[field] for field in (
             "id", "application", "process_name", "window_title", "started_at",
             "last_active_at", "active_duration_ms", "foreground_count",
-        )}, browser=read_browser(row.get("browser")), document=read_document(row.get("document"))))
+        )}, original_file_path=row.get("original_file_path"), browser=read_browser(row.get("browser")),
+            document=read_document(row.get("document")), primary_material=read_primary_material(row.get("primary_material"))))
     return records
 
 

@@ -2,6 +2,7 @@
 """Tests for the local Ollama answer generator."""
 
 import json
+from dataclasses import replace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
@@ -35,7 +36,7 @@ def make_ollama_response(
     generated = {
         "answer": answer,
         "evidence_ids": (
-            ["chunk-1"] if evidence_ids is None else evidence_ids
+            ["1"] if evidence_ids is None else evidence_ids
         ),
     }
 
@@ -58,6 +59,36 @@ def make_mock_response(content: bytes) -> Mock:
     response.__enter__ = Mock(return_value=response)
     response.__exit__ = Mock(return_value=False)
     return response
+
+
+@pytest.mark.parametrize(("configured", "installed", "expected"), [
+    ("qwen2.5:3b", ["qwen2.5:3b"], "ready"),
+    ("qwen2.5", ["qwen2.5:latest"], "ready"),
+    ("qwen2.5:latest", ["qwen2.5"], "ready"),
+    ("qwen2.5:3b", ["qwen2.5:7b"], "missing"),
+    ("qwen2.5:3b", [], "missing"),
+])
+def test_model_check_only_reads_configured_local_tags(configured, installed, expected):
+    """사용자의 질문과 DB 내용을 보내지 않고 현재 서버의 정확한 모델 태그만 확인한다."""
+    generator = OllamaAnswerGenerator(base_url="http://127.0.0.1:17771", model=configured)
+    tags = {"models": [{"name": item} for item in installed]}
+    with patch("backend.ollama_answer_generator.urlopen",
+               return_value=make_mock_response(json.dumps(tags).encode())) as opened:
+        status = generator.check_status()
+    assert (status.status, status.model) == (expected, configured)
+    request = opened.call_args.args[0]
+    assert (request.full_url, request.method, request.data) == ("http://127.0.0.1:17771/api/tags", "GET", None)
+    assert opened.call_args.kwargs["timeout"] <= 2
+    opened.assert_called_once()
+
+
+def test_model_check_distinguishes_unreachable_and_unknown_responses():
+    """연결할 수 없는 서버와 설치 목록 형식을 확인할 수 없는 서버를 구분한다."""
+    generator = OllamaAnswerGenerator()
+    with patch("backend.ollama_answer_generator.urlopen", side_effect=URLError("connection refused")):
+        assert generator.check_status().status == "unreachable"
+    with patch("backend.ollama_answer_generator.urlopen", return_value=make_mock_response(b"{}")):
+        assert generator.check_status().status == "unknown"
 
 
 def test_default_configuration() -> None:
@@ -158,8 +189,9 @@ def test_generate_sends_local_request_and_parses_answer() -> None:
 
     assert payload["model"] == "qwen2.5:3b"
     assert payload["stream"] is False
-    assert payload["format"] == "json"
-    assert payload["options"]["temperature"] == 0.1
+    assert payload["format"]["required"] == ["answer", "evidence_ids"]
+    assert payload["format"]["properties"]["evidence_ids"]["items"]["enum"] == ["1"]
+    assert payload["options"]["temperature"] == 0
 
     assert len(payload["messages"]) == 2
     assert payload["messages"][0]["role"] == "system"
@@ -170,7 +202,41 @@ def test_generate_sends_local_request_and_parses_answer() -> None:
     )
 
     assert user_payload["question"] == "ContextTrace는 무엇인가?"
-    assert user_payload["evidence"][0]["id"] == "chunk-1"
+    assert user_payload["evidence"][0]["id"] == "1"
+    assert set(user_payload["evidence"][0]) == {"id", "title", "text"}
+
+
+def test_ordinal_references_keep_actual_ids_in_display_order():
+    """모델은 검색 순위를 인용하고, Client는 응답에서의 순번을 사용한다."""
+    rows = [replace(make_evidence()[0], id=f"item-{i}") for i in range(1, 5)]
+    response = make_mock_response(make_ollama_response("장소.[4] 시각.[2] 요약.[2,4]", ["4", "2"]))
+    with patch("backend.ollama_answer_generator.urlopen", return_value=response):
+        result = OllamaAnswerGenerator().generate("장소와 시각은?", rows)
+    assert result.evidence_ids == ["item-2", "item-4"]
+    assert result.text == "장소.[2] 시각.[1] 요약.[1, 2]"
+
+
+@pytest.mark.parametrize("answer", [
+    "검색된 근거만으로는 질문에 답하기 어렵습니다.",
+    "제공된 근거만으로는 성명을 알 수 없습니다.[1]",
+    "근거 부족",
+    "{[1]",
+])
+def test_model_abstention_with_citations_is_not_success(answer):
+    """모델의 명시적 답변 보류와 문서 인용 유무를 구분한다."""
+    response = make_mock_response(make_ollama_response(answer, ["1"]))
+    with patch("backend.ollama_answer_generator.urlopen", return_value=response):
+        result = OllamaAnswerGenerator().generate("담당자의 이름은?", make_evidence())
+    assert result.evidence_ids == []
+
+
+@pytest.mark.parametrize(("text", "ids"), [("장소.[2]", ["1"]), ("시각.", ["3"])])
+def test_ordinal_references_outside_given_evidence_are_rejected(text, ids):
+    """존재하지 않는 인용은 화면의 다른 근거와 연결하지 않는다."""
+    response = make_mock_response(make_ollama_response(text, ids))
+    with patch("backend.ollama_answer_generator.urlopen", return_value=response):
+        with pytest.raises(RuntimeError, match="unknown"):
+            OllamaAnswerGenerator().generate("장소와 시각은?", make_evidence())
 
 
 def test_http_error_is_converted_to_runtime_error() -> None:
@@ -345,6 +411,9 @@ def test_missing_evidence_references_are_rejected() -> None:
         "http://127.0.0.1:11434/api",
         "https://127.0.0.1:11434",
         "http://[::1",
+        "http://localhost:0",
+        "http://localhost:65536",
+        "http://localhost:11434?model=other",
     ],
 )
 def test_rejects_non_loopback_or_invalid_urls(base_url):
@@ -353,3 +422,12 @@ def test_rejects_non_loopback_or_invalid_urls(base_url):
         match="local loopback address",
     ):
         OllamaAnswerGenerator(base_url=base_url)
+
+
+@pytest.mark.parametrize("base_url,expected", [
+    ("http://LOCALHOST:21434/", "http://localhost:21434"),
+    ("http://127.0.0.2:12345", "http://127.0.0.2:12345"),
+    ("http://[::1]:21434/", "http://[::1]:21434"),
+])
+def test_normalizes_configured_local_endpoint_for_setup(base_url, expected):
+    assert OllamaAnswerGenerator(base_url=base_url).base_url == expected

@@ -2,45 +2,20 @@
 """Tests for evidence-grounded RAG orchestration."""
 
 from types import SimpleNamespace
-from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
-from backend.rag_service import RAGService
+from backend.privacy import PrivacyPolicy
+from backend.rag_service import AnswerGenerationError, RAGService
 from shared.rag import RAGAnswer, RAGEvidence, RAGRequest
+from shared.search_data import DocumentChunk, SourceMetadata
 
 
-class FakePrivacyPolicy:
+class FakePrivacyPolicy(PrivacyPolicy):
     """Minimal privacy policy for RAG service tests."""
 
     def contains_sensitive_data(self, text: str) -> bool:
         return "test@example.com" in text
-
-    def is_blocked(
-        self,
-        application: str,
-        process_name: str,
-    ) -> bool:
-        return application == "BlockedApp"
-
-    def sanitize_title(self, title: str) -> str:
-        return title
-
-    def sanitize_browser_url(self, url: str) -> str:
-        parsed = urlsplit(url)
-
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("unsupported URL")
-
-        return urlunsplit(
-            (
-                parsed.scheme,
-                parsed.netloc,
-                parsed.path,
-                "",
-                "",
-            )
-        )
 
 
 class FakeEmbeddingService:
@@ -68,6 +43,10 @@ class FakeActivityStore:
         self.chunk_texts = chunk_texts
         self.search_calls = []
 
+    def has_indexed_body(self, model_name: str) -> bool:
+        """대역에 저장한 본문으로 색인 유무를 구분한다."""
+        return bool(self.chunk_texts)
+
     def search_semantic_chunks(
         self,
         query_vector: list[float],
@@ -81,11 +60,14 @@ class FakeActivityStore:
         )
         return self.hits, False
 
-    def get_search_chunk_text(
-        self,
-        chunk_id: str,
-    ) -> str | None:
-        return self.chunk_texts.get(chunk_id)
+    def get_answer_passages(self, chunk_ids: list[str]):
+        """실제 DB처럼 한 번의 조회에 현재 본문과 출처를 함께 반환한다."""
+        return {
+            hit["chunk_id"]: DocumentChunk(hit["chunk_id"], hit["context_id"], hit["chunk_index"],
+                                           self.chunk_texts[hit["chunk_id"]], hit["source"])
+            for hit in self.hits
+            if hit["chunk_id"] in chunk_ids and hit["chunk_id"] in self.chunk_texts
+        }
 
 
 class FakeAnswerGenerator:
@@ -158,6 +140,10 @@ def make_hit(
 
     return {
         "chunk_id": chunk_id,
+        "context_id": str(source_id),
+        "source": SourceMetadata(source_kind, application, process_name, page_title,
+                                 record.last_active_at, record.last_active_at, record.last_active_at,
+                                 content_truncated, browser, document),
         "chunk_index": chunk_index,
         "similarity": similarity,
         "record": record,
@@ -179,7 +165,7 @@ def make_service(
         store=store,
         embedding_service=FakeEmbeddingService(),
         answer_generator=answer_generator,
-        privacy_policy=FakePrivacyPolicy(),
+        privacy_policy=FakePrivacyPolicy(blocked_applications={"BlockedApp"}),
     )
 
     return service, store, answer_generator
@@ -360,6 +346,24 @@ def test_blocked_application_evidence_is_excluded() -> None:
     assert generator.calls == []
 
 
+@pytest.mark.parametrize("suffix", ["", "?utm_source=old"])
+def test_url_blocked_during_generation_discards_answer(monkeypatch, suffix):
+    """생성 도중 차단된 웹 근거를 모델이 인용하지 않아도 답변 전체를 폐기한다."""
+    sensitive = "https://example.com/draft"
+    hits = [make_hit("chunk-1", url=sensitive + suffix), make_hit("chunk-2")]
+    service, _, generator = make_service(hits, {"chunk-1": "이후 차단될 내용", "chunk-2": "공개 자료"})
+
+    def generate(query, evidence):
+        assert len(evidence) == 2
+        monkeypatch.setattr(service.privacy_policy, "is_blocked_url", lambda url: url == sensitive)
+        return RAGAnswer(text="두 자료를 토대로 생성한 본문", evidence_ids=["chunk-2"])
+
+    monkeypatch.setattr(generator, "generate", generate)
+    result = service.answer(RAGRequest(query="두 자료의 내용은?"))
+    assert result.insufficient_evidence and result.evidence == []
+    assert "두 자료를 토대로" not in result.answer
+
+
 def test_unknown_evidence_reference_is_rejected() -> None:
     """The generator cannot cite a source outside retrieved evidence."""
 
@@ -385,7 +389,7 @@ def test_unknown_evidence_reference_is_rejected() -> None:
     )
 
     with pytest.raises(
-        ValueError,
+        AnswerGenerationError,
         match="unknown evidence reference",
     ):
         service.answer(
@@ -406,7 +410,7 @@ def test_generated_answer_url_is_rejected() -> None:
         generator,
     )
 
-    with pytest.raises(ValueError, match="must not contain URLs"):
+    with pytest.raises(AnswerGenerationError, match="must not contain URLs"):
         service.answer(
             RAGRequest(query="관련 내용을 알려 줘.")
         )
@@ -490,3 +494,4 @@ def test_low_similarity_evidence_is_excluded() -> None:
     assert result.insufficient_evidence is True
     assert result.evidence == []
     assert generator.calls == []
+    assert "이 질문에 맞는 근거" in result.answer

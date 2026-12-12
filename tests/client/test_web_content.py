@@ -33,6 +33,15 @@ CONTENT = WebContent(PAGE, "2026-10-10T10:05:00+09:00", TEXT, False)
 GOOD = asdict(RecordWebContentResponse(RecordWebContent("one", CONTENT)))
 
 
+@pytest.mark.parametrize("echo", [None, "12", True, 11])
+def test_explicit_source_requires_exact_echo(echo):
+    """구형 서버 또는 다른 캡처에서 온 본문은 같은 작업·주소라도 표시하지 않는다."""
+    body = deepcopy(GOOD)
+    body["data"]["source_id"] = echo
+    with pytest.raises(ValueError, match="source ID"):
+        read_record_web_content(json.dumps(body).encode(), "one", PAGE, 12)
+
+
 @pytest.fixture(scope="module")
 def app():
     """Qt 이벤트 루프를 공유하고 테스트 창을 닫아도 다음 테스트를 실행할 수 있게 한다."""
@@ -125,7 +134,7 @@ def window(app, server):
 
 
 def open_records(app, window):
-    """목록만 먼저 조회하여 웹 본문이 탭 진입 전에 요청되지 않는지도 검사한다."""
+    """최근 기록을 열어 선택 작업의 저장 본문 조회를 시작한다."""
     window.check()
     wait_for(app, lambda: window.button.isEnabled())
     window.tabs.setCurrentWidget(window.recent)
@@ -201,12 +210,11 @@ def test_empty_snapshot_and_preserved_text_with_limit():
 
 @pytest.mark.parametrize("partial_text", ["가상으로 잘린 본문", "한" * 50000],
                          ids=["short-partial", "display-limit"])
-def test_lazy_plain_text_refresh_truncated_and_empty(app, window, server, partial_text):
+def test_selected_plain_text_refresh_truncated_and_empty(app, window, server, partial_text):
     """길이와 무관하게 서버의 잘림 표시를 따르고 전체·일부·빈 본문을 구분한다."""
     web = open_records(app, window)
-    assert server[1]["requests"] == []
-    window.recent.detail_tabs.setCurrentWidget(web)
     wait_for(app, lambda: web.loaded)
+    window.recent.detail_tabs.setCurrentWidget(web)
     assert web.text.toPlainText() == TEXT and web.text.isReadOnly()
     assert "일부만 표시" not in web.status.text()
     assert PAGE.url in web.source.toPlainText() and PAGE.page_title in web.source.toPlainText()
@@ -217,14 +225,18 @@ def test_lazy_plain_text_refresh_truncated_and_empty(app, window, server, partia
     assert len(server[1]["requests"]) == 1
     server[1]["contents"]["one"] = replace(CONTENT, text=partial_text, truncated=True)
     web.button.click()
-    assert not web.source.toPlainText() and not web.text.toPlainText()
+    assert PAGE.url in web.source.toPlainText() and not web.text.toPlainText()
     wait_for(app, lambda: web.loaded)
     assert "일부만 표시" in web.status.text() and web.text.toPlainText() == partial_text
     server[1]["contents"]["one"] = None
     web.button.click()
     wait_for(app, lambda: web.loaded)
-    assert "없습니다" in web.status.text() and not web.source.toPlainText()
+    assert "없습니다" in web.status.text() and PAGE.url in web.source.toPlainText()
     assert not web.text.toPlainText()
+    server[1]["contents"]["one"] = CONTENT
+    window.recent.detail_tabs.setCurrentIndex(0)
+    window.recent.detail_tabs.setCurrentWidget(web)
+    wait_for(app, lambda: web.text.toPlainText() == TEXT)
 
 
 @pytest.mark.parametrize("identifier", ["plain", "internal"])
@@ -241,8 +253,8 @@ def test_non_web_selection_clears_and_does_not_request(app, window, server, iden
 
 def test_selection_cancels_late_response_and_encodes_id(app, window, server):
     """늦은 A 응답이 B의 출처/본문을 덮지 않으며 특수문자 ID를 쿼리 하나로 전송한다."""
-    web = open_records(app, window)
     server[1]["delay"]["one"] = 0.2
+    web = open_records(app, window)
     window.recent.detail_tabs.setCurrentWidget(web)
     wait_for(app, lambda: len(server[1]["requests"]) == 1)
     select_record(window, SPECIAL_ID)
@@ -266,7 +278,7 @@ def test_same_record_url_change_recovers_after_list_refresh(app, window, server)
     web.button.click()
     wait_for(app, lambda: web.button.isEnabled())
     assert "출처가 변경" in web.status.text() and not web.loaded
-    assert not web.text.toPlainText() and not web.source.toPlainText()
+    assert not web.text.toPlainText() and PAGE.url in web.source.toPlainText()
     server[1]["pages"]["one"] = moved_page
     window.recent.refresh()
     wait_for(app, lambda: web.loaded)
@@ -288,7 +300,7 @@ def test_error_clears_content_and_manual_recovery(app, window, server, status, b
     web.button.click()
     wait_for(app, lambda: web.button.isEnabled())
     assert message in web.status.text() and not web.loaded
-    assert not web.text.toPlainText() and not web.source.toPlainText()
+    assert not web.text.toPlainText() and PAGE.url in web.source.toPlainText()
     server[1].update(status=200, override=None)
     web.button.click()
     wait_for(app, lambda: web.loaded)
@@ -297,9 +309,9 @@ def test_error_clears_content_and_manual_recovery(app, window, server, status, b
 
 def test_timeout_single_flight_reconnect_and_close(app, window, server):
     """중복 요청·시간 초과·재연결·종료에서 요청과 텍스트의 수명을 함께 관리한다."""
-    web = open_records(app, window)
     server[1]["delay"]["one"] = 0.2
-    web.client.timer.setInterval(60)
+    window.recent.web_content.client.timer.setInterval(60)
+    web = open_records(app, window)
     window.recent.detail_tabs.setCurrentWidget(web)
     reply = web.client.reply
     web.refresh()

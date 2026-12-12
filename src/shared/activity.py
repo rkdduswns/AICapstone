@@ -7,11 +7,14 @@ from shared.protocol import API_VERSION, SERVICE_NAME
 
 ACTIVITY_PATH = "/activity/current"
 ACTIVITY_HISTORY_PATH = "/activity/history"
+BROWSER_CONNECTION_PATH = "/browser/connection"
+BROWSER_VISIT_PATH = "/browser/visit"
 BROWSER_SOURCE_PATH = "/browser/source"
 BROWSER_CONTENT_PATH = "/browser/content"
 
 CollectionStatus = Literal[
     "collecting",
+    "self_excluded",
     "no_active_window",
     "unsupported",
     "error",
@@ -28,6 +31,7 @@ class ActiveWindow:
     process_name: str
     process_id: int
     window_title: str
+    original_file_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,7 +51,7 @@ class CurrentActivity:
     service: str = SERVICE_NAME
     api_version: int = API_VERSION
     timing: ActivityTiming | None = None
-    # 수집 중에도 유지되는 실제 저장 ID. 구형 응답과 비수집 상태에서는 None이다.
+    # 같은 작업을 2초 이상 확인해 저장한 뒤에만 ID를 제공한다. 대기 중이거나 구형 응답이면 None이다.
     record_id: str | None = None
 
 
@@ -72,6 +76,7 @@ class ActivityRecord:
     started_at: str
     ended_at: str
     active_duration_ms: int
+    original_file_path: str | None = None
 
 
 @dataclass(frozen=True)

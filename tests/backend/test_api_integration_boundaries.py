@@ -99,9 +99,12 @@ def test_browser_capture_preserves_truncation_in_history_and_search(tmp_path):
     detector = SimpleNamespace(get_active_window_handle=lambda: 1, get_process_id=lambda _h: 1,
                                get_process_name=lambda _pid: "chrome.exe", normalize_app_name=lambda n: n,
                                get_window_title=lambda _h: "가상 창")
-    tracker = ActivityTracker(store=store, detector=detector)
+    tick = 0
+    tracker = ActivityTracker(store=store, detector=detector, clock=lambda: tick)
     client = TestClient(create_app(activity_store=store, activity_tracker=tracker,
                                    collection_interval=None, browser_token="boundary-token"))
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    tick = 2
     rid = client.get("/activity/current").json()["data"]["record_id"]
     result = client.post("/browser/source", headers=AUTH, json={
         "browser": "chrome", "page_title": "가상", "url": "https://example.test/", "context_id": rid,
@@ -207,3 +210,25 @@ def test_failed_browser_reindex_restores_previous_body(tmp_path):
     assert response.status_code == 503
     assert store.get_browser_content_record(sid) == before
     assert store.browser_content_truncated(sid) is False
+
+
+def test_document_auto_link_requires_one_exact_viewer_path(tmp_path):
+    """파일명만 같거나 두 작업이 같은 경로를 표시하면 자동 연결하지 않는다."""
+    path = r"C:\자료\회의록.docx"
+    store = ActivityStore(tmp_path / "test.db")
+    client = TestClient(create_app(activity_store=store, collection_interval=None))
+    def save(title):
+        return store.save_record(ActiveWindow("Word", "WINWORD.EXE", 5, title), TIME, TIME, 0)
+    def upload():
+        reply = client.post("/documents", headers={"X-ContextTrace-Client": "desktop"},
+                            data={"original_file_path": path, "auto_link": "true"},
+                            files={"file": ("회의록.docx", docx_bytes())})
+        assert reply.is_success, reply.text
+        return reply.json()["data"]
+    save("회의록.docx - Word")
+    assert upload()["context_id"] is None
+    target = save(path + " - Word")
+    linked = upload()
+    assert linked["context_id"] == target and linked["search_source_id"]
+    save(path)
+    assert upload()["context_id"] is None

@@ -1,6 +1,6 @@
 # Phase 5 개인정보 설정 API 계약
 
-후속 확장: [클립보드 설정](clipboard-api.md), [Phase 7 URL 차단 설정·사유](browser-api.md).
+후속 확장: [클립보드 설정](clipboard-api.md), [Phase 7 URL 차단 설정](browser-api.md).
 아래는 Phase 5 기본 계약이며 후속 선택 필드/사유는 해당 확장 계약을 함께 따른다.
 
 상태: 실제 Backend 정책·수집기·SQLite 연결에 이어 PR #18의 세 설정 저장·복원을 현재 통합본에 포함했다. 자동 검증 범위와 남은 실환경 검증은
@@ -17,6 +17,7 @@ Client는 설정을 요청하고 Backend의 판정을 표시한다. 프로세스
 | `GET /privacy` | 없음 | 같은 시점의 적용 설정과 현재 기록 가능 여부 |
 | `PUT /privacy/paused` | `{"paused": true}` 또는 `false` | 일시정지 목표값만 적용. 토글 명령이 아님 |
 | `PUT /privacy/blocked-processes` | `{"blocked_processes": ["chrome.exe"]}` | 차단 목록 전체 교체. 빈 배열은 전체 해제 |
+| `PUT /privacy/blocked-urls` | `{"blocked_urls": [{"kind": "domain", "value": "example.com"}]}` | URL 규칙 전체 교체. 빈 배열은 전체 해제 |
 
 쓰기 요청은 `Content-Type: application/json`, `X-ContextTrace-Client: desktop` 헤더를 보낸다.
 Backend는 정확한 필드/타입을 검사하고 다른 설정을 유지한다. 입력 오류에는 HTTP 422와 기존 오류 envelope를 사용한다.
@@ -25,12 +26,12 @@ Backend는 정확한 필드/타입을 검사하고 다른 설정을 유지한다
 
 ## 설정 저장과 복원
 
-`paused`, `blocked_processes`, `clipboard_enabled`만 작업 기록과 같은 SQLite DB의
-`privacy_settings` 한 행에 저장한다. URL 차단 설정은 여전히 미지원이며 `blocked_urls: null`을 반환한다.
+`paused`, `blocked_processes`, `clipboard_enabled`, `blocked_urls`를 작업 기록과 같은 SQLite DB의
+`privacy_settings` 한 행에 저장한다. 구형 저장 행에 `blocked_urls`가 없으면 빈 목록으로 복원한다.
 `--db-path`를 지정하면 해당 DB의 설정을 사용한다. 별도 정책을 주입하지 않는 일반 실행에서 설정 행이 없는 신규·기존 DB는
-수집 허용·빈 차단 목록·클립보드 꺼짐으로 시작한다.
+수집 허용·빈 차단 목록·클립보드 꺼짐·빈 URL 차단 목록으로 시작한다.
 
-저장된 설정이 있으면 이 세 필드에는 저장값이 우선한다. 명시적으로 주입한 `PrivacyPolicy`는
+저장된 설정이 있으면 네 필드에는 저장값이 우선한다. 명시적으로 주입한 `PrivacyPolicy`는
 설정 행이 없는 DB의 초기값과 저장 대상이 아닌 정책에 사용하며, 저장된 일시정지를 덮어쓰지 않는다.
 모듈 import나 `create_app()` 호출만으로 기본 저장소를 열지 않는다. 서버 시작 시에는 수집 루프를
 예약하기 전에 복원하고, lifespan 없이 처리되는 요청도 endpoint의 감지·수신 처리·저장 로직 전에 복원한다.
@@ -59,7 +60,7 @@ Client는 이 경우에도 PUT을 자동 재전송하지 않고 GET으로 상태
   "data": {
     "service": "contexttrace-backend",
     "api_version": 1,
-    "settings": {"paused": false, "blocked_processes": ["chrome.exe"]},
+    "settings": {"paused": false, "blocked_processes": ["chrome.exe"], "clipboard_enabled": false, "blocked_urls": []},
     "recording": {"allowed": false, "reason": "blocked_program"}
   },
   "error": null
@@ -73,7 +74,7 @@ Client는 이 경우에도 PUT을 자동 재전송하지 않고 GET으로 상태
   공백뿐인 이름, 빈 stem, 제어 문자, `< > : " / \ | ? *`는 허용하지 않는다.
 - Client 입력에서 앞뒤 공백과 빈 줄은 제거하고 소문자로 바꾼 뒤 중복 제거·문자열 오름차순 정렬한다.
   Backend도 같은 정규형으로 저장/응답한다. 응답의 중복·대문자·잘못된 순서/형식은 계약 오류로 거부한다.
-- 이름 비교는 실행 파일 basename을 소문자로 정규화한 정확한 일치다. 경로·정규식·와일드카드·URL 차단은 이번 입력 범위에 없다.
+- 이름 비교는 실행 파일 basename을 소문자로 정규화한 정확한 일치다. URL 차단은 [브라우저 API 계약](browser-api.md)의 도메인·전체 URL·접두 규칙을 따른다.
 - 정상 envelope, 모든 설정/판정 필드는 필수다. 알 수 없는 추가 필드는 무시한다.
 - 응답에는 실제 민감 문자열, 창 제목, 필터 일치 원문을 넣지 않는다.
 
@@ -82,7 +83,9 @@ Client는 이 경우에도 PUT을 자동 재전송하지 않고 GET으로 상태
 | `allowed` | true | 기록 가능 |
 | `paused` | false | 기록 일시정지됨 |
 | `blocked_program` | false | 기록 차단 · 차단 프로그램 |
+| `blocked_url` | false | 기록 보류 · 차단 URL 또는 미확인 주소 |
 | `sensitive_content` | false | 기록 차단 · 민감 문자열 |
+| `self_excluded` | false | 강써치 자체 창 제외. 사용자 차단 목록과 무관하다. |
 | `no_active_window` | false | 기록 대기 · 활성 창 없음 |
 | `unsupported` | false | 기록 불가 · 미지원 환경 |
 | `error` | false | 기록 불가 · 보호 검사 오류 |
@@ -91,6 +94,19 @@ Client는 이 경우에도 PUT을 자동 재전송하지 않고 GET으로 상태
 `allowed`는 `reason: allowed`일 때만 true다. `blocked_program`이면 비어 있지 않은 차단 목록이 필요하다.
 그 밖의 사유 선택과 민감 패턴은 Backend에서 판정한다. Client가 현재 창을 차단 목록과 비교하여 저장 여부를 단정하지 않는다.
 `/activity/current`의 `collecting`은 감지 성공이지 저장 허용이 아니다. 기존 활동 응답을 보호 성공으로 해석하지 않는다.
+
+### URL 규칙을 사용할 때의 기록 범위
+
+도메인·전체 주소·접두 규칙을 하나라도 적용하면 Chrome과 Edge의 창 제목만으로는 작업을 만들지 않는다.
+확장 0.4.2 이상이 전경 탭의 주소를 보내고 서버가 허용 여부와 2초 체류를 확인한 뒤에만
+확장에서 받은 제목을 정제해 기록한다. 확인 전이나 차단된 탭에서는 `blocked_url`로 표시한다.
+확장이 꺼져 있거나 해당 사이트의 연결 권한이 없으면 그 탭의 자동 기록은 보류된다.
+설치된 확장은 업데이트 후 다시 로드하고 [브라우저 연결](browser-api.md)을 확인한다.
+
+Windows의 클립보드 소유 프로세스로는 복사한 탭을 구분할 수 없다. 따라서 규칙이 있는 동안 두 브라우저에서
+복사한 내용은 허용된 탭에서도 읽지 않는다. 다른 프로그램은 기존 클립보드 설정을 따른다.
+URL 규칙 변경 시 이전 작업과 대기 중인 복사를 종료한다. 마지막 규칙을 지우면 새 작업부터 일반 수집을 재개한다.
+규칙 적용 전에 저장한 기록은 자동 삭제되지 않는다.
 
 ## Client 동작과 실패 처리
 
@@ -112,16 +128,15 @@ Client는 이 경우에도 PUT을 자동 재전송하지 않고 GET으로 상태
 
 ## Backend 보호 계약과 잔여 검증
 
-아래는 구현과 실제 환경 검증을 함께 요구하는 계약이다. 현재 연결된 일시정지·프로그램 차단·민감 본문 저장 거부와
-통합한 설정 재시작 복원과 미구현 URL 차단을 구분하며, 자동 테스트 통과만으로 전체 Phase를 완료 처리하지 않는다.
+아래 항목은 서버의 수집·저장·조회 동작을 확인하는 기준이다.
 
-- 일시정지와 프로그램 차단, 기본 민감 패턴을 **저장 전**에 검사한다. 판정 실패도 저장 불가로 처리한다.
+- 일시정지와 프로그램·URL 차단, 기본 민감 패턴을 **저장 전**에 검사한다. URL 규칙은 브라우저 출처/본문 수신과 검색·RAG에서 재검사한다. 판정 실패도 저장 불가로 처리한다.
 - 설정 변경을 수집/저장 작업과 동기화한다. PUT 200은 적용 완료 이후 반환하며, 이미 대기 중인 데이터에도 새 보호 정책을 적용한다.
 - 응답의 설정과 판정은 일관된 스냅샷이어야 한다. 현재 저장·재시작 정책은 위의 설정 저장과 복원 규칙을 따른다.
 - 일시정지 중 저장 안 됨, 차단 프로그램/민감 문자열 저장 안 됨, 재개 후 허용된 데이터만 저장됨, 기존 기록 불변을 실제 저장소로 검증한다.
 - 설정 API와 작업 데이터 API의 접근 제어를 구현한다. loopback과 고정 헤더만으로 로컬 프로세스를 인증할 수는 없다.
   웹 Origin 요청·CORS를 무제한 허용하지 않고, JSON/전용 헤더 검증을 유지한다. 인증 방식과 연동 검증은 Backend 통합 범위다.
-- 기본 민감 패턴의 대상·오탐 정책과 차단 사유 우선순위는 Backend에서 확정한다. URL/사용자 패턴 편집 UI는 이후 해당 Phase에서 다룬다.
+- 기본 민감 패턴의 대상·오탐 정책과 차단 사유 우선순위는 Backend에서 확정한다. URL 차단 규칙 편집 UI는 개인정보 보호 탭의 URL 차단 하위 탭을 사용한다.
 
 가상 서버의 상태 전환은 실제 보호 계층을 대체하지 않는다. 현재 Backend·SQLite 자동 검증과
 실제 Windows 수집·화면의 수동 검증을 구분하며, Phase 5 전체 완료 여부는 Phase 문서의 잔여 조건을 따른다.

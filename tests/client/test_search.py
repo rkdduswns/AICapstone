@@ -225,7 +225,7 @@ def test_local_date_range_respects_dst_in_isolated_process():
     (("data", "records"), [asdict(RECORDS[0])] * 2),
     (("data", "records"), [asdict(item) for item in reversed(RECORDS)]),
     (("data", "records", 0, "window_title"), None),
-    (("data", "records", 0, "document"), asdict(LocalDocument(r"C:\fake.pdf", "pdf"))),
+    (("data", "records", 0, "document"), {"file_path": r"C:\fake.pdf", "file_type": "zip"}),
 ])
 def test_invalid_search_response(path, value):
     """확인되지 않은 조건·중복/잘못된 기록·정렬·출처 오류를 정상 결과로 표시하지 않는다."""
@@ -245,6 +245,28 @@ def test_required_result_fields(field):
     del body["data"][field]
     with pytest.raises(ValueError):
         read_search_results(json.dumps(body).encode(), SearchRequest())
+
+
+def test_search_displays_all_returned_sources_and_source_only_time(window):
+    """한 작업의 원본·문서·URL과 독립 웹 출처 행의 수집 시각을 구분한다."""
+    body = deepcopy(GOOD)
+    record = body["data"]["records"][0]
+    record["id"] = "7"
+    record["original_file_path"] = r"C:\original.pdf"
+    record["document"] = asdict(LocalDocument(r"C:\stored.pdf", "pdf"))
+    widget = window.search
+    widget._show_results(read_search_results(json.dumps(body).encode(), SearchRequest()))
+    detail = widget.detail.toPlainText()
+    for source in (record["original_file_path"], record["document"]["file_path"], record["browser"]["url"]):
+        assert source in detail
+    assert detail.index(record["original_file_path"]) < detail.index(record["browser"]["url"])
+    assert "기록 ID: 7" in detail
+    record["id"] = "web-19"
+    record["original_file_path"] = record["document"] = None
+    widget._show_results(read_search_results(json.dumps(body).encode(), SearchRequest()))
+    widget._show_selection()
+    assert "수집 시각:" in widget.detail.toPlainText()
+    assert "열람 시작:" not in widget.detail.toPlainText()
 
 
 def test_result_order_limit_and_legacy_origin_fields():
@@ -314,6 +336,38 @@ def test_custom_dates_oldest_order_selection_and_special_query(app, window, serv
     assert server[1]["requests"][-1]["keyword"] == [SPECIAL]
     assert widget.table.item(0, 0).text() == SPECIAL  # 태그 모양의 제목도 일반 텍스트로 보존한다.
     assert RECORDS[0].browser.url in widget.detail.toPlainText()
+
+
+def test_empty_title_opens_related_body_once_with_applied_filters(app, window, server, monkeypatch):
+    """빈 제목에서 보낸 본문 요청은 이미 확정한 날짜와 필터를 그대로 사용한다."""
+    widget = open_search(app, window)
+    body_requests = []
+    monkeypatch.setattr(widget.semantic.client, "search", body_requests.append)
+    widget.results.tabBar().moveTab(1, 0)
+    widget.keyword.setText("없는 검색어")
+    widget.process_name.setText(" WINWORD.EXE ")
+    widget.source.setCurrentIndex(widget.source.findData("docx"))
+    widget.period.setCurrentIndex(1)
+    run_search(app, widget)
+    assert widget.find_body.isVisible() and not body_requests
+    title = server[1]["requests"][-1]
+    widget.find_body.click()
+    assert widget.results.currentWidget() is widget.semantic
+    assert len(body_requests) == 1
+    body = body_requests[0]
+    assert body.query == "없는 검색어" and body.process_name == "winword.exe"
+    assert body.source_type == "docx"
+    assert body.active_from == title["active_from"][0] and body.active_before == title["active_before"][0]
+    widget.results.setCurrentWidget(widget.record_results)
+    widget.find_body.click()
+    assert len(body_requests) == 1 and len(server[1]["requests"]) == 1
+    widget.results.setCurrentWidget(widget.record_results)
+    widget.process_name.clear()
+    assert not widget.find_body.isVisible()
+    widget.keyword.clear()
+    widget.process_name.setText("missing.exe")
+    run_search(app, widget)
+    assert not widget.find_body.isVisible()
 
 
 def test_bad_date_range_does_not_request(app, window, server):

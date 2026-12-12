@@ -55,6 +55,10 @@ class SearchIndexer:
 
         if source_metadata.kind == "document" and context_id is None:
             raise ValueError("document source requires context_id")
+        if (source_metadata.kind == "web" and source_metadata.browser is not None
+                and source_metadata.browser.url is not None
+                and self.privacy_policy.is_blocked_url(source_metadata.browser.url)):
+            raise ValueError("Browser URL is blocked")
         if source_metadata.kind == "web" and context_id is not None:
             # Web sources are allowed to remain independent of activity records.
             pass
@@ -114,7 +118,9 @@ class SearchIndexer:
 
         # 모델 실행을 기다리는 사이 보호 정책이 바뀌었으면 파생 자료도 저장하지 않는다.
         if (self.privacy_policy.collection_paused or self.privacy_policy.is_blocked(
-                source_metadata.application, source_metadata.process_name)):
+                source_metadata.application, source_metadata.process_name)
+                or (source_metadata.browser is not None and source_metadata.browser.url is not None
+                    and self.privacy_policy.is_blocked_url(source_metadata.browser.url))):
             raise ValueError("Collection policy changed during indexing")
         # 기존 저장 메서드가 청크와 벡터를 하나의 트랜잭션으로 저장한다.
         return self.store.save_search_source_from_models(

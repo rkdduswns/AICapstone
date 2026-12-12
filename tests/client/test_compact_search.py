@@ -528,6 +528,23 @@ def test_detail_actions_copy_original_values_and_return_to_answer_start(app, sea
         clipboard.clear()
 
 
+def test_insufficient_notice_remains_readable_when_opened(app, search):
+    """자료가 없을 때 검색창과 펼친 결과 모두 실제 원인과 다음 동작을 표시한다."""
+    window, requests, _ = search
+    notice = ("질문에 사용할 본문이 아직 없습니다. 웹 본문을 저장하거나 PDF·DOCX 문서를 "
+              "가져오면 해당 내용을 검색해 Ollama에 전달합니다.")
+    window.query.setText(QUERY)
+    window.submit()
+    window.receive_result(requests[-1][0], CompactAnswer("insufficient", full_answer=notice))
+    app.processEvents()
+    assert window.status.isVisible() and window.status.text() == notice
+    assert window.status.height() >= window.status.heightForWidth(window.status.width())
+    window.result_view_action.trigger()
+    app.processEvents()
+    assert window.empty_message.isVisible() and window.empty_message.text() == notice
+    assert window.empty_message.height() >= window.empty_message.heightForWidth(window.empty_message.width())
+
+
 def test_insufficient_evidence_only_offers_source_copy(app, search, answer, clipboard):
     """근거 부족 상태에서는 원본 출처를 복사하며 생성 답변용 동작은 숨긴다."""
     window, requests, _ = search
@@ -806,11 +823,11 @@ def test_selected_citation_highlight_preserves_unicode_answer_and_jumps_only_on_
     assert len(requests) == 1
 
 
-def test_shared_citations_highlight_the_same_answer_for_each_selected_source(app, search, answer):
-    """공동 인용과 이어진 인용 표시는 선택한 원래 근거 번호에 따라 같은 문장을 강조한다."""
+def test_shared_citations_keep_highlights_on_selected_number(app, search, answer):
+    """공동 인용은 번호만, 개별 인용은 해당 문장까지 강조한다."""
     window, requests, _ = search
     grouped = "🙂 두 자료를 함께 확인했습니다. [1, 2]"
-    adjacent = "공통 기준입니다. [1] [2]"
+    adjacent = "집결지는 단풍고래 자료실입니다. 공연은 저녁 7시에 시작합니다.[1][2]"
     web_only = "웹 자료에만 있는 설명입니다. [1]"
     full = "\n\n".join((grouped, adjacent, web_only))
     window.query.setText(QUERY)
@@ -819,12 +836,17 @@ def test_shared_citations_highlight_the_same_answer_for_each_selected_source(app
     window.detail_button.click()
     app.processEvents()
     assert [item.cursor.selectedText() for item in window.detail_text.extraSelections()] == [
-        grouped, adjacent, web_only,
+        "1", "[1]", web_only,
     ]
     window.evidence_picker.setCurrentIndex(window.evidence_picker.findData(1))
     assert [item.cursor.selectedText() for item in window.detail_text.extraSelections()] == [
-        grouped, adjacent,
+        "2", "[2]",
     ]
+    window.evidence_order_actions["longest"].trigger()
+    assert window.evidence_picker.currentData() == 1
+    assert [item.cursor.selectedText() for item in window.detail_text.extraSelections()] == ["2", "[2]"]
+    window.answer_citation_action.trigger()
+    assert window.detail_text.textCursor().position() == len(grouped[:grouped.index("2")].encode("utf-16-le")) // 2
     assert window.detail_text.toPlainText() == full
 
 

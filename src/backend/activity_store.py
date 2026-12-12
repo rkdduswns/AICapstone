@@ -8,8 +8,11 @@ import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
+from typing import Callable
+from urllib.parse import unquote
 
 from backend.activity_deletion import ActivityDeletionMixin
+from backend.privacy import PrivacyPolicy
 from backend.privacy_settings import StoredPrivacySettings
 from shared.activity import (
     ActiveWindow,
@@ -20,15 +23,15 @@ from shared.activity import (
     DocumentRecord,
 )
 from shared.browser import BrowserPage
+from shared.browser_values import is_legacy_article_viewer
 from shared.document import LocalDocument
-from shared.records import ContextRecord
+from shared.records import ContextRecord, PrimaryMaterial
 from shared.search_data import (
     MAX_CHUNK_TEXT_LENGTH,
     DocumentChunk,
     SourceMetadata,
 )
 from shared.semantic_search import MIN_SEMANTIC_SIMILARITY, SEMANTIC_PREVIEW_LENGTH
-from shared.sessions import SESSION_GAP_SECONDS
 
 
 def _activity_time_key(value: str) -> str | None:
@@ -44,10 +47,22 @@ def _activity_time_key(value: str) -> str | None:
         return None
 
 
+def _standalone_window_title(metadata_json: str | None, page_title: str) -> str:
+    """독립 웹 자료에 색인 당시 창 제목이 남아 있으면 함께 검색한다."""
+    if metadata_json:
+        try:
+            snapshot = json.loads(metadata_json)
+        except (TypeError, ValueError):
+            snapshot = None
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("window_title"), str):
+            return snapshot["window_title"] or page_title
+    return page_title
+
+
 class ActivityStore(ActivityDeletionMixin):
     """Persist activity, clipboard, browser, and document records."""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, pause_new_database: bool = False) -> None:
         # 표시명 변경 후에도 기존 기록·보호 설정을 같은 DB에서 읽는다.
         self._db_path = (
             Path(db_path)
@@ -55,7 +70,7 @@ class ActivityStore(ActivityDeletionMixin):
             else Path.home() / ".contexttrace" / "activity.db"
         )
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.initialize()
+        self.initialize(pause_new_database=pause_new_database)
 
     def _connect(self) -> sqlite3.Connection:
         """Open a database connection with row access and foreign keys enabled."""
@@ -64,11 +79,17 @@ class ActivityStore(ActivityDeletionMixin):
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
-    def initialize(self) -> None:
+    def initialize(self, *, pause_new_database: bool = False) -> None:
         """기존 원문·실제 연결을 보존하면서 세션·검색 스키마를 추가하고 파생 자료 수명을 관리한다."""
         connection = self._connect()
         try:
             with connection:
+                # 열 추가와 기존 행 연결을 한 번에 커밋하고, 동시 시작한 서버의 마이그레이션을 직렬화한다.
+                connection.execute("BEGIN IMMEDIATE")
+                # 스키마 커밋과 최초 일시정지를 한 번에 기록한다. 설정 행이 없는 구버전도 기존 DB다.
+                pause_at_creation = pause_new_database and not connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_records'"
+                ).fetchone()
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS activity_records (
@@ -103,6 +124,18 @@ class ActivityStore(ActivityDeletionMixin):
                         "PRAGMA table_info(activity_records)"
                     ).fetchall()
                 }
+                if "original_file_path" not in activity_columns:
+                    connection.execute("ALTER TABLE activity_records ADD COLUMN original_file_path TEXT")
+                # 지연된 자동 추출이 수동으로 교체한 원본을 덮어쓰지 않도록 세대를 보존한다.
+                if "original_revision" not in activity_columns:
+                    connection.execute("ALTER TABLE activity_records ADD COLUMN original_revision INTEGER NOT NULL DEFAULT 0")
+                # 실패한 본문은 삭제한다. 다시 읽기 안내에 필요한 마지막 성공 시각만 보관한다.
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS document_refresh_failures (
+                        record_id INTEGER PRIMARY KEY REFERENCES activity_records(id) ON DELETE CASCADE,
+                        last_success_at TEXT
+                    )
+                """)
                 if "session_id" not in activity_columns:
                     connection.execute(
                         """
@@ -131,18 +164,38 @@ class ActivityStore(ActivityDeletionMixin):
                     """
                 )
 
-                self._backfill_activity_sessions(connection)
 
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS clipboard_records (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        activity_record_id INTEGER REFERENCES activity_records(id) ON DELETE CASCADE,
                         application TEXT NOT NULL,
                         activity_started_at TEXT NOT NULL,
                         captured_at TEXT NOT NULL,
                         content TEXT NOT NULL
                     )
                     """
+                )
+                clipboard_columns = {row["name"] for row in connection.execute("PRAGMA table_info(clipboard_records)")}
+                if "activity_record_id" not in clipboard_columns:
+                    connection.execute(
+                        "ALTER TABLE clipboard_records ADD COLUMN activity_record_id INTEGER "
+                        "REFERENCES activity_records(id) ON DELETE CASCADE"
+                    )
+                    # 과거 키가 단 하나의 작업을 가리킬 때만 연결한다. 나중에 충돌 작업이
+                    # 삭제되어도 당시에 모호했던 복사 항목을 남은 작업에 다시 배정하지 않는다.
+                    connection.execute("""
+                        WITH unique_activities AS (
+                            SELECT application, started_at, MIN(id) AS record_id
+                            FROM activity_records GROUP BY application, started_at HAVING COUNT(*) = 1
+                        )
+                        UPDATE clipboard_records AS clip SET activity_record_id = unique_activities.record_id
+                        FROM unique_activities WHERE unique_activities.application = clip.application
+                            AND unique_activities.started_at = clip.activity_started_at
+                    """)
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_clipboard_activity ON clipboard_records(activity_record_id)"
                 )
                 connection.execute(
                     """
@@ -158,10 +211,20 @@ class ActivityStore(ActivityDeletionMixin):
                         browser TEXT NOT NULL,
                         url TEXT NOT NULL,
                         page_title TEXT NOT NULL,
-                        captured_at TEXT NOT NULL
+                        captured_at TEXT NOT NULL,
+                        recovered_from_id INTEGER,
+                        url_reduced INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
+                # 원본 방문 삭제 후에도 복구본을 새 방문의 근거로 쓰지 않도록 원래 번호만 남긴다.
+                if not any(row["name"] == "recovered_from_id"
+                           for row in connection.execute("PRAGMA table_info(browser_source_records)")):
+                    connection.execute("ALTER TABLE browser_source_records ADD COLUMN recovered_from_id INTEGER")
+                # 쿼리 원문·지문을 저장하지 않고, 원문 이동이 불완전한 자료라는 표시만 보존한다.
+                if not any(row["name"] == "url_reduced"
+                           for row in connection.execute("PRAGMA table_info(browser_source_records)")):
+                    connection.execute("ALTER TABLE browser_source_records ADD COLUMN url_reduced INTEGER NOT NULL DEFAULT 0")
                 connection.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_browser_source_captured_at
@@ -244,6 +307,19 @@ class ActivityStore(ActivityDeletionMixin):
                     connection.execute("ALTER TABLE document_records ADD COLUMN original_file_path TEXT")
                 if "stored_file_path" not in columns:
                     connection.execute("ALTER TABLE document_records ADD COLUMN stored_file_path TEXT")
+                self._install_copy_cleanup(connection)
+                if connection.execute("SELECT 1 FROM record_document_sources l JOIN activity_records a ON a.id=l.record_id "
+                                      "JOIN document_records d ON d.id=l.source_id WHERE a.original_file_path IS NULL "
+                                      "AND d.original_file_path IS NOT NULL LIMIT 1").fetchone():
+                    # 이전 버전에서 실제 연결해 둔 문서 중 가장 먼저 지정된 원본만 복원한다.
+                    connection.execute("""
+                        UPDATE activity_records SET original_file_path=(
+                            SELECT d.original_file_path FROM record_document_sources l
+                            JOIN document_records d ON d.id=l.source_id
+                            WHERE l.record_id=activity_records.id AND d.original_file_path IS NOT NULL
+                            ORDER BY d.id LIMIT 1
+                        ) WHERE original_file_path IS NULL
+                    """)
                 body_columns = {row["name"] for row in connection.execute("PRAGMA table_info(browser_content_records)")}
                 if "truncated" not in body_columns:
                     connection.execute("ALTER TABLE browser_content_records ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0")
@@ -261,6 +337,10 @@ class ActivityStore(ActivityDeletionMixin):
                     "CREATE TABLE IF NOT EXISTS privacy_settings ("
                     "singleton INTEGER PRIMARY KEY CHECK(singleton = 1), payload TEXT NOT NULL)"
                 )
+                if pause_at_creation:
+                    defaults = StoredPrivacySettings(paused=True, blocked_processes=[], clipboard_enabled=False)
+                    connection.execute("INSERT OR IGNORE INTO privacy_settings(singleton,payload) VALUES (1,?)",
+                                       (defaults.model_dump_json(),))
 
                 connection.execute(
                     """
@@ -440,6 +520,171 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
+    def restore_recorded_files(
+        self, policy: PrivacyPolicy, resolve: Callable[[str, str, PrivacyPolicy], str | None],
+    ) -> None:
+        """저장된 제목의 경로만 검증하고, 수동 편집 이력이 없는 빈 원본에 한해 복원한다."""
+        if policy.collection_paused:
+            return
+        connection = self._connect()
+        try:
+            rows = connection.execute(r"""
+                SELECT id, application, process_name, window_title FROM activity_records
+                WHERE original_file_path IS NULL AND original_revision = 0
+                    AND (instr(window_title, ':\') > 0 OR instr(window_title, ':/') > 0)
+            """).fetchall()
+            # 여러 번 방문한 동일 프로젝트는 경로 존재 여부를 한 번만 확인한다.
+            paths = {}
+            updates = []
+            for row in rows:
+                if policy.is_blocked(row["application"], row["process_name"]):
+                    continue
+                key = (row["process_name"], row["window_title"])
+                if key not in paths:
+                    paths[key] = resolve(*key, policy)
+                if paths[key]:
+                    updates.append((paths[key], row["id"]))
+            if updates:
+                with connection:
+                    connection.executemany("""
+                        UPDATE activity_records SET original_file_path = ?
+                        WHERE id = ? AND original_file_path IS NULL AND original_revision = 0
+                    """, updates)
+        finally:
+            connection.close()
+
+    def fill_original_file(self, record_id: int, path: str) -> bool:
+        """늦게 확인된 경로는 빈 작업에만 채워 수동 수정과 경쟁하지 않는다."""
+        connection = self._connect()
+        try:
+            with connection:
+                return connection.execute(
+                    "UPDATE activity_records SET original_file_path=? WHERE id=? AND original_file_path IS NULL",
+                    (path, record_id),
+                ).rowcount == 1
+        finally:
+            connection.close()
+
+    def capture_revision(self, record_id, path):
+        """최초 수동 연결의 빈 경로까지 포함해 갱신을 시작한 원본의 세대 번호를 준다."""
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT original_revision FROM activity_records "
+                                     "WHERE id=? AND original_file_path IS ?", (record_id, path)).fetchone()
+            return row[0] if row else None
+        finally:
+            connection.close()
+
+    def document_refresh_status(self, record_id: int) -> dict:
+        """정상 응답의 기존 계약은 유지하고, 갱신 실패 때만 추가 상태를 제공한다."""
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT last_success_at FROM document_refresh_failures WHERE record_id=?",
+                                     (record_id,)).fetchone()
+            return {"document_refresh_failed": True, "document_last_success_at": row[0]} if row else {}
+        finally:
+            connection.close()
+
+    def refresh_document(self, record_id, path, revision, text, captured_at, *, manual_failure=False):
+        """같은 세대의 원본만 갱신한다. 실패 시 검색 조각과 벡터도 외래 키로 함께 지운다."""
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                current = connection.execute(
+                    "SELECT 1 FROM activity_records WHERE id=? AND original_file_path=? AND original_revision=?",
+                    (record_id, path, revision),
+                ).fetchone()
+                if not current:
+                    return []
+                rows = connection.execute(
+                    "SELECT id, extracted_text, stored_file_path, captured_at FROM document_records "
+                    "WHERE context_id=? AND original_file_path=? ORDER BY id DESC", (record_id, path),
+                ).fetchall()
+                copies = [r["stored_file_path"] for r in rows if r["stored_file_path"]
+                          and PureWindowsPath(r["stored_file_path"]) != PureWindowsPath(path)]
+                if text is None:
+                    # 재시도 실패가 반복되더라도 마지막으로 성공한 시각은 잃지 않는다.
+                    connection.execute("""
+                        INSERT INTO document_refresh_failures(record_id, last_success_at) VALUES(?,?)
+                        ON CONFLICT(record_id) DO UPDATE
+                        SET last_success_at=COALESCE(excluded.last_success_at, last_success_at)
+                    """, (record_id, rows[0]["captured_at"] if rows else None))
+                    if manual_failure:
+                        # 재선택 전 시작한 자동 추출이 무효화한 본문을 뒤늦게 되살리지 못하게 한다.
+                        connection.execute("UPDATE activity_records SET original_revision=original_revision+1 "
+                                           "WHERE id=?", (record_id,))
+                else:
+                    connection.execute("DELETE FROM document_refresh_failures WHERE record_id=?", (record_id,))
+                if len(rows) == 1 and rows[0]["extracted_text"] == text:
+                    return []
+                connection.executemany("DELETE FROM document_records WHERE id=?", [(row["id"],) for row in rows])
+                if text is None:
+                    return copies
+                source = PureWindowsPath(path)
+                cursor = connection.execute(
+                    "INSERT INTO document_records(context_id,file_path,original_file_path,file_name,file_type,"
+                    "extracted_text,captured_at) VALUES(?,?,?,?,?,?,?)",
+                    (record_id, path, path, source.name, source.suffix.lower(), text, captured_at),
+                )
+                connection.execute("INSERT INTO record_document_sources VALUES(?,?)", (record_id, cursor.lastrowid))
+                return copies
+        finally:
+            connection.close()
+
+    def replace_original(self, record_id, previous, path, text=None, captured_at=None, *, revision=None):
+        """원본 포인터·본문 교체와 이전 근거 삭제를 한 번에 커밋한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                cursor = connection.execute(
+                    "UPDATE activity_records SET original_file_path=?, original_revision=original_revision+1 "
+                    "WHERE id=? AND original_file_path IS ? AND (? IS NULL OR original_revision=?)",
+                    (path, record_id, previous, revision, revision),
+                )
+                if not cursor.rowcount:
+                    raise ValueError("Original changed")
+                connection.execute("DELETE FROM document_refresh_failures WHERE record_id=?", (record_id,))
+                old = connection.execute(
+                    "SELECT id, original_file_path, stored_file_path FROM document_records WHERE context_id=? "
+                    "AND original_file_path IS NOT NULL ORDER BY id", (record_id,),
+                ).fetchall()
+                originals = {PureWindowsPath(p) for p in (previous, path) if p}
+                obsolete = [r for r in old if PureWindowsPath(r["original_file_path"]) in originals]
+                # 과거 경로만 바꾸던 버전에서 유일한 본문이 옛 경로를 가진 경우도 교체한다.
+                if previous and len(old) == 1 and not obsolete:
+                    obsolete = old
+                connection.executemany("DELETE FROM document_records WHERE id=?", [(r["id"],) for r in obsolete])
+                document_id = None
+                if text is not None:
+                    source = PureWindowsPath(path)
+                    cursor = connection.execute(
+                        "INSERT INTO document_records(context_id,file_path,original_file_path,file_name,"
+                        "file_type,extracted_text,captured_at) VALUES(?,?,?,?,?,?,?)",
+                        (record_id, path, path, source.name, source.suffix.lower(), text, captured_at),
+                    )
+                    document_id = cursor.lastrowid
+                    connection.execute("INSERT INTO record_document_sources VALUES(?,?)", (record_id, document_id))
+                copies = [r["stored_file_path"] for r in obsolete if r["stored_file_path"]
+                          and PureWindowsPath(r["stored_file_path"]) != PureWindowsPath(path)]
+                return document_id, copies
+        finally:
+            connection.close()
+
+    def unique_document_activity(self, path: str, suffix: str) -> int | None:
+        """허용된 문서 뷰어가 전체 경로를 표시한 기록이 한 개일 때만 연결한다."""
+        viewers = (("winword.exe", "Word") if suffix == ".docx" else
+                   ("acrord32.exe", "Adobe Acrobat Reader"))
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT id FROM activity_records WHERE process_name = ? COLLATE NOCASE "
+                "AND window_title COLLATE NOCASE IN (?, ?) LIMIT 2",
+                (viewers[0], path, f"{path} - {viewers[1]}")).fetchall()
+            return rows[0]["id"] if len(rows) == 1 else None
+        finally:
+            connection.close()
+
     def get_document_record(self, source_id: int) -> DocumentRecord | None:
         """최근 목록 제한과 무관하게 실제 문서 한 개를 읽는다."""
         connection = self._connect()
@@ -489,23 +734,57 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
-    def get_chunk_provenance(self, chunk_id: str):
-        """근거가 가진 실제 작업 연결과 확보 당시 메타데이터를 함께 반환한다."""
+    def has_indexed_body(self, model_name: str) -> bool:
+        """질문에 사용할 모델로 색인한 본문이 하나라도 있는지 확인한다."""
         connection = self._connect()
         try:
-            row = connection.execute(
-                "SELECT ss.context_id,ss.metadata_json FROM search_sources ss "
-                "JOIN search_chunks c ON c.search_source_id=ss.id WHERE c.id=?", (chunk_id,),
-            ).fetchone()
+            return connection.execute(
+                "SELECT 1 FROM semantic_embeddings WHERE model_name = ? AND dimension = 384 LIMIT 1",
+                (model_name,),
+            ).fetchone() is not None
         finally:
             connection.close()
-        if row is None:
-            return None
-        raw = json.loads(row["metadata_json"])
-        browser = BrowserPage(**raw["browser"]) if raw.get("browser") else None
-        document = LocalDocument(**raw["document"]) if raw.get("document") else None
-        return (str(row["context_id"]) if row["context_id"] is not None else None,
-                SourceMetadata(**{**raw, "browser": browser, "document": document}))
+
+    def get_answer_passages(self, chunk_ids: list[str]) -> dict[str, DocumentChunk]:
+        """답변 후보의 본문, 작업 연결, 출처를 한 시점에 읽어 생성 전후를 비교한다."""
+        if not chunk_ids:
+            return {}
+        # 긴 모델 호출 동안 쓰기를 막지 않고, 각 검증은 하나의 SELECT로 처리한다.
+        marks = ",".join("?" for _ in chunk_ids)
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT c.id,c.text,c.chunk_index,c.semantic_data_id,ss.context_id,ss.metadata_json, "
+                "CASE WHEN d.original_file_path IS NULL THEN d.file_name END AS upload_name "
+                "FROM search_chunks c JOIN search_sources ss ON c.search_source_id=ss.id "
+                "LEFT JOIN document_records d ON d.id=ss.document_id "
+                f"WHERE c.id IN ({marks})", chunk_ids,
+            ).fetchall()
+        finally:
+            connection.close()
+        passages = {}
+        for row in rows:
+            try:
+                raw = json.loads(row["metadata_json"])
+                if not isinstance(raw, dict):
+                    continue
+                browser = BrowserPage(**raw["browser"]) if raw.get("browser") else None
+                document = LocalDocument(**raw["document"]) if raw.get("document") else None
+                metadata = SourceMetadata(**{**raw, "browser": browser, "document": document})
+            except (ValueError, TypeError):
+                # 손상된 출처는 누락된 근거와 마찬가지로 답변에 사용할 수 없다.
+                continue
+            passages[row["id"]] = DocumentChunk(
+                id=row["id"], context_id=str(row["context_id"]) if row["context_id"] is not None else None,
+                chunk_index=row["chunk_index"], text=row["text"], source=metadata,
+                semantic_data_id=row["semantic_data_id"], citation_title=row["upload_name"],
+            )
+        return passages
+
+    def get_chunk_provenance(self, chunk_id: str):
+        """근거가 가진 실제 작업 연결과 확보 당시 메타데이터를 함께 반환한다."""
+        passage = self.get_answer_passages([chunk_id]).get(chunk_id)
+        return (passage.context_id, passage.source) if passage else None
 
     def update_privacy_settings(
         self, changes: dict, defaults: StoredPrivacySettings,
@@ -674,182 +953,6 @@ class ActivityStore(ActivityDeletionMixin):
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
-    @staticmethod
-    def _session_created_at() -> str:
-        return datetime.now(timezone.utc).isoformat()
-
-    def _backfill_activity_sessions(
-        self,
-        connection: sqlite3.Connection,
-    ) -> None:
-        """Group legacy activity rows into sessions without changing the rows."""
-        rows = connection.execute(
-            """
-            SELECT id, started_at, ended_at
-            FROM activity_records
-            WHERE session_id IS NULL
-            """
-        ).fetchall()
-        if not rows:
-            return
-
-        parsed_rows = []
-        invalid_rows = []
-        for row in rows:
-            started = self._session_timestamp(row["started_at"])
-            ended = self._session_timestamp(row["ended_at"])
-            if started is None or ended is None or ended < started:
-                invalid_rows.append(row)
-                continue
-            parsed_rows.append((started, ended, row))
-
-        parsed_rows.sort(key=lambda item: (item[0], item[2]["id"]))
-        groups: list[list[tuple[datetime, datetime, sqlite3.Row]]] = []
-        for item in parsed_rows:
-            if not groups:
-                groups.append([item])
-                continue
-            current_group = groups[-1]
-            current_end = max(entry[1] for entry in current_group)
-            if (item[0] - current_end).total_seconds() <= SESSION_GAP_SECONDS:
-                current_group.append(item)
-            else:
-                groups.append([item])
-
-        created_at = self._session_created_at()
-        for group in groups:
-            first = min(group, key=lambda item: (item[0], item[2]["id"]))
-            last = max(group, key=lambda item: (item[1], item[2]["id"]))
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (first[2]["started_at"], last[2]["ended_at"], created_at),
-            )
-            session_id = int(cursor.lastrowid)
-            connection.executemany(
-                "UPDATE activity_records SET session_id = ? WHERE id = ?",
-                [(session_id, item[2]["id"]) for item in group],
-            )
-
-        # Malformed legacy timestamps are retained and isolated rather than
-        # preventing database initialization or being silently discarded.
-        for row in invalid_rows:
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (row["started_at"], row["ended_at"], created_at),
-            )
-            connection.execute(
-                "UPDATE activity_records SET session_id = ? WHERE id = ?",
-                (int(cursor.lastrowid), row["id"]),
-            )
-
-    def _find_or_create_session(
-        self,
-        connection: sqlite3.Connection,
-        started_at: str,
-        ended_at: str,
-    ) -> int:
-        """Attach a record to any temporally compatible session.
-
-        Activity records can be persisted out of chronological order (for
-        example, when a long-running activity is flushed at shutdown). Compare
-        parsed UTC timestamps rather than relying on insertion order or
-        lexicographic ISO strings.
-        """
-        record_start = self._session_timestamp(started_at)
-        record_end = self._session_timestamp(ended_at)
-        if record_start is None or record_end is None or record_end < record_start:
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (started_at, ended_at, self._session_created_at()),
-            )
-            return int(cursor.lastrowid)
-
-        rows = connection.execute(
-            """
-            SELECT s.id, s.started_at, s.ended_at
-            FROM sessions AS s
-            WHERE EXISTS (
-                SELECT 1 FROM activity_records AS a WHERE a.session_id = s.id
-            )
-            """
-        ).fetchall()
-
-        compatible: list[tuple[int, datetime, datetime]] = []
-        for row in rows:
-            session_start = self._session_timestamp(row["started_at"])
-            session_end = self._session_timestamp(row["ended_at"])
-            if session_start is None or session_end is None or session_end < session_start:
-                continue
-
-            if record_end < session_start:
-                gap = (session_start - record_end).total_seconds()
-            elif record_start > session_end:
-                gap = (record_start - session_end).total_seconds()
-            else:
-                gap = 0.0
-
-            if gap <= SESSION_GAP_SECONDS:
-                compatible.append((int(row["id"]), session_start, session_end))
-
-        if not compatible:
-            cursor = connection.execute(
-                """
-                INSERT INTO sessions (started_at, ended_at, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (started_at, ended_at, self._session_created_at()),
-            )
-            return int(cursor.lastrowid)
-
-        # Keep the smallest existing ID stable and merge every compatible
-        # session. A newly inserted record can bridge two formerly separate
-        # sessions; leaving them split would make session membership depend on
-        # record insertion order.
-        compatible.sort(key=lambda item: item[0])
-        primary_id = compatible[0][0]
-        start_candidates = [(record_start, started_at)]
-        end_candidates = [(record_end, ended_at)]
-        for row in rows:
-            row_id = int(row["id"])
-            if row_id not in {item[0] for item in compatible}:
-                continue
-            parsed_start = self._session_timestamp(row["started_at"])
-            parsed_end = self._session_timestamp(row["ended_at"])
-            if parsed_start is not None:
-                start_candidates.append((parsed_start, str(row["started_at"])))
-            if parsed_end is not None:
-                end_candidates.append((parsed_end, str(row["ended_at"])))
-        updated_start = min(start_candidates, key=lambda item: item[0])[1]
-        updated_end = max(end_candidates, key=lambda item: item[0])[1]
-
-        merged_ids = [item[0] for item in compatible[1:]]
-        if merged_ids:
-            placeholders = ",".join("?" for _ in merged_ids)
-            connection.execute(
-                f"UPDATE activity_records SET session_id = ? "
-                f"WHERE session_id IN ({placeholders})",
-                (primary_id, *merged_ids),
-            )
-            connection.execute(
-                f"DELETE FROM sessions WHERE id IN ({placeholders})",
-                merged_ids,
-            )
-
-        connection.execute(
-            "UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?",
-            (updated_start, updated_end, primary_id),
-        )
-        return primary_id
-
     def save_record(
         self,
         window: ActiveWindow,
@@ -864,11 +967,6 @@ class ActivityStore(ActivityDeletionMixin):
         connection = self._connect()
         try:
             with connection:
-                session_id = self._find_or_create_session(
-                    connection,
-                    started_at,
-                    ended_at,
-                )
                 cursor = connection.execute(
                     """
                     INSERT INTO activity_records (
@@ -879,7 +977,7 @@ class ActivityStore(ActivityDeletionMixin):
                         started_at,
                         ended_at,
                         active_duration_ms,
-                        session_id
+                        original_file_path
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
@@ -891,20 +989,41 @@ class ActivityStore(ActivityDeletionMixin):
                         started_at,
                         ended_at,
                         active_duration_ms,
-                        session_id,
+                        window.original_file_path,
                     ),
                 )
                 return int(cursor.lastrowid)
         finally:
             connection.close()
 
-    def get_recent_sessions(self, limit: int = 50) -> list[dict[str, object]]:
+    def history_page(self, before: int | None, limit: int = 200):
+        """새 작업이 생겨도 페이지가 밀리지 않도록 저장 ID를 기준으로 과거 기록을 조회한다."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT id, application, process_name, process_id, window_title, started_at, "
+                "ended_at, active_duration_ms, original_file_path FROM activity_records "
+                "WHERE id<=? ORDER BY id DESC LIMIT ?", ((before - 1) if before else 2**63-1, limit + 1),
+            ).fetchall()
+            data = {"records": [dict(r) for r in rows[:limit]],
+                    "before": rows[limit - 1]["id"] if len(rows) > limit else None}
+            # 목록을 다시 열어도 잠긴 사본의 잔여 건수를 볼 수 있다. 파일명은 반환하지 않는다.
+            pending = connection.execute("SELECT COUNT(*) FROM pending_copy_deletions").fetchone()[0]
+            if pending:
+                data["pending_copy_count"] = pending
+            return data
+        finally:
+            connection.close()
+
+    def get_recent_sessions(self, limit: int = 50, offset: int = 0) -> list[dict[str, object]]:
         """Return recent work sessions with their activity counts."""
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise TypeError("limit must be an integer")
         if not 1 <= limit <= 200:
             raise ValueError("limit must be between 1 and 200")
 
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid session offset")
         connection = self._connect()
         try:
             rows = connection.execute(
@@ -919,9 +1038,9 @@ class ActivityStore(ActivityDeletionMixin):
                 GROUP BY s.id, s.started_at, s.ended_at
                 HAVING COUNT(a.id) > 0
                 ORDER BY s.started_at DESC, s.id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (limit,),
+                (limit, offset),
             ).fetchall()
         finally:
             connection.close()
@@ -1003,7 +1122,7 @@ class ActivityStore(ActivityDeletionMixin):
                     window_title,
                     started_at,
                     ended_at,
-                    active_duration_ms
+                    active_duration_ms, original_file_path
                 FROM activity_records
                 WHERE session_id = ?
                 ORDER BY started_at ASC, id ASC
@@ -1024,53 +1143,90 @@ class ActivityStore(ActivityDeletionMixin):
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 active_duration_ms=row["active_duration_ms"],
+                original_file_path=row["original_file_path"],
             )
             for row in rows
         ]
 
-    def get_session_materials(self, session_id: int) -> dict[str, list[dict[str, object]]]:
-        """Return document and browser source metadata associated with a session.
-
-        Documents are linked through their activity context. Browser records
-        have no activity FK in the existing schema, so they are associated by
-        capture time within the session boundaries and by any search-source
-        context link available in the database.
-        """
-        if isinstance(session_id, bool) or not isinstance(session_id, int):
-            raise TypeError("session_id must be an integer")
-        if session_id < 1:
-            raise ValueError("session_id must be positive")
-
+    def primary_materials(self, record_ids: list[int], privacy_policy) -> dict[int, PrimaryMaterial]:
+        """작업 생성 때 보존한 원본과 실제 웹 연결로만 첫 자료를 정한다. 본문·색인은 조회하지 않는다."""
+        if not record_ids:
+            return {}
+        parameters = ",".join("?" for _ in record_ids)
         connection = self._connect()
         try:
-            session = connection.execute(
-                "SELECT started_at, ended_at FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
-            if session is None:
-                return {"documents": [], "web_pages": []}
+            # 브라우저에서 확인된 방문 URL, 작업의 현재 원본 경로, 그 밖의 명시적 웹 연결 순이다.
+            # 같은 작업에 웹 출처가 추가돼도 최초 허용 출처의 저장 ID는 바뀌지 않는다.
+            rows = connection.execute(
+                f"""
+                WITH owners AS (
+                    SELECT id, application, process_name, original_file_path FROM activity_records
+                    WHERE id IN ({parameters})
+                )
+                SELECT a.id, a.application, a.process_name, a.original_file_path AS value,
+                       NULL AS browser, 1 AS priority, 0 AS source_id
+                FROM owners a WHERE a.original_file_path IS NOT NULL
+                UNION ALL
+                SELECT a.id, a.application, a.process_name, b.url, b.browser,
+                       CASE WHEN (lower(a.process_name) = 'chrome.exe' AND b.browser = 'chrome')
+                              OR (lower(a.process_name) = 'msedge.exe' AND b.browser = 'edge')
+                            THEN 0 ELSE 2 END, b.id
+                FROM owners a JOIN record_browser_sources l ON l.record_id = a.id
+                JOIN browser_source_records b ON b.id = l.source_id
+                ORDER BY id, priority, source_id
+                """, record_ids,
+            )
+            result = {}
+            for row in rows:
+                record_id, value = row["id"], row["value"]
+                if record_id in result or privacy_policy.is_blocked(row["application"], row["process_name"]):
+                    continue
+                if row["browser"] is None:
+                    path = privacy_policy.visible_original_path(value)
+                    if path:
+                        result[record_id] = PrimaryMaterial("file", path)
+                else:
+                    url = privacy_policy.visible_browser_url(row["browser"], value)
+                    if url:
+                        result[record_id] = PrimaryMaterial("web", url)
+            return result
+        finally:
+            connection.close()
 
+    def get_session_materials(self, session_id):
+        """기존 버전이 저장한 세션 ID의 자료만 조회한다."""
+        return self._materials(session_id, archived_session=True)
+
+    def get_record_materials(self, record_id):
+        """현재 화면은 작업 ID 하나의 자료를 조회한다."""
+        return self._materials(record_id, archived_session=False)
+
+    def _materials(self, key, *, archived_session):
+        """시간 간격과 무관하게 해당 작업 ID에 실제 연결된 웹·문서 출처를 반환한다."""
+        field = "a.session_id" if archived_session else "a.id"
+        connection = self._connect()
+        try:
             document_rows = connection.execute(
-                """
+                f"""
                 SELECT DISTINCT d.id, d.file_name, d.file_type, d.file_path, d.original_file_path,
                     d.captured_at, d.context_id
                 FROM document_records AS d
                 JOIN activity_records AS a ON a.id = d.context_id
-                WHERE a.session_id = ?
+                WHERE {field} = ?
                 ORDER BY d.captured_at DESC, d.id DESC
                 """,
-                (session_id,),
+                (key,),
             ).fetchall()
 
             # 같은 시각에 수집됐다는 이유로 다른 세션의 웹 출처를 연결하지 않는다.
             browser_rows = connection.execute(
-                "SELECT DISTINCT b.id,b.browser,b.url,b.page_title,b.captured_at,"
-                "CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS has_content "
+                "SELECT DISTINCT b.id,b.browser,b.url,b.page_title,b.captured_at,link.record_id AS context_id,"
+                "b.url_reduced, CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS has_content "
                 "FROM browser_source_records b "
                 "JOIN record_browser_sources link ON link.source_id=b.id "
                 "JOIN activity_records a ON a.id=link.record_id "
                 "LEFT JOIN browser_content_records c ON c.browser_source_id=b.id "
-                "WHERE a.session_id=? ORDER BY b.captured_at DESC,b.id DESC", (session_id,),
+                f"WHERE {field}=? ORDER BY b.captured_at DESC,b.id DESC", (key,),
             ).fetchall()
         finally:
             connection.close()
@@ -1096,6 +1252,8 @@ class ActivityStore(ActivityDeletionMixin):
                     "page_title": str(row["page_title"]),
                     "captured_at": str(row["captured_at"]),
                     "has_content": bool(row["has_content"]),
+                    **({"url_reduced": True} if row["url_reduced"] else {}),
+                    "context_id": int(row["context_id"]),
                 }
                 for row in browser_rows
             ],
@@ -1112,7 +1270,7 @@ class ActivityStore(ActivityDeletionMixin):
             ).fetchone()
         finally:
             connection.close()
-        return str(row["file_path"]) if row is not None else None
+        return row["file_path"] if row is not None else None
 
     def get_activity_document_paths(self, activity_id: int) -> list[str]:
         """Return document-copy paths linked to an activity record."""
@@ -1158,7 +1316,7 @@ class ActivityStore(ActivityDeletionMixin):
                     window_title,
                     started_at,
                     ended_at,
-                    active_duration_ms
+                    active_duration_ms, original_file_path
                 FROM activity_records
                 ORDER BY activity_time_key(ended_at) DESC, CAST(id AS TEXT) ASC
                 LIMIT ?
@@ -1178,6 +1336,7 @@ class ActivityStore(ActivityDeletionMixin):
                 started_at=row["started_at"],
                 ended_at=row["ended_at"],
                 active_duration_ms=row["active_duration_ms"],
+                original_file_path=row["original_file_path"],
             )
             for row in rows
         ]
@@ -1195,22 +1354,20 @@ class ActivityStore(ActivityDeletionMixin):
                 )
                 if cursor.rowcount != 1:
                     raise ValueError("Activity record not found")
-                row = connection.execute("SELECT started_at FROM activity_records WHERE id=?", (record_id,)).fetchone()
-                session_id = self._find_or_create_session(connection, row["started_at"], ended_at)
-                connection.execute("UPDATE activity_records SET session_id=? WHERE id=?", (session_id, record_id))
         finally:
             connection.close()
 
-    def _linked_source(self, kind: str, record_id: int):
-        """고정된 내부 테이블 이름과 매개변수화한 실제 ID로 최신 출처를 조회한다."""
+    def _linked_source(self, kind: str, record_id: int, source_id: int | None = None):
+        """작업 연결을 먼저 제한하고, 선택한 출처 또는 가장 최근 출처 한 건을 조회한다."""
         table, model = {"browser": ("browser_source_records", BrowserSourceRecord),
                         "document": ("document_records", DocumentRecord)}[kind]
         connection = self._connect()
         try:
+            selected = "" if source_id is None else "AND link.source_id = :source_id "
             row = connection.execute(
                 f"SELECT source.* FROM {table} AS source JOIN record_{kind}_sources AS link "
-                "ON link.source_id = source.id WHERE link.record_id = ? "
-                "ORDER BY source.id DESC LIMIT 1", (record_id,),
+                f"ON link.source_id = source.id WHERE link.record_id = :record_id {selected}"
+                "ORDER BY source.id DESC LIMIT 1", {"record_id": record_id, "source_id": source_id},
             ).fetchone()
         finally:
             connection.close()
@@ -1221,9 +1378,9 @@ class ActivityStore(ActivityDeletionMixin):
             fields["file_path"] = fields["original_file_path"]
         return model(**fields)
 
-    def get_record_browser(self, record_id: int) -> BrowserSourceRecord | None:
-        """실제 외래 키로 연결된 브라우저 출처만 반환한다."""
-        return self._linked_source("browser", record_id)
+    def get_record_browser(self, record_id: int, source_id: int | None = None) -> BrowserSourceRecord | None:
+        """선택한 웹 자료가 해당 작업 소유일 때만 반환하고, ID 생략 시 최신 자료를 제공한다."""
+        return self._linked_source("browser", record_id, source_id)
 
     def get_record_document(self, record_id: int) -> DocumentRecord | None:
         """명시적으로 연결한 문서 중 최신 항목을 반환한다. 이전 연결도 DB에 보존한다."""
@@ -1256,25 +1413,30 @@ class ActivityStore(ActivityDeletionMixin):
             connection.close()
         return ActivityRecord(**{name: row[name] for name in ActivityRecord.__dataclass_fields__}) if row else None
 
-    def get_record_clipboard(self, record: ActivityRecord, limit: int) -> list[ClipboardRecord]:
-        """기존 DB의 애플리케이션·세션 시작 키로 연결된 복사 항목만 조회한다.
-
-        과거 스키마에 작업 외래 키가 없으므로 동일 키의 작업이 여러 개면 연결을 추측하지
-        않는다. 제목이나 단순한 시간 근접도로 다른 작업의 텍스트를 가져오지 않는다.
-        """
+    def get_record_clipboard(
+        self, record: ActivityRecord, limit: int, cursor: int | None = None,
+    ) -> list[ClipboardRecord]:
+        """선택한 작업 안에서 복사 시각 내림차순·동시각 문자열 ID 오름차순으로 이어 읽는다."""
         connection = self._connect()
         try:
-            count = connection.execute(
-                "SELECT count(*) FROM activity_records WHERE application = ? AND started_at = ?",
-                (record.application, record.started_at),
-            ).fetchone()[0]
-            if count != 1:
-                return []
-            rows = connection.execute(
-                "SELECT * FROM clipboard_records WHERE application = ? AND activity_started_at = ? "
-                "ORDER BY julianday(captured_at) DESC, id DESC LIMIT ?",
-                (record.application, record.started_at, limit),
-            ).fetchall()
+            connection.create_function("activity_time_key", 1, _activity_time_key, deterministic=True)
+            # 두 페이지 사이에 새 복사가 추가돼도 이미 본 이벤트를 기준으로 계속한다.
+            # 다른 작업의 커서와 삭제된 커서는 같은 작업 안의 anchor를 찾지 못한다.
+            after_cursor = "" if cursor is None else """
+                JOIN copies AS anchor ON anchor.id = :cursor
+                WHERE entry.copy_time < anchor.copy_time OR
+                      (entry.copy_time = anchor.copy_time AND entry.sort_id > anchor.sort_id)
+            """
+            rows = connection.execute(f"""
+                WITH copies AS (
+                    SELECT *, COALESCE(activity_time_key(captured_at), '') AS copy_time,
+                              CAST(id AS TEXT) AS sort_id
+                    FROM clipboard_records WHERE activity_record_id = :record_id
+                )
+                SELECT entry.id, entry.application, entry.activity_started_at, entry.captured_at, entry.content
+                FROM copies AS entry {after_cursor}
+                ORDER BY entry.copy_time DESC, entry.sort_id ASC LIMIT :limit
+            """, {"record_id": record.id, "cursor": cursor, "limit": limit}).fetchall()
         finally:
             connection.close()
         return [ClipboardRecord(**dict(row)) for row in rows]
@@ -1285,8 +1447,9 @@ class ActivityStore(ActivityDeletionMixin):
         activity_started_at: str,
         captured_at: str,
         content: str,
+        activity_record_id: int | None = None,
     ) -> int:
-        """Save one clipboard record and return its database ID."""
+        """복사 이벤트와 작업 ID를 같은 행에 쓴다. 구형 호출은 정확히 하나인 과거 키만 연결한다."""
         if not content.strip():
             raise ValueError("content must not be empty")
 
@@ -1296,19 +1459,19 @@ class ActivityStore(ActivityDeletionMixin):
                 cursor = connection.execute(
                     """
                     INSERT INTO clipboard_records (
+                        activity_record_id,
                         application,
                         activity_started_at,
                         captured_at,
                         content
                     )
-                    VALUES (?, ?, ?, ?)
+                    VALUES (COALESCE(:record_id, (
+                        SELECT MIN(id) FROM activity_records
+                        WHERE application = :application AND started_at = :started_at HAVING COUNT(*) = 1
+                    )), :application, :started_at, :captured_at, :content)
                     """,
-                    (
-                        application,
-                        activity_started_at,
-                        captured_at,
-                        content,
-                    ),
+                    {"record_id": activity_record_id, "application": application, "started_at": activity_started_at,
+                     "captured_at": captured_at, "content": content},
                 )
                 return int(cursor.lastrowid)
         finally:
@@ -1359,6 +1522,8 @@ class ActivityStore(ActivityDeletionMixin):
         page_title: str,
         captured_at: str,
         activity_record_id: int | None = None,
+        *,
+        url_reduced: bool = False,
     ) -> int:
         """브라우저 출처를 저장하고 명시한 작업 연결도 같은 트랜잭션에서 확정한다."""
         if not browser.strip():
@@ -1379,17 +1544,151 @@ class ActivityStore(ActivityDeletionMixin):
                         browser,
                         url,
                         page_title,
-                        captured_at
+                        captured_at,
+                        url_reduced
                     )
-                    VALUES (?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (browser, url, page_title, captured_at),
+                    (browser, url, page_title, captured_at, int(url_reduced)),
                 )
                 source_id = int(cursor.lastrowid)
                 if activity_record_id is not None:
                     connection.execute("INSERT INTO record_browser_sources VALUES (?, ?)",
                                        (activity_record_id, source_id))
                 return source_id
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _prior_browser_source(connection: sqlite3.Connection, target: sqlite3.Row,
+                              policy: PrivacyPolicy) -> sqlite3.Row | None:
+        """같은 브라우저에서 하루 이내에 직접 확인했던 출처가 한 주소로 일치해야 한다."""
+        browser = {"chrome.exe": "chrome", "msedge.exe": "edge"}.get(target["process_name"].casefold())
+        if not browser or target["process_id"] <= 0:
+            return None
+        rows = connection.execute("""
+            SELECT s.id, s.url, s.url_reduced, s.page_title, s.captured_at, s.browser, a.application
+            FROM activity_records a JOIN record_browser_sources l ON l.record_id = a.id
+            JOIN browser_source_records s ON s.id = l.source_id
+            WHERE a.id < :id AND a.process_id = :process_id AND a.process_name = :process_name COLLATE NOCASE
+                AND a.window_title = :window_title AND s.recovered_from_id IS NULL
+                AND julianday(a.started_at) BETWEEN julianday(:started_at) - 1 AND julianday(:started_at)
+                AND julianday(s.captured_at) BETWEEN julianday(:started_at) - 1 AND julianday(:started_at)
+            ORDER BY julianday(s.captured_at) DESC, a.id DESC, s.id DESC
+        """, dict(target))
+        latest = None
+        for page in rows:
+            # 차단된 주소나 서로 다른 탭이 섞인 후보에서 남은 주소 하나를 임의 선택하지 않는다.
+            if (page["url_reduced"] or page["browser"] != browser or not page["page_title"].strip()
+                    or page["page_title"] not in target["window_title"] or policy.contains_sensitive_data(page["page_title"])
+                    or policy.is_blocked(page["application"], target["process_name"])
+                    or (latest and latest["url"] != page["url"])):
+                return None
+            if latest is None:
+                latest = page
+        if latest is None:
+            return None
+        url = latest["url"]
+        if (policy.visible_browser_url(browser, url) != url or policy.contains_sensitive_data(unquote(url))
+                or is_legacy_article_viewer(url)):
+            return None
+        return latest
+
+    def browser_recovery(self, record_id: int, policy: PrivacyPolicy,
+                         confirmation: dict | None = None) -> dict | None:
+        """후보만 조회하거나, 쓰기 잠금 안에서 다시 확인한 이전 자료를 독립된 출처로 복사한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE" if confirmation is not None else "BEGIN")
+                target = connection.execute("""
+                    SELECT id, application, process_name, process_id, window_title, started_at, original_file_path
+                    FROM activity_records WHERE id = ?
+                """, (record_id,)).fetchone()
+                if target is None:
+                    raise LookupError("Missing activity record")
+                # 이전 기록에는 확장의 시크릿 탭 여부가 없으므로 제목에 표시가 남아 있으면 제외한다.
+                title = target["window_title"].casefold()
+                private_markers = ("[redacted]", "incognito", "inprivate", "시크릿 모드", "시크릿 창")
+                if (policy.collection_paused or policy.is_blocked(target["application"], target["process_name"])
+                        or any(marker in title for marker in private_markers) or policy.contains_sensitive_data(title)
+                        or target["original_file_path"]):
+                    return None
+                linked = connection.execute("""
+                    SELECT s.recovered_from_id, s.url, s.browser, c.id IS NOT NULL AS has_content
+                    FROM record_browser_sources l JOIN browser_source_records s ON s.id = l.source_id
+                    LEFT JOIN browser_content_records c ON c.browser_source_id = s.id
+                    WHERE l.record_id = ? ORDER BY s.id DESC LIMIT 1
+                """, (record_id,)).fetchone()
+                if linked:
+                    # 첫 성공 응답이 유실돼 같은 요청을 보내더라도 자동 연결과 기존 본문은 건드리지 않는다.
+                    if (confirmation and linked["recovered_from_id"] == confirmation["source_id"]
+                            and linked["url"] == confirmation["url"]
+                            and bool(linked["has_content"]) == confirmation["has_content"]
+                            and policy.visible_browser_url(linked["browser"], linked["url"]) == linked["url"]):
+                        return confirmation
+                    return None
+                # 구형 데이터베이스의 문서 연결과 검색 출처만 남아 있는 작업도 보존한다.
+                if connection.execute("""
+                    SELECT 1 FROM record_document_sources WHERE record_id = :id
+                    UNION ALL SELECT 1 FROM search_sources WHERE context_id = :id LIMIT 1
+                """, {"id": record_id}).fetchone():
+                    return None
+                page = self._prior_browser_source(connection, target, policy)
+                if page is None:
+                    return None
+                body = connection.execute("""
+                    SELECT content_text, captured_at, truncated FROM browser_content_records
+                    WHERE browser_source_id = ? AND julianday(captured_at) BETWEEN julianday(?) AND julianday(?)
+                """, (page["id"], page["captured_at"], target["started_at"])).fetchone()
+                has_content = bool(body and body["content_text"].strip()
+                                   and not policy.contains_sensitive_data(body["content_text"]))
+                candidate = {"source_id": page["id"], "url": page["url"], "has_content": has_content}
+                if confirmation is None:
+                    return candidate
+                if confirmation != candidate:
+                    return None
+                new_id = connection.execute("""
+                    INSERT INTO browser_source_records(browser, url, page_title, captured_at, recovered_from_id)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (page["browser"], page["url"], page["page_title"], page["captured_at"], page["id"])).lastrowid
+                connection.execute("INSERT INTO record_browser_sources VALUES (?, ?)", (record_id, new_id))
+                if has_content:
+                    # 확보 시각은 이전 캡처를 유지하고 다음 검색 때 새 작업 ID로 본문을 색인한다.
+                    connection.execute("""
+                        INSERT INTO browser_content_records(browser_source_id, content_text, captured_at, truncated)
+                        VALUES (?, ?, ?, ?)
+                    """, (new_id, body["content_text"], body["captured_at"], body["truncated"]))
+                return candidate
+        finally:
+            connection.close()
+
+    def restore_browser_url(self, record_id: int, source_id: int, expected_url: str,
+                            corrected_url: str, *, active_title: str | None = None,
+                            captured_at: str | None = None) -> bool:
+        """본문 없는 출처의 이전 주소를 확인하고 같은 작업·출처에 기사의 위치를 복원한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                # 활성 탭 재확인은 사용자가 출처를 지정하지 않으므로 작업 내 유일한 같은 제목만 허용한다.
+                updated = connection.execute("""
+                    UPDATE browser_source_records SET url=:url, url_reduced=0, captured_at=COALESCE(:captured_at, captured_at)
+                    WHERE id=:source_id AND url=:previous
+                        AND EXISTS (SELECT 1 FROM record_browser_sources
+                                    WHERE source_id=:source_id AND record_id=:record_id)
+                        AND (:title IS NULL OR (url_reduced=0 AND page_title=:title AND NOT EXISTS (
+                            SELECT 1 FROM record_browser_sources WHERE source_id<>:source_id AND record_id=:record_id)))
+                        AND NOT EXISTS (SELECT 1 FROM browser_content_records WHERE browser_source_id=:source_id)
+                        AND NOT EXISTS (SELECT 1 FROM search_sources WHERE browser_source_id=:source_id)
+                """, {"url": corrected_url, "captured_at": captured_at, "source_id": source_id,
+                      "previous": expected_url, "title": active_title, "record_id": record_id})
+                if updated.rowcount == 1 or active_title is not None:
+                    return updated.rowcount == 1
+                # 먼저 성공한 수동 요청의 재전송은 새로 생긴 본문이나 수집 시각을 건드리지 않는다.
+                return connection.execute("""
+                    SELECT 1 FROM record_browser_sources l JOIN browser_source_records b ON b.id=l.source_id
+                    WHERE l.record_id=? AND l.source_id=? AND b.url=?
+                """, (record_id, source_id, corrected_url)).fetchone() is not None
         finally:
             connection.close()
 
@@ -1500,6 +1799,24 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
+    def unchanged_browser_capture(self, source_id: int, record_id: int | None,
+                                  text: str, truncated: bool) -> dict | None:
+        """같은 출처·본문·잘림 상태에 유효한 색인이 있으면 캡처 시각과 청크를 유지한다."""
+        connection = self._connect()
+        try:
+            row = connection.execute("""
+                SELECT body.id, body.browser_source_id, body.captured_at, source.id AS search_source_id
+                FROM browser_content_records body JOIN search_sources source
+                    ON source.browser_source_id=body.browser_source_id
+                WHERE body.browser_source_id=? AND source.context_id IS ? AND body.content_text=?
+                    AND body.truncated=? AND EXISTS (
+                        SELECT 1 FROM search_chunks chunk WHERE chunk.search_source_id=source.id
+                    )
+            """, (source_id, record_id, text, int(truncated))).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            connection.close()
+
     def get_browser_content_record(
         self,
         browser_source_id: int,
@@ -1590,6 +1907,14 @@ class ActivityStore(ActivityDeletionMixin):
                 connection.execute("UPDATE document_records SET stored_file_path=?, original_file_path=? WHERE id=?",
                                    (stored_file_path, original_file_path, source_id))
                 if activity_record_id is not None:
+                    if original_file_path:
+                        connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=? "
+                                           "AND original_file_path IS NULL", (original_file_path, activity_record_id))
+                        # 같은 원본을 다시 업로드한 경우에만 실패 표시를 해제한다.
+                        connection.execute("DELETE FROM document_refresh_failures WHERE record_id=? "
+                                           "AND EXISTS (SELECT 1 FROM activity_records WHERE id=? "
+                                           "AND original_file_path=?)",
+                                           (activity_record_id, activity_record_id, original_file_path))
                     connection.execute("INSERT INTO record_document_sources VALUES (?, ?)",
                                        (activity_record_id, source_id))
                 return source_id
@@ -2044,7 +2369,7 @@ class ActivityStore(ActivityDeletionMixin):
         limit: int = 20,
         privacy_policy=None,
     ) -> tuple[list[ContextRecord], bool]:
-        """Search saved activity and browser metadata without returning content."""
+        """작업에 연결된 출처를 한 행으로 표시하고 독립 웹 자료는 출처 ID로 검색한다."""
         if source_type not in {"all", "web", "document", "pdf", "docx"}:
             raise ValueError("unsupported source_type")
         if sort not in {"recent", "oldest"}:
@@ -2069,162 +2394,112 @@ class ActivityStore(ActivityDeletionMixin):
         normalized_process = process_name.casefold()
         connection = self._connect()
         results: list[tuple[ContextRecord, datetime]] = []
+        matched_ids: set[str] = set()
         try:
-            # Pick the latest document for each activity so one activity ID never
-            # appears more than once in the ContextRecord response.
-            if source_type in {"all", "document", "pdf", "docx"}:
-                rows = connection.execute(
-                    """
-                    SELECT
-                        a.id, a.application, a.process_name, a.window_title,
-                        a.started_at, a.ended_at, a.active_duration_ms,
-                        COALESCE(d.original_file_path,d.file_path) AS file_path, d.file_type
-                    FROM activity_records AS a
-                    LEFT JOIN document_records AS d
-                      ON d.id = (
-                        SELECT d2.id
-                        FROM document_records AS d2
-                        WHERE d2.context_id = a.id
-                        ORDER BY d2.captured_at DESC, d2.id DESC
-                        LIMIT 1
-                      )
-                    ORDER BY a.id ASC
-                    """
-                ).fetchall()
-
-                for row in rows:
-                    file_type = (row["file_type"] or "").lower().lstrip(".")
-                    has_document = (
-                        file_type in {"pdf", "docx"} and bool(row["file_path"])
+            # 링크가 있는 출처는 실제 작업의 후보로만 조회한다. 링크 없는 웹 자료는
+            # 별도 ID로 남겨 같은 제목·주소의 다른 방문과 섞이지 않게 한다.
+            rows = connection.execute(
+                """
+                WITH candidates(record_id, source_id) AS (
+                    SELECT record_id, source_id FROM record_browser_sources
+                    UNION ALL
+                    -- 웹 주소를 차단해도 별도로 연결한 파일은 검색할 수 있다.
+                    SELECT a.id, NULL FROM activity_records a
+                    WHERE :include_activity AND (
+                        a.original_file_path IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM record_document_sources d WHERE d.record_id = a.id)
+                        OR NOT EXISTS (SELECT 1 FROM record_browser_sources b WHERE b.record_id = a.id)
                     )
-                    if source_type in {"document", "pdf", "docx"} and not has_document:
-                        continue
-                    if source_type in {"pdf", "docx"} and file_type != source_type:
-                        continue
-
-                    application = row["application"]
-                    process = row["process_name"]
-                    if (
-                        privacy_policy is not None
-                        and privacy_policy.is_blocked(application, process)
-                    ):
-                        continue
-                    title = row["window_title"]
-                    if privacy_policy is not None:
-                        title = privacy_policy.sanitize_title(title)
-                    if normalized_process and process.casefold() != normalized_process:
-                        continue
-                    if (
-                        normalized_keyword
-                        and normalized_keyword not in title.casefold()
-                    ):
-                        continue
-
-                    instant = self._search_instant(row["ended_at"])
-                    if lower is not None and instant < lower:
-                        continue
-                    if upper is not None and instant >= upper:
-                        continue
-
-                    document = (
-                        LocalDocument(
-                            file_path=row["file_path"],
-                            file_type=file_type,
-                        )
-                        if has_document
-                        else None
+                    UNION ALL
+                    SELECT NULL, b.id FROM browser_source_records b
+                    WHERE :include_standalone AND NOT EXISTS (
+                        SELECT 1 FROM record_browser_sources link WHERE link.source_id = b.id
                     )
-                    record = ContextRecord(
-                        id=str(row["id"]),
-                        application=application,
-                        process_name=process,
-                        window_title=title,
-                        started_at=row["started_at"],
-                        last_active_at=row["ended_at"],
-                        active_duration_ms=row["active_duration_ms"],
-                        foreground_count=1,
-                        browser=None,
-                        document=document,
-                    )
-                    results.append((record, instant))
+                )
+                SELECT c.record_id, c.source_id, a.application, a.process_name, a.window_title,
+                       a.started_at, a.ended_at, a.active_duration_ms, a.original_file_path,
+                       COALESCE(d.original_file_path, d.file_path) AS file_path, d.file_type,
+                       b.browser, b.url, b.page_title, b.captured_at, s.metadata_json
+                FROM candidates c
+                LEFT JOIN activity_records a ON a.id = c.record_id
+                LEFT JOIN document_records d ON d.id = (
+                    SELECT d2.id FROM record_document_sources link
+                    JOIN document_records d2 ON d2.id = link.source_id
+                    WHERE link.record_id = c.record_id ORDER BY d2.captured_at DESC, d2.id DESC LIMIT 1
+                )
+                LEFT JOIN browser_source_records b ON b.id = c.source_id
+                LEFT JOIN search_sources s ON c.record_id IS NULL AND s.browser_source_id = b.id
+                ORDER BY c.source_id DESC
+                """,
+                {"include_activity": source_type != "web", "include_standalone": source_type in {"all", "web"}},
+            )
+            for row in rows:
+                standalone = row["record_id"] is None
+                record_id = f"web-{row['source_id']}" if standalone else str(row["record_id"])
+                if record_id in matched_ids:
+                    continue
 
-            # Browser capture is independent from active-window tracking in Phase 10.
-            # Represent each saved browser page as a metadata-only ContextRecord.
-            if source_type in {"all", "web"}:
-                rows = connection.execute(
-                    """
-                    SELECT
-                        b.id, b.browser, b.url, b.page_title, b.captured_at,
-                        s.metadata_json
-                    FROM browser_source_records AS b
-                    LEFT JOIN search_sources AS s
-                      ON s.browser_source_id = b.id
-                    ORDER BY b.id ASC
-                    """
-                ).fetchall()
-
-                for row in rows:
+                application, process = row["application"], row["process_name"]
+                title = row["window_title"]
+                page = None
+                if row["source_id"] is not None:
+                    browser = row["browser"]
                     url = row["url"]
-                    if (
-                        not isinstance(url, str)
-                        or not url.lower().startswith(("http://", "https://"))
-                    ):
+                    if (browser not in {"chrome", "edge"} or not isinstance(url, str)
+                            or not url.lower().startswith(("http://", "https://"))):
                         continue
-                    browser_name = row["browser"]
-                    application = (
-                        "Google Chrome" if browser_name == "chrome"
-                        else "Microsoft Edge"
+                    browser_app, browser_process = (
+                        ("Google Chrome", "chrome.exe") if browser == "chrome"
+                        else ("Microsoft Edge", "msedge.exe")
                     )
-                    process = "chrome.exe" if browser_name == "chrome" else "msedge.exe"
-                    if (
-                        privacy_policy is not None
-                        and privacy_policy.is_blocked(application, process)
-                    ):
-                        continue
-
-                    metadata = {}
-                    if row["metadata_json"]:
-                        try:
-                            metadata = json.loads(row["metadata_json"])
-                        except (TypeError, ValueError):
-                            metadata = {}
-                    title = metadata.get("window_title") or row["page_title"]
-                    if privacy_policy is not None:
-                        title = privacy_policy.sanitize_title(title)
                     page_title = row["page_title"]
-                    if privacy_policy is not None:
+                    if privacy_policy:
+                        url = privacy_policy.visible_browser_url(browser, url)
+                        if url is None:
+                            continue
                         page_title = privacy_policy.sanitize_title(page_title)
+                    page = BrowserPage(browser, page_title, url)
+                    if standalone:
+                        application, process = browser_app, browser_process
+                        title = _standalone_window_title(row["metadata_json"], page_title)
+                if source_type == "web" and page is None:
+                    continue
+                if privacy_policy:
+                    if privacy_policy.is_blocked(application, process):
+                        continue
+                    title = privacy_policy.sanitize_title(title)
+                if normalized_process and process.casefold() != normalized_process:
+                    continue
+                if normalized_keyword not in title.casefold() and (
+                    page is None or normalized_keyword not in page.page_title.casefold()
+                ):
+                    continue
 
-                    if normalized_process and process.casefold() != normalized_process:
-                        continue
-                    if normalized_keyword and normalized_keyword not in (
-                        title.casefold() + "\n" + page_title.casefold()
-                    ):
-                        continue
+                file_type = (row["file_type"] or "").lower().lstrip(".")
+                document = (LocalDocument(row["file_path"], file_type)
+                            if file_type in {"pdf", "docx"} and row["file_path"] else None)
+                if source_type in {"document", "pdf", "docx"} and (
+                    document is None or source_type not in {"document", file_type}
+                ):
+                    continue
+                last_active = row["captured_at"] if standalone else row["ended_at"]
+                instant = self._search_instant(last_active)
+                if (lower is not None and instant < lower) or (upper is not None and instant >= upper):
+                    continue
 
-                    instant = self._search_instant(row["captured_at"])
-                    if lower is not None and instant < lower:
-                        continue
-                    if upper is not None and instant >= upper:
-                        continue
-
-                    record = ContextRecord(
-                        id=f"web-{row['id']}",
-                        application=application,
-                        process_name=process,
-                        window_title=title,
-                        started_at=row["captured_at"],
-                        last_active_at=row["captured_at"],
-                        active_duration_ms=0,
-                        foreground_count=1,
-                        browser=BrowserPage(
-                            browser=browser_name,
-                            page_title=page_title,
-                            url=url,
-                        ),
-                        document=None,
-                    )
-                    results.append((record, instant))
+                # 같은 작업에 제목이 여러 번 수집되면 조건에 맞는 가장 최근 출처를 표시한다.
+                # 기간·정렬·조회 개수는 출처 수집 시각이 아닌 작업의 마지막 활성 시각 기준이다.
+                matched_ids.add(record_id)
+                record = ContextRecord(
+                    id=record_id, application=application, process_name=process, window_title=title,
+                    started_at=row["captured_at"] if standalone else row["started_at"],
+                    last_active_at=last_active, active_duration_ms=row["active_duration_ms"] or 0,
+                    foreground_count=1, browser=page, document=document,
+                    primary_material=PrimaryMaterial("web", page.url) if standalone and page else None,
+                    original_file_path=(privacy_policy.visible_original_path(row["original_file_path"])
+                                        if privacy_policy else row["original_file_path"]),
+                )
+                results.append((record, instant))
         finally:
             connection.close()
 
@@ -2506,6 +2781,8 @@ class ActivityStore(ActivityDeletionMixin):
                             continue
                         if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
                             continue
+                        if privacy_policy is not None and privacy_policy.is_blocked_url(url):
+                            continue
                         if not isinstance(page_title, str):
                             continue
                         browser = BrowserPage(
@@ -2599,11 +2876,12 @@ class ActivityStore(ActivityDeletionMixin):
         return [item[0] for item in ranked[:limit]], has_more
 
     def get_search_chunk_text(self, chunk_id: str) -> str | None:
-        """Return the full text of an indexed search chunk.
+        """기존 본문 조회는 같은 근거에서 텍스트만 반환한다."""
+        passage = self.get_answer_passage(chunk_id)
+        return passage[0] if passage is not None else None
 
-        This method is intended for internal RAG evidence assembly.
-        Public semantic-search responses continue to expose bounded previews.
-        """
+    def get_answer_passage(self, chunk_id: str) -> tuple[str, str | None] | None:
+        """근거 본문과 원본 경로 없이 업로드한 문서의 실제 제출 파일명을 함께 읽는다."""
         if not isinstance(chunk_id, str) or not chunk_id.strip():
             raise ValueError("chunk_id must not be empty")
 
@@ -2615,10 +2893,11 @@ class ActivityStore(ActivityDeletionMixin):
         try:
             row = connection.execute(
                 """
-                SELECT c.text
+                SELECT c.text, CASE WHEN d.original_file_path IS NULL THEN d.file_name END AS upload_name
                 FROM search_chunks AS c
                 JOIN search_sources AS s
                     ON s.id = c.search_source_id
+                LEFT JOIN document_records AS d ON d.id = s.document_id
                 WHERE c.id = ?
                 """,
                 (chunk_id,),
@@ -2627,7 +2906,7 @@ class ActivityStore(ActivityDeletionMixin):
             if row is None:
                 return None
 
-            return str(row["text"])
+            return str(row["text"]), row["upload_name"]
 
         finally:
             connection.close()

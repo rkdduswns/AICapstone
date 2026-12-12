@@ -76,8 +76,6 @@ def read_search_results(payload: bytes, expected: SearchRequest) -> SearchResult
     if data.get("request") != asdict(expected) or read_search_request(data["request"]) != expected:
         raise ValueError("Search request was not confirmed")
     records = read_context_records(data.get("records"), expected.limit)
-    if any(record.browser is not None and record.document is not None for record in records):
-        raise ValueError("Ambiguous search record source")
     more = data.get("has_more")
     if type(more) is not bool or (more and len(records) != expected.limit):
         raise ValueError("Invalid search result limit")

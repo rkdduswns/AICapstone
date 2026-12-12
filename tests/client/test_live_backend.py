@@ -5,18 +5,24 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 import uvicorn
 from docx import Document
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSettings, Qt, QUrl
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from backend.activity_store import ActivityStore
 from backend.activity_tracker import ActivityTracker
 from backend.app import create_app
 from client.application_window import ApplicationWindow
+from client.documents_client import DocumentsClient
+from client.onboarding import SetupDialog, extension_folder, unpacked_extension_id
+from client.record_details import RecordDetailsDialog
 from client.window import MainWindow
+from shared.activity import ActiveWindow
 
 
 @pytest.fixture(scope="module")
@@ -66,11 +72,57 @@ def live_backend(tmp_path):
             assert time.monotonic() < deadline
             time.sleep(0.005)
         try:
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+                # 실제 API로 첫 관측과 수집 시점을 구분한 뒤 Qt 목록을 연다.
+                assert client.get("/activity/current").json()["data"]["record_id"] is None
+                state.tick = 2.0
+                assert client.get("/activity/current").json()["data"]["record_id"]
             yield port, state, store
         finally:
             server.should_exit = True
             thread.join(timeout=5)
             assert not thread.is_alive()
+
+
+def test_installer_sets_privacy_model_and_confirms_browser(app, live_backend, tmp_path, monkeypatch):
+    """실제 Qt·HTTP·DB를 사용해 설정값과 브라우저 최종 승인이 모두 확인된 경우만 완료한다."""
+    port, _, _ = live_backend
+    settings = QSettings(str(tmp_path / "setup.ini"), QSettings.Format.IniFormat)
+    opened, models = [], []
+    monkeypatch.setattr("client.onboarding.open_setup_browser",
+                        lambda browser, link: opened.append((browser, urlsplit(link))) or True)
+    dialog = SetupDialog(port, settings)
+    dialog.model_choice.connect(models.append)
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as api:
+        desktop = {"X-ContextTrace-Client": "desktop"}
+        api.put("/privacy/paused", headers=desktop, json={"paused": True}).raise_for_status()
+        dialog.show()
+        wait_for(app, lambda: dialog.mode == "ready")
+        assert not dialog.activity.isChecked() and not dialog.clipboard.isChecked()
+        dialog._select_all()
+        dialog.browser.setCurrentText("Edge")
+        for allowed in (False, True):
+            dialog.apply_button.click()
+            wait_for(app, lambda: dialog.mode == "browser")
+            assert not settings.value("complete", False, type=bool)
+            browser, location = opened[-1]
+            ext_id = unpacked_extension_id(extension_folder())
+            assert browser == "Edge" and location.hostname == "127.0.0.1" and location.port == port
+            assert parse_qs(location.query) == {"extension": [ext_id]}
+            current = api.get("/privacy").json()["data"]["settings"]
+            assert current["clipboard_enabled"] and not current["paused"] and models[-1] is True
+            origin = {"Origin": "chrome-extension://" + ext_id}
+            grant = api.post("/browser/setup/claim", headers=origin, json={"code": location.fragment}).raise_for_status()
+            choices = grant.json()["data"]
+            assert choices["collect_urls"] is True and choices["collect_body"] is True
+            api.post("/browser/setup/complete", headers=origin,
+                     json={"receipt": choices["receipt"], "granted": allowed}).raise_for_status()
+            dialog._poll()
+            wait_for(app, lambda: dialog.mode == "ready")
+            assert settings.value("complete", False, type=bool) is allowed
+        assert opened[0][1].fragment != opened[1][1].fragment
+        assert set(settings.allKeys()) == {"browser", "ollama", "complete"}
+    dialog.close()
 
 
 @pytest.fixture
@@ -104,113 +156,69 @@ def compact_window(app, live_backend):
         app.processEvents()
 
 
+@pytest.fixture
+def pick_docx(monkeypatch, tmp_path):
+    """파일 선택기와 OS 경로만 대체하고 실제 Qt 업로드·보호 검사·본문 추출을 거친다."""
+    def prepare(editor, name, text):
+        path = tmp_path / name
+        document = Document()
+        document.add_paragraph(text)
+        document.save(path)
+        source_path = "C:\\가상 자료\\" + name
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+        # Linux의 QFile에는 실제 임시 파일을, API의 출처 필드에는 실제 형식의 Windows 경로를 준다.
+
+        def upload(local_path, record_id, **options):
+            return DocumentsClient.upload(editor.documents, local_path, record_id,
+                                          source_path=source_path, **options)
+
+        monkeypatch.setattr(editor.documents, "upload", upload)
+        return source_path
+    return prepare
+
+
 def test_compact_shell_document_link_preserves_source_and_returns_small(
-    app, compact_window, live_backend, tmp_path,
+    app, compact_window, live_backend, pick_docx,
 ):
-    """작은 창→실제 연결→명시적 문서 연결→저장 본문→작은 창 복귀를 끝까지 확인한다."""
+    """소형 창에서 선택한 작업에 원본을 지정하고 본문·작업 ID·화면 복귀를 확인한다."""
     shell = compact_window
     initial_size = shell.size()
     management = shell.management
-    assert initial_size.width() <= 480 and initial_size.height() <= 150
     assert shell.search.isVisible() and not management.isVisible()
-    assert shell.search.connection_button.text() == "연결 미확인"
     query = "가상 자료의 저장 기준을 찾아줘"
     shell.search.query.setText(query)
     shell.search.connection_button.click()
-    assert shell.management is management and management.tabs.currentIndex() == 0
+    assert management.button.isVisible() and not management.isVisible()
     management.button.click()
-    wait_for(app, lambda: shell.search.connection_button.text() == "연결됨 · 기록 가능")
+    wait_for(app, lambda: shell.search.connection_button.text() == "연결됨")
+    assert "연결됨" in management.status.text() and shell.size() == initial_size
+    shell.search.connection_button.click()
 
-    management.tabs.setCurrentWidget(management.recent)
-    wait_for(app, lambda: bool(management.recent.records))
-    record_id = management.recent.records[0].id
-    # 목록이 첫 행을 자동 선택해도 명시적인 연결 버튼을 누르기 전에는 대상이 없다.
-    assert management.documents.target_record_id is None
-    management.recent.table.selectRow(0)
-    management.recent.attach_button.click()
-    assert management.tabs.currentWidget() is management.documents
-    assert management.documents.target_record_id == record_id
-    wait_for(app, lambda: management.documents.loaded and not management.documents.busy)
-    linked = []
-    management.documents.record_linked.connect(linked.append)
-
-    path = tmp_path / "소형 창 연결.docx"
+    recent = management.recent
+    shell.management_actions[management.tabs.indexOf(recent)].trigger()
+    wait_for(app, lambda: bool(recent.records) and recent.attach_button.isEnabled())
+    record_id = int(recent.records[recent.table.currentRow()].id)
     text = "작업에 명시적으로 연결한 가상 <b>문서 원문</b>"
-    document = Document()
-    document.add_paragraph(text)
-    document.save(path)
-    # 플랫폼에 관계없이 전송 바이트와 Windows 원본 경로를 분리해 같은 출처를 대조한다.
-    source_path = r"C:\가상 자료\소형 창 연결.docx"
-    management.documents.upload(str(path), source_path=source_path)
-    wait_for(app, lambda: bool(management.documents.rows) and not management.documents.busy)
-    saved = management.documents.rows[0]
-    assert linked == [record_id]
-    assert saved.record_id == record_id and saved.file_path == source_path
-    assert saved.extracted_text == text
-    store = live_backend[2]
-    assert store.source_record_id("document", saved.id) == int(record_id)
-    assert store.get_record_document(int(record_id)).file_path == source_path
-
-    wait_for(app, lambda: any(row.id == record_id and row.document is not None
-                             for row in management.recent.records))
-    management.tabs.setCurrentWidget(management.recent)
-    index = next(i for i, row in enumerate(management.recent.records) if row.id == record_id)
-    management.recent.table.selectRow(index)
-    management.recent.detail_tabs.setCurrentWidget(management.recent.document_content)
-    wait_for(app, lambda: management.recent.document_content.text.toPlainText() == text)
-    assert source_path in management.recent.document_content.source.toPlainText()
-    assert management.recent.document_content.record_id == record_id
+    source_path = pick_docx(recent.original, "소형 창 연결.docx", text)
+    recent.manual_button.click()
+    assert recent.attach_button.isVisible() and recent.sources.url.isVisible()
+    recent.attach_button.click()
+    wait_for(app, lambda: any(row.id == str(record_id) and row.original_file_path == source_path
+                              for row in recent.records))
+    saved = live_backend[2].get_record_document(record_id)
+    assert saved.extracted_text == text and saved.original_file_path == source_path
+    assert live_backend[2].source_record_id("document", saved.id) == record_id
+    recent.detail_tabs.setCurrentWidget(recent.document_content)
+    wait_for(app, lambda: recent.document_content.text.toPlainText() == text)
+    assert source_path in recent.document_content.source.toPlainText()
+    assert recent.document_content.record_id == str(record_id)
 
     shell.back_button.click()
     app.processEvents()
     assert shell.management is management and not management.isVisible()
     assert shell.search.isVisible() and shell.search.query.text() == query
     assert shell.size() == initial_size
-    assert shell.search.connection_button.text() == "연결됨 · 기록 가능"
-
-
-def test_compact_shell_paused_upload_does_not_succeed_or_link(
-    app, compact_window, live_backend, tmp_path,
-):
-    """실제 일시정지와 403이 작은 창 상태와 저장 실패에 반영되고 연결 성공을 만들지 않는다."""
-    shell = compact_window
-    shell.search.connection_button.click()
-    management = shell.management
-    management.button.click()
-    wait_for(app, lambda: shell.search.connection_button.text() == "연결됨 · 기록 가능")
-    management.tabs.setCurrentWidget(management.recent)
-    wait_for(app, lambda: bool(management.recent.records))
-    record_id = management.recent.records[0].id
-    management.recent.attach_button.click()
-    wait_for(app, lambda: management.documents.loaded and not management.documents.busy)
-    assert management.documents.target_record_id == record_id
-    management.privacy.toggle.click()
-    wait_for(app, lambda: "일시정지" in shell.search.connection_button.text()
-             and "일시정지" in management.collection_status.text())
-
-    uploaded, linked, failures = [], [], []
-    management.documents.client.document_uploaded.connect(uploaded.append)
-    management.documents.record_linked.connect(linked.append)
-    management.documents.client.failed.connect(
-        lambda reason, status: failures.append((reason, status)),
-    )
-    path = tmp_path / "일시정지 가상 문서.docx"
-    document = Document()
-    document.add_paragraph("일시정지 상태에서 저장하면 안 되는 가상 본문")
-    document.save(path)
-    management.documents.upload(str(path), source_path=r"C:\가상 자료\일시정지 가상 문서.docx")
-    wait_for(app, lambda: not management.documents.busy)
-    assert failures == [("http", 403)]
-    assert uploaded == [] and linked == []
-    assert "문서 저장이 거부" in management.documents.notice.text()
-    assert management.documents.rows == []
-    assert management.documents.content.toPlainText() == ""
-    assert live_backend[2].get_recent_document_records() == []
-    assert live_backend[2].get_record_document(int(record_id)) is None
-    shell.back_button.click()
-    app.processEvents()
-    assert shell.search.isVisible() and shell.height() <= 150
-    assert "일시정지" in shell.search.connection_button.text()
+    assert shell.search.connection_button.text() == "연결됨"
 
 
 def test_real_activity_pause_resume_and_program_block(app, window):
@@ -256,82 +264,205 @@ def test_recent_records_and_clipboard_read_real_storage(app, window, live_backen
     client.close()
 
 
-def test_upload_docx_and_reload_real_document_list(app, window, tmp_path):
-    """실제 Qt multipart→Backend 추출→DB 저장→목록/본문 표시를 확인한다."""
-    path = tmp_path / "가상 문서.docx"
-    document = Document()
-    document.add_paragraph("가상 통합 검증 <b>일반 텍스트</b>")
-    document.save(path)
-    window.tabs.setCurrentWidget(window.documents)
-    wait_for(app, lambda: window.documents.loaded and not window.documents.busy)
-    window.documents.upload(str(path))
-    wait_for(app, lambda: len(window.documents.rows) == 1)
-    row = window.documents.rows[0]
-    assert row.file_name == path.name
-    assert row.file_type == "docx"
-    assert "<b>일반 텍스트</b>" in window.documents.content.toPlainText()
-    window.documents.refresh()
-    wait_for(app, lambda: not window.documents.busy)
-    assert len(window.documents.rows) == 1
+def test_history_reselecting_file_updates_the_same_record(app, window, live_backend, pick_docx):
+    """전체 기록에서 같은 파일을 다시 지정하면 해당 작업의 기존 본문이 교체된다."""
+    history = window.history
+    window.tabs.setCurrentWidget(history)
+    history.refresh()
+    # 새 목록이 도착하면 기존 QListWidgetItem이 삭제된다. 비동기 경계를 넘길 값은 ID뿐이다.
+    wait_for(app, lambda: history.list_client.reply is None and history.activities.currentItem() is not None)
+    record_id = history.activities.currentItem().data(Qt.ItemDataRole.UserRole)
+    history.options.click()
+    assert history.file_button.isVisible()
+    changed, failures = [], []
+    history.original.failed.connect(failures.append)
+    history.original.changed.connect(lambda rid, path: changed.append((rid, path)))
+    for text in ("이전 본문", "수정한 가상 <b>본문</b>"):
+        source_path = pick_docx(history.original, "수정할 문서.docx", text)
+        changed.clear()
+        history.file_button.click()
+        wait_for(app, lambda: bool(changed or failures))
+        assert not failures
+        assert changed == [(record_id, source_path)]
+        assert live_backend[2].get_record_document(record_id).extracted_text == text
+    assert len(live_backend[2].get_recent_document_records()) == 1
+    item = history.activities.currentItem()
+    assert item.data(Qt.ItemDataRole.UserRole) == record_id
+    history.activities.itemDoubleClicked.emit(item)
+    dialog = history.findChild(RecordDetailsDialog)
+    assert dialog.record_id == str(record_id)
+    dialog.tabs.setCurrentWidget(dialog.doc)
+    wait_for(app, lambda: text in dialog.doc.toPlainText())
+    assert source_path in dialog.doc.toPlainText()
+    wait_for(app, lambda: "chrome.exe" in dialog.info.toPlainText() and "PID 42" in dialog.info.toPlainText())
+    dialog.close()
 
 
 @pytest.mark.parametrize("paused", [True, False])
-def test_document_import_denied_by_privacy(app, window, live_backend, tmp_path, paused):
-    """일시정지와 민감 패턴의 실제 403을 업로드 성공이나 저장으로 처리하지 않는다."""
-    path = tmp_path / "가상.docx"
-    document = Document()
-    document.add_paragraph("가상 자료" if paused else "password=synthetic-denied")
-    document.save(path)
+def test_file_selection_denied_by_privacy(app, window, live_backend, pick_docx, paused):
+    """선택한 파일 업로드가 실제 403이면 원본 및 본문을 추가하지 않는다."""
+    recent = window.recent
+    window.tabs.setCurrentWidget(recent)
+    wait_for(app, lambda: bool(recent.records) and recent.attach_button.isEnabled())
+    record_id = int(recent.records[recent.table.currentRow()].id)
     if paused:
         window.privacy.client.set_paused(True)
         wait_for(app, lambda: window.privacy.state is not None and window.privacy.state.settings.paused)
-    window.tabs.setCurrentWidget(window.documents)
-    wait_for(app, lambda: window.documents.loaded and not window.documents.busy)
-    uploaded = []
-    failures = []
-    window.documents.client.document_uploaded.connect(uploaded.append)
-    window.documents.client.failed.connect(lambda reason, status: failures.append((reason, status)))
-    window.documents.upload(str(path))
-    wait_for(app, lambda: not window.documents.busy)
-    assert failures == [("http", 403)]
-    assert uploaded == []
-    assert "문서 저장이 거부" in window.documents.notice.text()
-    assert "synthetic-denied" not in window.documents.notice.text()
-    assert window.documents.rows == [] and live_backend[2].get_recent_document_records() == []
+    pick_docx(recent.original, "가상.docx", "가상 자료" if paused else "password=synthetic-denied")
+    errors, changes = [], []
+    recent.original.documents.failed.connect(lambda reason, status: errors.append((reason, status)))
+    recent.original.changed.connect(lambda *change: changes.append(change))
+    recent.manual_button.click()
+    recent.attach_button.click()
+    wait_for(app, lambda: bool(errors))
+    assert errors == [("http", 403)] and changes == []
+    assert "문서 저장이 거부" in recent.status.text()
+    assert "synthetic-denied" not in recent.status.text()
+    assert live_backend[2].get_recent_document_records() == []
+    assert live_backend[2].get_record(record_id).original_file_path is None
 
 
-def test_manual_document_link_reaches_recent_detail(app, window, tmp_path):
-    """작업 선택→문서 연결→실제 업로드→최근 기록의 저장 본문 조회를 끝까지 실행한다."""
-    window.tabs.setCurrentWidget(window.recent)
-    wait_for(app, lambda: bool(window.recent.records))
-    record_id = window.recent.records[0].id
-    window.recent.table.selectRow(0)
-    window.recent.attach_button.click()
-    assert window.tabs.currentWidget() is window.documents
-    assert window.documents.target_record_id == record_id
-    wait_for(app, lambda: window.documents.loaded and not window.documents.busy)
-    path = tmp_path / "연결 검증.docx"
-    document = Document()
-    document.add_paragraph("작업에 연결한 가상 <b>원문</b>")
-    document.save(path)
-    # Linux에서는 파일 바이트와 Windows 선택 경로만 분리 주입하고 HTTP/추출/저장은 실제 사용한다.
-    source_path = r"C:\가상 자료\연결 검증.docx"
-    window.documents.upload(str(path), source_path=source_path)
-    wait_for(app, lambda: bool(window.documents.rows) and not window.documents.busy)
-    assert window.documents.rows[0].record_id == record_id
-    assert window.documents.rows[0].file_path == source_path
-    wait_for(app, lambda: any(row.id == record_id and row.document is not None
-                             for row in window.recent.records))
-    window.tabs.setCurrentWidget(window.recent)
-    index = next(i for i, row in enumerate(window.recent.records) if row.id == record_id)
-    window.recent.table.selectRow(index)
-    window.recent.detail_tabs.setCurrentWidget(window.recent.document_content)
-    wait_for(app, lambda: window.recent.document_content.text.toPlainText()
-             == "작업에 연결한 가상 <b>원문</b>")
-    assert source_path in window.recent.document_content.source.toPlainText()
+def test_recover_previous_visit_only_after_confirming_selected_task(app, window, live_backend, monkeypatch):
+    """확인을 취소하거나 작업을 바꾸면 복구하지 않고, 승인하면 선택한 작업에만 복사한다."""
+    _, state, store = live_backend
+    browser = ActiveWindow("chrome.exe", "chrome.exe", 42, state.title)
+    url = "https://example.test/notes"
+    first = store.save_browser_source_record("chrome", url, state.title, "2026-10-21T00:00:02Z", 1)
+    store.save_browser_content_record(first, "이전 방문 원문", "2026-10-21T00:00:03Z")
+    second = store.save_record(browser, "2026-10-21T00:00:04Z", "2026-10-21T00:00:07Z", 3000)
+    history = window.history
+    window.tabs.setCurrentWidget(history)
+    history.refresh()
+    wait_for(app, lambda: history.activities.count() == 2)
+    history.activities.setCurrentRow(0)
+    wait_for(app, history.recovery.isVisible)
+
+    def cancel(_parent, _title, message, *_):
+        assert url in message and "본문" in message and f"#{second}" in message
+        return QMessageBox.StandardButton.No
+
+    def select_another(*_):
+        history.activities.setCurrentRow(1)
+        return QMessageBox.StandardButton.Yes
+
+    for action in (cancel, select_another):
+        monkeypatch.setattr(QMessageBox, "question", action)
+        history.recovery.click()
+        assert history.recovery.write.reply is None and store.get_record_browser(second) is None
+    assert not history.recovery.isVisible()
+    history.activities.setCurrentRow(0)
+    wait_for(app, history.recovery.isVisible)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    history.recovery.click()
+    wait_for(app, lambda: url in history.material_urls and history.material_record_id == second)
+    assert not history.recovery.isVisible() and history.activities.currentRow() == 0
+    assert store.get_record_browser(1).id == first
+    copy = store.get_record_browser(second)
+    assert copy.id != first and copy.url == url
+    assert store.get_browser_content_record(copy.id).content_text == "이전 방문 원문"
 
 
-def test_browser_capture_reaches_recent_web_detail(app, window, live_backend):
+@pytest.mark.parametrize("view", ["history", "recent"])
+@pytest.mark.parametrize("already_linked", [True, False])
+def test_revisited_browser_record_gets_late_link_without_reopening(app, window, live_backend, view, already_linked):
+    """같은 창·제목의 두 번째 작업만 늦게 연결돼도 목록과 선택을 직접 갱신한다."""
+    store = live_backend[2]
+    browser = ActiveWindow("chrome.exe", "chrome.exe", 42, "가상 조사 자료")
+    previous = "https://example.test/first"
+    store.save_browser_source_record("chrome", previous, browser.window_title, "2026-10-21T00:00:02Z", 1)
+    when = "2026-10-21T00:00:04Z"
+    another = store.save_record(browser, when, "2026-10-21T00:00:06Z", 2000)
+    address = "https://example.test/revisited"
+    if already_linked:
+        source = store.save_browser_source_record("chrome", address, browser.window_title, when, another)
+    listing = getattr(window, view)
+    listing.pending_browser.retry.setInterval(300)
+    window.tabs.setCurrentWidget(listing)
+    if view == "history":
+        listing.refresh()
+        wait_for(app, lambda: listing.activities.count() == 2 and listing.material_client.reply is None)
+        listing.activities.setCurrentRow(1)
+        wait_for(app, lambda: listing.material_record_id == 1)
+
+        def link_at(row):
+            return listing.activities.item(row).toolTip()
+    else:
+        wait_for(app, lambda: len(listing.records) == 2)
+        listing.table.selectRow(1)
+
+        def link_at(row):
+            return listing.table.item(row, 4).text()
+
+    if not already_linked:
+        assert link_at(0) in ("", "—") and link_at(1) == previous
+        source = store.save_browser_source_record("chrome", address, browser.window_title, when, another)
+    wait_for(app, lambda: address == link_at(0), timeout=3)
+    assert link_at(1) == previous
+    assert listing.selection_label.text() == "선택한 작업 #1"
+    if view == "history":
+        listing.activities.setCurrentRow(0)
+        wait_for(app, lambda: address in listing.material_urls)
+    else:
+        listing.table.selectRow(0)
+        wait_for(app, lambda: listing.web_content.loaded)
+        assert listing.open_url_button.isEnabled() and address in listing.detail.toPlainText()
+    store.save_browser_content_record(source, "재방문 본문", "2026-10-21T00:00:07Z")
+    if view == "history":
+        wait_for(app, lambda: bool(listing.materials.body_targets), timeout=3)
+    else:
+        wait_for(app, lambda: listing.web_content.text.toPlainText() == "재방문 본문", timeout=3)
+    assert not listing.pending_browser.retry.isActive()
+
+
+@pytest.mark.parametrize("kind", ["web", "file"])
+def test_late_source_updates_open_detail_and_reopened_record(app, window, live_backend, tmp_path, kind):
+    """목록과 상세를 연 뒤 도착한 출처가 보이고, 다시 열면 HTTP 응답 전에도 링크가 보인다."""
+    if kind == "web":
+        listing = window.recent
+        window.tabs.setCurrentWidget(listing)
+        wait_for(app, lambda: listing.table.currentRow() >= 0)
+        def open_detail():
+            listing.table.cellDoubleClicked.emit(listing.table.currentRow(), 0)
+        def source_in_list(value):
+            return listing.table.item(listing.table.currentRow(), 4).text() == value
+    else:
+        listing = window.history
+        window.tabs.setCurrentWidget(listing)
+        wait_for(app, lambda: listing.activities.currentItem() is not None)
+        def open_detail():
+            listing.activities.itemDoubleClicked.emit(listing.activities.currentItem())
+        def source_in_list(value):
+            return value in listing.activities.currentItem().text()
+    open_detail()
+    dialog = listing.findChild(RecordDetailsDialog)
+    dialog.material_timer.setInterval(30)
+    dialog.tabs.setCurrentWidget(dialog.materials)
+    wait_for(app, lambda: "연결된 자료가 없습니다" in dialog.materials.toPlainText())
+    with httpx.Client(base_url=f"http://127.0.0.1:{live_backend[0]}", trust_env=False) as client:
+        if kind == "web":
+            source = "https://example.test/late-source"
+            response = client.post("/browser/source", headers={"Authorization": "Bearer live-test-token"},
+                                   json={"browser": "chrome", "record_id": dialog.record_id,
+                                         "page_title": "가상 조사 자료", "url": source})
+        else:
+            path = tmp_path / "가상 원본.txt"
+            path.write_text("자료", encoding="utf-8")
+            source = str(path)
+            response = client.put(f"/records/{dialog.record_id}/original-file",
+                                  headers={"X-ContextTrace-Client": "desktop"},
+                                  json={"file_path": source, "previous": None})
+        assert response.status_code == 200
+    wait_for(app, lambda: source in dialog.materials.toPlainText() and source_in_list(source))
+    assert dialog.info.toPlainText().startswith("연결 자료 1 · " + source)
+    dialog.close()
+    wait_for(app, lambda: listing.findChild(RecordDetailsDialog) is None)
+    open_detail()
+    reopened = listing.findChild(RecordDetailsDialog)
+    reopened.tabs.setCurrentWidget(reopened.materials)
+    assert source in reopened.materials.toPlainText() and reopened.materials.targets
+
+
+def test_browser_capture_reaches_recent_web_detail(app, window, live_backend, monkeypatch):
     """실제 브라우저 수신 HTTP에 보낸 출처와 본문을 Qt 상세 화면까지 같은 ID로 조회한다."""
     with httpx.Client(base_url=f"http://127.0.0.1:{live_backend[0]}", trust_env=False) as client:
         rid = client.get("/activity/current").json()["data"]["record_id"]
@@ -345,6 +476,9 @@ def test_browser_capture_reaches_recent_web_detail(app, window, live_backend):
             json={"browser_source_id": sid, "content_text": "저장한 가상 웹 <b>본문</b>",
                   "truncated": False}
         ).status_code == 200
+    url = "https://example.test/research"
+    window.history.refresh()
+    wait_for(app, lambda: url in window.history.material_urls)
     window.tabs.setCurrentWidget(window.recent)
     wait_for(app, lambda: any(row.id == rid and row.browser is not None
                              for row in window.recent.records))
@@ -355,3 +489,81 @@ def test_browser_capture_reaches_recent_web_detail(app, window, live_backend):
              == "저장한 가상 웹 <b>본문</b>")
     assert "https://example.test/research" in window.recent.web_content.source.toPlainText()
     assert "private=query" not in window.recent.web_content.source.toPlainText()
+
+    # 더블클릭 창은 실제 열기 동작도 저장된 주소를 명시적으로 누른 경우에만 수행한다.
+    opened = []
+    monkeypatch.setattr("client.material_links.QDesktopServices.openUrl",
+                        lambda url: opened.append(url.toString()) or True)
+    window.recent.table.cellDoubleClicked.emit(index, 0)
+    dialog = window.recent.findChild(RecordDetailsDialog)
+    dialog.tabs.setCurrentWidget(dialog.materials)
+    wait_for(app, lambda: url in dialog.materials.toPlainText())
+    assert opened == [] and f'href="{url}"' in dialog.materials.toHtml()
+    dialog.materials.anchorClicked.emit(QUrl(url))
+    assert opened == [url]
+    # 규칙이 적용되면 열린 상세 창과 옛 본문·링크를 폐기하고 같은 작업을 다시 표시한다.
+    closed = []
+    dialog.finished.connect(closed.append)
+    window.privacy.block_url(url)
+    wait_for(app, lambda: closed and "URL 차단을 적용" in window.block_notice.text()
+             and window.recent.loaded and window.history.material_record_id == int(rid))
+    selected = window.recent.records[window.recent.table.currentRow()]
+    assert selected.id == rid and selected.browser is None
+    assert not window.recent.web_content.open_button.isEnabled()
+    assert not window.recent.web_content.text.toPlainText()
+    assert url not in window.recent.detail.toPlainText()
+    assert not window.history.material_urls and url not in window.history.materials.toPlainText()
+
+    # 차단 후 저장 본문 조회와 같은 페이지의 재수집도 실제 서버가 거절한다.
+    with httpx.Client(base_url=f"http://127.0.0.1:{live_backend[0]}", trust_env=False) as client:
+        assert client.get("/records/web-content", params={"record_id": rid}).status_code == 403
+        retry = client.post("/browser/source", headers=headers, json={
+            "browser": "chrome", "record_id": rid, "page_title": "가상 조사 자료", "url": url + "?next=1",
+        })
+        assert retry.status_code == 403
+
+
+def test_linked_body_actions_read_the_selected_capture(app, window, live_backend, monkeypatch):
+    """같은 작업·주소에 본문 두 개와 URL만 있는 자료를 두고 클릭한 출처의 원문만 연다."""
+    history = window.history
+    window.tabs.setCurrentWidget(history)
+    wait_for(app, lambda: history.activities.currentItem() is not None)
+    record_id = history.activities.currentItem().data(Qt.ItemDataRole.UserRole)
+    store = live_backend[2]
+    url = "https://example.test/report"
+    sources = []
+    for index, (title, address, body) in enumerate([
+        ("초안", url, "첫 번째 저장 본문"), ("개정", url, "두 번째 저장 본문"),
+        ("주소만 연결", "https://example.test/links", None),
+    ]):
+        when = f"2026-10-21T00:00:0{index}Z"
+        sid = store.save_browser_source_record("chrome", address, title, when, record_id)
+        if body:
+            store.save_browser_content_record(sid, body, when)
+        sources.append(sid)
+    history.refresh()
+    wait_for(app, lambda: len(history.materials.body_targets) == 2 and
+             "https://example.test/links" in history.materials.toPlainText())
+    assert "URL만 저장됨" in history.materials.toPlainText()
+    opened = []
+    monkeypatch.setattr("client.material_links.QDesktopServices.openUrl", lambda target: opened.append(target) or True)
+    def open_body(links, source_id):
+        action = next(url for url, (_, sid, _) in links.body_targets.items() if sid == source_id)
+        links.anchorClicked.emit(action)
+    open_body(history.materials, sources[0])
+    dialog = history.findChild(RecordDetailsDialog)
+    wait_for(app, lambda: "첫 번째 저장 본문" in dialog.web.toPlainText())
+    assert dialog.tabs.currentWidget() is dialog.web and "두 번째 저장 본문" not in dialog.web.toPlainText()
+    dialog.tabs.setCurrentWidget(dialog.materials)
+    wait_for(app, lambda: len(dialog.materials.body_targets) == 2)
+    open_body(dialog.materials, sources[1])
+    wait_for(app, lambda: "두 번째 저장 본문" in dialog.web.toPlainText())
+    assert "첫 번째 저장 본문" not in dialog.web.toPlainText() and not opened
+    # 선택한 본문을 닫고 최신 본문 탭을 다시 열면 URL만 저장된 최신 자료를 독립적으로 조회한다.
+    dialog.tabs.setCurrentWidget(dialog.info)
+    dialog.tabs.setCurrentWidget(dialog.web)
+    wait_for(app, lambda: "저장된 웹 본문이 없습니다" in dialog.web.toPlainText())
+    store.save_browser_content_record(sources[2], "나중에 도착한 본문", "2026-10-21T00:00:03Z")
+    dialog.tabs.setCurrentWidget(dialog.info)
+    dialog.tabs.setCurrentWidget(dialog.web)
+    wait_for(app, lambda: "나중에 도착한 본문" in dialog.web.toPlainText())

@@ -7,7 +7,7 @@ from PySide6.QtCore import QObject, Signal
 
 from client.document_values import read_document
 from client.json_request import JsonRequest
-from client.time_values import parse_timestamp
+from client.time_values import format_timestamp, parse_timestamp
 from shared.document import (
     MAX_DOCUMENT_CONTENT_LENGTH,
     RECORD_DOCUMENT_CONTENT_PATH,
@@ -22,8 +22,12 @@ class DocumentSourceChangedError(ValueError):
     """목록 조회 후 같은 작업의 파일 출처가 바뀌어 출처를 다시 확인해야 하는 경우."""
 
 
+class DocumentRefreshFailedError(ValueError):
+    """출처는 남았지만 원본을 다시 읽지 못해 저장된 본문을 사용할 수 없는 경우."""
+
+
 def read_record_document_content(
-    payload: bytes, record_id: str, document: LocalDocument,
+    payload: bytes, record_id: str, document: LocalDocument | None,
 ) -> RecordDocumentContent:
     """작업 ID와 파일 경로/유형을 함께 검사해 선택한 출처의 저장 본문만 반환한다.
 
@@ -40,6 +44,12 @@ def read_record_document_content(
             or data.get("record_id") != record_id or "content" not in data):
         raise ValueError("Incompatible document content response")
     content = data["content"]
+    if data.get("document_refresh_failed") is True:
+        if content is not None:
+            raise ValueError("Unexpected content after failed refresh")
+        previous = data.get("document_last_success_at")
+        when = f" · 마지막 성공 {format_timestamp(previous)}" if previous is not None else ""
+        raise DocumentRefreshFailedError(f"문서 갱신 실패{when} · 원본을 다시 선택해 주세요.")
     if content is None:
         return RecordDocumentContent(record_id, None)
     if not isinstance(content, dict):
@@ -47,7 +57,8 @@ def read_record_document_content(
     source = read_document(content.get("document"))
     if source is None:
         raise ValueError("Missing document source")
-    if source != document:
+    # 전체 기록에는 비교할 출처가 없을 수 있다. 응답의 작업 ID와 출처 형식은 항상 검사한다.
+    if document is not None and source != document:
         raise DocumentSourceChangedError("Document source changed")
     text, truncated = content.get("text"), content.get("truncated")
     if (not isinstance(text, str) or not text.strip() or len(text) > MAX_DOCUMENT_CONTENT_LENGTH
@@ -72,7 +83,7 @@ class DocumentContentClient(JsonRequest):
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
-    def fetch(self, record_id: str, document: LocalDocument) -> None:
+    def fetch(self, record_id: str, document: LocalDocument | None) -> None:
         """파일 경로를 요청에 넣지 않고 loopback에 인코딩한 작업 ID만 보낸다."""
         self.close()
         self.record_id, self.document = record_id, document
@@ -80,10 +91,13 @@ class DocumentContentClient(JsonRequest):
 
     def _received(self, payload: bytes) -> None:
         """취소된 요청은 무시하고 출처 변경과 일반 계약 오류를 구분해 안내한다."""
-        if self.record_id is None or self.document is None:
+        if self.record_id is None:
             return
         try:
             result = read_record_document_content(payload, self.record_id, self.document)
+        except DocumentRefreshFailedError as exc:
+            self.content_failed.emit(str(exc))
+            return
         except DocumentSourceChangedError:
             self.content_failed.emit("파일 출처가 변경되었습니다. 최근 기록을 새로고침해 주세요.")
             return
