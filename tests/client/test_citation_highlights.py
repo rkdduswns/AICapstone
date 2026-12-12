@@ -27,11 +27,25 @@ def test_highlights_only_the_sentence_with_the_selected_citation(text, number, e
 
 
 @pytest.mark.parametrize("marker", ["[1, 2]", "[1,2]", "[1][2]", "[1] [2]", "[1]\t[2]"])
-def test_grouped_citations_connect_the_same_sentence_to_each_evidence(marker):
-    """하나의 문장을 함께 뒷받침하는 근거는 같은 인용 묶음 범위를 사용한다."""
-    text = f"같은 문장을 뒷받침합니다. {marker}"
+def test_grouped_citations_only_identify_the_selected_number(marker):
+    """문장 끝에 번호가 모이면 마지막 문장의 출처를 임의로 단정하지 않는다."""
+    text = f"집결지는 단풍고래 자료실입니다. 공연은 저녁 7시에 시작합니다.{marker}"
     for number in (1, 2):
-        assert citation_spans(text, number, 2) == [(0, len(text))]
+        expected = str(number) if "," in marker else f"[{number}]"
+        assert [text[a:b] for a, b in citation_spans(text, number, 2)] == [expected]
+
+
+@pytest.mark.parametrize(("marker", "number", "expected"), [
+    ("[1, 10]", 1, ["1"]), ("[1, 10]", 10, ["10"]),
+    ("[1, 20]", 1, ["1"]), ("[1][20]", 1, ["[1]"]),
+    ("[2, 1] [3]", 3, ["[3]"]), ("[2, 1] [3]", 1, ["1"]),
+    ("[1][2] 장소 설명.[1]", 1, ["[1]", "장소 설명.[1]"]),
+    ("[2][1]\n시간 설명.[2]", 2, ["[2]", "시간 설명.[2]"]),
+])
+def test_selected_citation_offsets_in_mixed_groups(marker, number, expected):
+    """두 자리 번호, 범위 밖 번호, 인접한 별도 문장을 구별한다."""
+    text = "🙂 장소입니다.시각입니다." + marker
+    assert [text[a:b] for a, b in citation_spans(text, number, 10)] == expected
 
 
 def test_repeated_citation_highlights_each_sentence_without_changing_text():

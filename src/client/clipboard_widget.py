@@ -31,17 +31,11 @@ class ClipboardWidget(QWidget):
         self.client.entries_received.connect(self._show_entries)
         self.client.entries_failed.connect(self._show_error)
         layout = QVBoxLayout(self)
-        header = QHBoxLayout()
         self.status = QLabel("작업 기록을 선택해 주세요.")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.button = QPushButton("복사 텍스트 새로고침")
-        self.button.setEnabled(False)
-        self.button.clicked.connect(self.refresh)
-        header.addWidget(self.status, 1)
-        header.addWidget(self.button)
-        layout.addLayout(header)
+        layout.addWidget(self.status)
         self.selector = QComboBox()
         self.selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.selector.currentIndexChanged.connect(self._select_entry)
@@ -70,21 +64,12 @@ class ClipboardWidget(QWidget):
         self._clear_entries()
         self.updated_at.setText("마지막 정상 조회: 없음")
         self.status.setText("복사 텍스트 조회 대기" if record_id else "작업 기록을 선택해 주세요.")
-        self.button.setEnabled(record_id is not None)
 
     def load_if_needed(self) -> None:
-        """탭 최초 진입 시 요청하며 정상 수신 뒤에는 수동 새로고침을 사용한다."""
-        if not self.loaded:
-            self.refresh()
-
-    def refresh(self) -> None:
-        """중복 조회를 막고 요청 전에 기존 본문을 지운다."""
-        if self.record_id is None or self.client.reply is not None:
+        """작업마다 처음 열 때만 읽고, 실패한 경우 탭에 다시 들어오면 재시도한다."""
+        if self.loaded or self.record_id is None or self.client.reply is not None:
             return
-        self._clear_entries()
-        self.loaded = False
         self.status.setText("복사 텍스트 조회 중")
-        self.button.setEnabled(False)
         self.client.fetch(self.record_id)
 
     def _load_older(self) -> None:
@@ -92,7 +77,6 @@ class ClipboardWidget(QWidget):
         if self.record_id is None or self.next_cursor is None or self.client.reply is not None:
             return
         self.more_button.setEnabled(False)
-        self.button.setEnabled(False)
         self.status.setText("이전 복사 텍스트 조회 중")
         self.client.fetch(self.record_id, self.next_cursor)
 
@@ -105,7 +89,7 @@ class ClipboardWidget(QWidget):
             known_ids = {entry.id for entry in self.entries}
             if any(entry.id in known_ids for entry in result.entries) or (
                     result.next_cursor is not None and result.next_cursor == self.next_cursor):
-                self._show_error("이전 복사 항목이 중복되었습니다. 새로고침해 주세요.")
+                self._show_error("이전 복사 항목이 중복되었습니다.")
                 return
         self.entries.extend(result.entries)
         self.next_cursor = result.next_cursor
@@ -129,7 +113,6 @@ class ClipboardWidget(QWidget):
         self.status.setText(message)
         self.updated_at.setText("마지막 정상 조회: "
                                + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm"))
-        self.button.setEnabled(True)
         self.more_button.setVisible(self.next_cursor is not None)
         self.more_button.setEnabled(self.next_cursor is not None)
 
@@ -150,5 +133,4 @@ class ClipboardWidget(QWidget):
         """빈 결과와 실패를 구분하고 사용자가 다시 요청할 수 있게 한다."""
         self._clear_entries()
         self.loaded = False
-        self.status.setText(message)
-        self.button.setEnabled(self.record_id is not None)
+        self.status.setText(f"{message} 복사 텍스트 탭을 다시 열면 재시도합니다.")

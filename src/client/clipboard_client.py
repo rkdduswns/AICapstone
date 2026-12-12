@@ -88,15 +88,15 @@ class ClipboardClient(JsonRequest):
         self.entries_received.emit(result)
 
     def _failed(self, reason: str, status: int) -> None:
-        """본문 대신 공개 가능한 실패 사유만 알리고 수동 새로고침으로 복구한다."""
+        """복사 내용이나 응답 본문을 제외한 실패 사유만 전달한다."""
         if reason == "http" and status == 404:
-            message = "조회 불가 — 기능 미지원 또는 삭제된 기록입니다. 최근 기록을 새로고침해 주세요."
+            message = "조회 불가 — 기능 미지원 또는 삭제된 기록입니다."
         else:
             message = {
-                "timeout": "복사 텍스트 조회 시간 초과 — 다시 확인해 주세요.",
+                "timeout": "복사 텍스트 조회 시간 초과로 요청을 중단했습니다.",
                 "http": "복사 텍스트 조회 실패 — 서버 오류입니다.",
-                "network": "연결 안 됨 — Backend 실행 후 다시 확인해 주세요.",
-                "content_type": "호환되지 않는 복사 텍스트 응답 — 다시 확인해 주세요.",
+                "network": "서버 연결을 확인해 주세요.",
+                "content_type": "호환되지 않는 복사 텍스트 응답입니다.",
             }[reason]
         self.entries_failed.emit(message)
 

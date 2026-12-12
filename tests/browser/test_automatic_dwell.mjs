@@ -318,3 +318,96 @@ test("사용자가 팝업에서 선택한 원래 창·탭의 URL과 본문을 �
   assert.ok((await submit()).error);
   assert.equal(posts.length, 2);
 });
+
+test("전경을 유지한 같은 창의 중복 포커스 알림은 설정된 체류 시간을 초기화하지 않는다", async t => {
+  const f = await workerFixture(t);
+  await f.focus.fire(1);
+  const [timer] = f.timers.keys();
+  await f.focus.fire(1);
+  assert.ok(f.timers.has(timer));
+  assert.equal(f.visits.length, 1);
+  await f.tick(2000);
+  assert.deepEqual(f.writes.map(item => item.url), [f.tab.url]);
+});
+
+test("같은 창으로 재전환하더라도 URL이 달라지면 새 주소의 체류 시간을 잰다", async t => {
+  const f = await workerFixture(t);
+  await f.focus.fire(1);
+  const [timer] = f.timers.keys();
+  f.tab.url = "https://example.test/new";
+  await f.focus.fire(1);
+  assert.ok(!f.timers.has(timer));
+  assert.equal(f.visits.length, 2);
+  await f.tick(2000);
+  assert.deepEqual(f.writes.map(item => item.url), [f.tab.url]);
+});
+
+test("첫 URL 연결 시점의 임시 주소가 사라지면 같은 탭을 다시 확인한 뒤 온전히 2초를 잰다", async t => {
+  const f = await workerFixture(t);
+  await f.focus.fire(1);
+  f.tab.pendingUrl = "https://example.test/next";
+  await f.tick(2000);
+  assert.equal(f.writes.length, 0);
+  f.tab.url = f.tab.pendingUrl;
+  delete f.tab.pendingUrl;
+  await f.tick(150);
+  assert.equal(f.visits.length, 2);
+  assert.equal(f.writes.length, 0);
+  await f.tick(2000);
+  assert.deepEqual(f.writes.map(item => item.url), [f.tab.url]);
+});
+
+test("조회 중 남은 임시 주소가 1.45초 후 사라져도 최종 주소만 저장한다", async t => {
+  const f = await workerFixture(t);
+  f.tab.pendingUrl = "https://example.test/next";
+  await f.focus.fire(1);
+  for (let i = 0; i < 3; i++) await f.tick(150);
+  await f.tick(1000);
+  assert.equal(f.visits.length, 0);
+  f.tab.url = f.tab.pendingUrl;
+  delete f.tab.pendingUrl;
+  await f.tick(1000);
+  assert.equal(f.writes.length, 0);
+  await f.tick(2000);
+  assert.deepEqual(f.writes.map(item => item.url), [f.tab.url]);
+});
+
+test("첫 URL 연결 재확인 중 전경을 잃으면 대기와 본문 수집을 취소한다", async t => {
+  const f = await workerFixture(t);
+  f.settings.bodySites = [...f.settings.autoSites];
+  await f.focus.fire(1);
+  f.state.focused = false;
+  await f.tick(2000);
+  assert.equal(f.timers.size, 1);
+  await f.focus.fire(-1);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.state.reads, 0);
+});
+
+test("중복 포커스 확인 도중 창에서 나가면 늦은 응답이 이전 탭을 되살리지 않는다", async t => {
+  const f = await workerFixture(t);
+  await f.focus.fire(1);
+  const checking = f.focus.fire(1);
+  await f.focus.fire(-1);
+  f.tab.url = "https://example.test/later";
+  await checking;
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.visits.length, 1);
+  assert.equal(f.writes.length, 0);
+});
+
+test("주소 재확인 도중 사이트를 제외하면 방문과 본문 전송을 재개하지 않는다", async t => {
+  const f = await workerFixture(t);
+  f.settings.bodySites = [...f.settings.autoSites];
+  await f.focus.fire(1);
+  f.tab.pendingUrl = f.tab.url;
+  await f.tick(2000);
+  delete f.tab.pendingUrl;
+  f.settings.excludedSites = [...f.settings.autoSites];
+  await f.changes.fire({excludedSites: {}}, "local");
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.visits.length, 1);
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.state.reads, 0);
+});

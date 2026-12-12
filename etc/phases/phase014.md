@@ -83,3 +83,9 @@
 ## 2026-12-12 브라우저 재방문 연결
 
 `feat/desktop-background-ux`에서 확장 0.4.1의 전경 탭 확인과 Windows 창 관측을 함께 시작한다. `test_automatic_dwell.mjs`와 `test_history_sources.py`에서 전경 전환 지연, 같은 페이지 복귀, 같은 제목의 다른 URL과 2초 경계를 확인했다. `test_browser_recovery.py`와 `test_live_backend.py`에서 이전 방문 후보의 중복·차단 처리, 확인 후 복구, 열린 두 목록의 지연 반영을 검증했다. [사용 방법](../../docs/dev/history-source-linking.md)
+
+## 2026-12-13 재방문과 복사 기록, AI 인용 표시
+
+PR #33의 `feat/desktop-background-ux`에서 확장 0.4.3과 클라이언트를 수정했다. `test_automatic_dwell.mjs`로 포커스 중복, 최종 주소 확인 지연, 창 이탈과 사이트 제외를 검증했다. 모의 탭과 실제 로컬 서버를 연결해 중복 알림이 있는 3초·5초 재방문에서 URL과 본문을 확인했다. 로딩 후 최종 주소를 확인한 시간이 2초 미만이면 전송하지 않는다.
+
+클립보드 수집은 Windows에서 수동 확인했다. 최근 기록과 작업 상세의 복사 탭에서 새로고침 버튼을 제거하고, `test_clipboard.py`로 선택 유지와 조회 실패 후 재진입을 확인했다. `test_citation_highlights.py`와 `test_compact_search.py`로 단독 인용 문장과 공동 인용 번호의 강조 범위를 구분해 검증했다. 두 자료로 만든 로컬 AI 답변에서도 근거 선택에 따라 해당 번호만 강조되는 것을 확인했다.

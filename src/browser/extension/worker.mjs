@@ -55,9 +55,14 @@ async function update(expected) {
       if (!previous && expected && (!page || expected.windowId !== page.tab.windowId ||
           (expected.tabId !== undefined && expected.tabId !== page.tab.id))) {
         if (failures < 3) timer = setTimeout(() => check(undefined, checkpoint, failures + 1), FOCUS_RETRY_MS);
-        // 오래된 이벤트에 계속 묶이지 않게 현재 전경 창부터 새로 확인하고 체류를 다시 잰다.
+        // 완료 이벤트 뒤에도 임시 주소가 남을 수 있다. 한 차례 더 기다린 뒤 오래된 이벤트를 버린다.
+        else if (failures === 3 && !page) timer = setTimeout(() => check(undefined, checkpoint, failures + 1), POLL_MS);
         else timer = setTimeout(() => update(), POLL_MS);
         return;
+      }
+      if (!page && previous && !checkpoint.recordId) {
+        // 첫 저장 직전 전경이나 최종 주소가 불명확하면 후보를 버리고 2초를 처음부터 다시 잰다.
+        return update({windowId: previous.tab.windowId, tabId: previous.tab.id});
       }
       if (!page) { stop(); return; }
       windowId = page.tab.windowId;
@@ -132,8 +137,17 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (watchedTab?.id === tabId && watchedTab.url === tab.url && tab.status === "complete" && !tab.pendingUrl) return;
   return update({windowId: tab.windowId, tabId});
 });
-chrome.windows.onFocusChanged.addListener(id =>
-  id === chrome.windows.WINDOW_ID_NONE ? stop() : update({windowId: id}));
+chrome.windows.onFocusChanged.addListener(async id => {
+  if (id === chrome.windows.WINDOW_ID_NONE) return stop();
+  // 같은 창에 대한 중복 알림은 실제 전경 탭과 주소가 유지될 때만 무시한다.
+  if (watching && windowId === id && watchedTab) {
+    const visit = revision;
+    const page = await focusedSource(chrome).catch(() => undefined);
+    if (visit !== revision) return;
+    if (page && page.tab.windowId === id && page.tab.id === watchedTab.id && page.tab.url === watchedTab.url) return;
+  }
+  return update({windowId: id});
+});
 // 브라우저 설정에서 권한을 회수해도 대기 중인 자동 전송을 즉시 무효화한다.
 function settingsChanged() {
   stop();

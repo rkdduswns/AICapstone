@@ -16,9 +16,10 @@ if sys.platform != "win32":
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from client.clipboard_client import read_record_clipboard
+from client.record_details import RecordDetailsDialog
 from client.window import MainWindow
 from shared.clipboard import ClipboardEntry, RecordClipboard, RecordClipboardResponse
 from shared.protocol import HealthResponse, HealthStatus
@@ -130,6 +131,12 @@ def open_records(app, window):
     return window.recent.clipboard
 
 
+def reopen_copy_tab(recent):
+    """사용자가 옮겨 둔 탭 순서에 의존하지 않고 복사 탭을 다시 연다."""
+    recent.detail_tabs.setCurrentWidget(recent.detail)
+    recent.detail_tabs.setCurrentWidget(recent.clipboard)
+
+
 @pytest.mark.parametrize("field,value", [
     ("id", ""), ("id", None), ("text", None), ("text", " "), ("text", "a" * 10001),
     ("copied_at", "2026-10-08T09:00:00"), ("copied_at", "2026-02-30T09:00:00Z"),
@@ -181,31 +188,61 @@ def test_sort_and_exact_text():
     assert len(result.entries[-1].text) == 10000
 
 
-def test_lazy_detail_display_refresh_and_empty(app, window, server):
-    """본문은 상세 탭에서만 가져오고 항목 선택·새로고침·빈 목록을 표시한다."""
+def test_lazy_detail_keeps_selection_without_refresh_button(app, window, server):
+    """복사 탭에 별도 새로고침 버튼이 없고 재진입해도 선택한 항목을 유지한다."""
     clipboard = open_records(app, window)
     assert server[1]["requests"] == []
+    assert clipboard.findChildren(QPushButton) == [clipboard.more_button]
+    server[1]["has_more"] = True
     window.recent.detail_tabs.setCurrentWidget(clipboard)
     wait_for(app, lambda: clipboard.loaded)
+    assert "이전 항목 더 있음" in clipboard.status.text()
+    assert not clipboard.more_button.isVisible()
     assert clipboard.text.toPlainText() == TEXT
     assert clipboard.text.isReadOnly() and window.width() == 620
     clipboard.selector.setCurrentIndex(1)
     assert clipboard.text.toPlainText() == "이전 복사"
     assert server[1]["requests"] == [{"record_id": ["one"], "limit": ["20"]}]
-    window.recent.detail_tabs.setCurrentIndex(0)
-    window.recent.detail_tabs.setCurrentWidget(clipboard)
+    reopen_copy_tab(window.recent)
     assert len(server[1]["requests"]) == 1
-    server[1]["has_more"] = True
-    clipboard.button.click()
-    wait_for(app, lambda: clipboard.loaded)
-    assert "이전 항목 더 있음" in clipboard.status.text()
+    assert clipboard.text.toPlainText() == "이전 복사"
+    assert clipboard.client.reply is None
+
+
+def test_empty_copies_are_not_retried(app, window, server):
+    """빈 목록은 정상 응답이므로 탭 재진입 시 불필요하게 요청하지 않는다."""
+    clipboard = open_records(app, window)
     server[1].update(entries=[], has_more=False)
-    clipboard.button.click()
+    window.recent.detail_tabs.setCurrentWidget(clipboard)
     wait_for(app, lambda: clipboard.loaded)
     assert "없습니다" in clipboard.status.text() and clipboard.text.toPlainText() == ""
     assert "개인정보 설정에서 클립보드 기록을 켠 뒤" in clipboard.status.text()
     assert "2초" in clipboard.status.text()
     assert "URL 차단" in clipboard.text.placeholderText()
+    reopen_copy_tab(window.recent)
+    assert clipboard.loaded and clipboard.client.reply is None
+
+
+def test_dialog_retries_first_failure_without_refresh_button(app, server):
+    """더블클릭으로 연 별도 상세 창에서도 첫 요청 실패 후 같은 작업을 다시 읽는다."""
+    dialog = RecordDetailsDialog(server[0], "one", "작업 정보", None)
+    clipboard = dialog.clipboard
+    try:
+        server[1]["status"] = 500
+        dialog.show()
+        dialog.tabs.setCurrentWidget(clipboard)
+        wait_for(app, lambda: "재시도" in clipboard.status.text())
+        assert not clipboard.loaded
+        assert not any(button.isVisible() for button in clipboard.findChildren(QPushButton))
+        server[1]["status"] = 200
+        dialog.tabs.setCurrentWidget(dialog.info)
+        dialog.tabs.setCurrentWidget(clipboard)
+        wait_for(app, lambda: clipboard.loaded)
+        assert clipboard.text.toPlainText() == TEXT
+        assert len(server[1]["requests"]) == 2
+    finally:
+        dialog.close()
+        app.processEvents()
 
 
 def test_selection_change_cancels_old_response_and_encodes_id(app, window, server):
@@ -233,7 +270,7 @@ def test_selection_change_cancels_old_response_and_encodes_id(app, window, serve
 
 
 def test_read_older_copies_then_change_records(app, window, server):
-    """20건 뒤의 본문에 접근하며 새로고침과 작업 전환 시 과거 페이지를 비운다."""
+    """추가 페이지와 선택은 탭 재진입 때 유지하고, 다른 작업으로 전환하면 비운다."""
     cursor = "가상/cursor+1"
     entries = [ClipboardEntry(str(i), f"2026-10-08T09:00:{30 - i:02d}Z", f"복사 {i}")
                for i in range(23)]
@@ -252,13 +289,18 @@ def test_read_older_copies_then_change_records(app, window, server):
     assert not clipboard.more_button.isVisible()
     clipboard.selector.setCurrentIndex(22)
     assert clipboard.text.toPlainText() == "복사 22"
-    clipboard.button.click()
+    reopen_copy_tab(window.recent)
+    assert clipboard.text.toPlainText() == "복사 22" and clipboard.selector.count() == 23
+    window.recent.table.selectRow(1)
+    wait_for(app, lambda: clipboard.loaded)
+    assert clipboard.record_id == SPECIAL_ID and clipboard.selector.count() == 1
+    window.recent.table.selectRow(0)
     wait_for(app, lambda: clipboard.loaded)
     assert clipboard.text.toPlainText() == "복사 0" and clipboard.selector.count() == 20
     # 늦은 다음 페이지 응답이 다른 작업으로 섞이지 않아야 한다.
     server[1]["delay"]["one"] = 0.2
     clipboard.more_button.click()
-    wait_for(app, lambda: len(server[1]["requests"]) == 4)
+    wait_for(app, lambda: len(server[1]["requests"]) == 5)
     window.recent.table.selectRow(1)
     wait_for(app, lambda: clipboard.loaded)
     assert clipboard.record_id == SPECIAL_ID and clipboard.selector.count() == 1
@@ -268,20 +310,24 @@ def test_read_older_copies_then_change_records(app, window, server):
 
 @pytest.mark.parametrize("status,body", [(404, None), (500, None), (200, b"bad json"),
                                        (200, {**GOOD, "data": {**GOOD["data"], "record_id": "other"}})])
-def test_error_clears_text_and_manual_recovery(app, window, server, status, body):
-    """실패를 빈 목록과 구분하고 기존 복사 내용을 제거한 뒤 수동 복구한다."""
+def test_error_clears_text_and_retries_on_reentry(app, window, server, status, body):
+    """이전 항목 조회가 실패하면 내용을 비우고 탭 재진입 시 첫 페이지부터 복구한다."""
     clipboard = open_records(app, window)
+    server[1]["pages"][("one", None)] = RecordClipboard("one", ENTRIES, True, next_cursor="older")
     window.recent.detail_tabs.setCurrentWidget(clipboard)
     wait_for(app, lambda: clipboard.loaded)
     server[1].update(status=status, override=body)
-    clipboard.refresh()
-    wait_for(app, lambda: clipboard.button.isEnabled())
+    clipboard.more_button.click()
+    wait_for(app, lambda: clipboard.client.reply is None)
     assert clipboard.text.toPlainText() == "" and not clipboard.loaded
     assert clipboard.status.text() and "없습니다" not in clipboard.status.text()
+    assert "탭을 다시 열면 재시도" in clipboard.status.text()
+    assert not clipboard.more_button.isVisible()
     server[1].update(status=200, override=None)
-    clipboard.button.click()
+    reopen_copy_tab(window.recent)
     wait_for(app, lambda: clipboard.loaded)
     assert clipboard.text.toPlainText() == TEXT
+    assert "cursor" not in server[1]["requests"][-1]
 
 
 def test_timeout_single_flight_and_close(app, window, server):
@@ -291,12 +337,13 @@ def test_timeout_single_flight_and_close(app, window, server):
     clipboard.client.timer.setInterval(60)
     window.recent.detail_tabs.setCurrentWidget(clipboard)
     reply = clipboard.client.reply
-    clipboard.refresh()
+    clipboard.load_if_needed()
     assert clipboard.client.reply is reply
-    wait_for(app, lambda: clipboard.button.isEnabled())
+    wait_for(app, lambda: clipboard.client.reply is None)
     assert "시간 초과" in clipboard.status.text()
     clipboard.client.timer.setInterval(3000)
-    clipboard.refresh()
+    reopen_copy_tab(window.recent)
+    assert clipboard.client.reply is not None
     window.close()
     done = []
     QTimer.singleShot(300, lambda: done.append(True))

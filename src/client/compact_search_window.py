@@ -204,7 +204,7 @@ class CompactSearchWindow(QWidget):
         self.answer_menu = QMenu(self.answer_menu_button)
         self.copy_answer_action = self.answer_menu.addAction("답변 복사")
         self.answer_top_action = self.answer_menu.addAction("답변 처음으로")
-        self.answer_citation_action = self.answer_menu.addAction("선택 근거의 답변으로")
+        self.answer_citation_action = self.answer_menu.addAction("선택한 근거의 인용 위치로")
         self.answer_menu_button.setMenu(self.answer_menu)
         detail_controls.addWidget(self.detail_heading, 1)
         self.record_button = QPushButton("연결 작업 열기")
@@ -513,8 +513,9 @@ class CompactSearchWindow(QWidget):
             # 표시 문서는 CRLF 등을 Qt 줄바꿈으로 정규화한다. 복사 원문과 분리해 표시 좌표를 계산한다.
             displayed_text = self.detail_text.toPlainText()
             self._citation_spans = citation_spans(displayed_text, number, len(result.evidence))
-            color = self.detail_text.palette().color(QPalette.ColorRole.Highlight)
-            color.setAlpha(64)
+            palette = self.detail_text.palette()
+            background = palette.color(QPalette.ColorRole.Highlight)
+            background.setAlpha(64)
             for first, last in self._citation_spans:
                 # Qt 커서 위치는 UTF-16 단위이므로 이모지가 앞에 있어도 원문 범위를 정확히 선택한다.
                 start = len(displayed_text[:first].encode("utf-16-le")) // 2
@@ -524,16 +525,22 @@ class CompactSearchWindow(QWidget):
                 cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
                 selection = QTextEdit.ExtraSelection()
                 selection.cursor = cursor
-                selection.format.setBackground(color)
+                if displayed_text[first:last] in (str(number), f"[{number}]"):
+                    # 작은 인용 번호도 구별되도록 시스템이 지정한 선택 영역과 글자색을 함께 쓴다.
+                    selection.format.setBackground(palette.highlight())
+                    selection.format.setForeground(palette.highlightedText())
+                else:
+                    selection.format.setBackground(background)
                 selections.append(selection)
-            description = (f"선택한 근거 [{number}]를 인용한 답변 {len(selections)}곳을 강조합니다."
+            description = (f"근거 [{number}]의 인용 위치 {len(selections)}곳을 강조합니다. "
+                           "여러 근거가 함께 표시된 곳은 선택한 번호만 강조합니다."
                            if selections else f"선택한 근거 [{number}]의 인용 표시가 답변에 없습니다.")
         self.detail_text.setExtraSelections(selections)
         self.detail_text.setAccessibleDescription(description)
         self.detail_heading.setToolTip(description)
 
     def _goto_citation(self) -> None:
-        """사용자가 요청할 때만 첫 인용 문장으로 이동한다."""
+        """사용자가 요청할 때만 첫 번째 강조 위치로 이동한다."""
         if not self._citation_spans or self._result is None:
             return
         if self.answer_section.isHidden():

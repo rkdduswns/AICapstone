@@ -823,11 +823,11 @@ def test_selected_citation_highlight_preserves_unicode_answer_and_jumps_only_on_
     assert len(requests) == 1
 
 
-def test_shared_citations_highlight_the_same_answer_for_each_selected_source(app, search, answer):
-    """공동 인용과 이어진 인용 표시는 선택한 원래 근거 번호에 따라 같은 문장을 강조한다."""
+def test_shared_citations_keep_highlights_on_selected_number(app, search, answer):
+    """공동 인용은 번호만, 개별 인용은 해당 문장까지 강조한다."""
     window, requests, _ = search
     grouped = "🙂 두 자료를 함께 확인했습니다. [1, 2]"
-    adjacent = "공통 기준입니다. [1] [2]"
+    adjacent = "집결지는 단풍고래 자료실입니다. 공연은 저녁 7시에 시작합니다.[1][2]"
     web_only = "웹 자료에만 있는 설명입니다. [1]"
     full = "\n\n".join((grouped, adjacent, web_only))
     window.query.setText(QUERY)
@@ -836,12 +836,17 @@ def test_shared_citations_highlight_the_same_answer_for_each_selected_source(app
     window.detail_button.click()
     app.processEvents()
     assert [item.cursor.selectedText() for item in window.detail_text.extraSelections()] == [
-        grouped, adjacent, web_only,
+        "1", "[1]", web_only,
     ]
     window.evidence_picker.setCurrentIndex(window.evidence_picker.findData(1))
     assert [item.cursor.selectedText() for item in window.detail_text.extraSelections()] == [
-        grouped, adjacent,
+        "2", "[2]",
     ]
+    window.evidence_order_actions["longest"].trigger()
+    assert window.evidence_picker.currentData() == 1
+    assert [item.cursor.selectedText() for item in window.detail_text.extraSelections()] == ["2", "[2]"]
+    window.answer_citation_action.trigger()
+    assert window.detail_text.textCursor().position() == len(grouped[:grouped.index("2")].encode("utf-16-le")) // 2
     assert window.detail_text.toPlainText() == full
 
 
