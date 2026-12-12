@@ -315,21 +315,33 @@ def test_connection_badge_tracks_health_only(shell, status_clients):
     assert button.text() == "연결 확인 실패"
 
 
-def test_connection_button_reuses_management_and_recheck_clears_status(app, shell, monkeypatch):
-    """상태 버튼은 같은 관리 화면을 열고 명시적인 재확인에서만 건강 요청을 보낸다."""
+def test_connection_popup_keeps_search_in_place_and_only_checks_on_request(app, shell, monkeypatch):
+    """작은 창에서 상태만 펼치고 재확인을 명시할 때만 기존 연결을 조회한다."""
     management = shell.management
+    popup = management.connection_popup
+    trigger = shell.search.connection_button
+    shell.search.query.setText(QUERY)
+    initial_geometry = shell.geometry()
+    selected = management.tabs.currentWidget()
     clients = (management.backend, management.activity, management.privacy.client)
     calls = []
     for client in clients:
         monkeypatch.setattr(client, "get", lambda path: calls.append(path))
-    assert shell.search.connection_button.isVisible()
-    for _ in range(2):
-        shell.search.connection_button.click()
+    assert trigger.isVisible() and not popup.isVisible()
+    for escape in (False, True):
+        QTest.mouseClick(trigger, Qt.MouseButton.LeftButton)
         app.processEvents()
-        assert shell.management is management and management.tabs.currentWidget() is management.current_activity_tab
-        assert shell.management.isVisible()
-        shell.back_button.click()
+        assert popup.isVisible() and trigger.isChecked()
+        assert management.status.isVisible() and management.checked_at.isVisible() and management.button.isVisible()
+        assert not management.isVisible() and management.tabs.currentWidget() is selected
+        assert shell.geometry() == initial_geometry and shell.search.query.text() == QUERY
+        if escape:
+            QTest.keyClick(popup, Qt.Key.Key_Escape)
+        else:
+            QTest.mouseClick(trigger, Qt.MouseButton.LeftButton)
         app.processEvents()
+        assert not popup.isVisible() and not trigger.isChecked()
+        assert shell.geometry() == initial_geometry
     assert calls == []
     assert shell.findChildren(MainWindow) == [management]
     assert all(not client.timer.isActive() for client in clients)
@@ -347,9 +359,43 @@ def test_connection_button_reuses_management_and_recheck_clears_status(app, shel
         assert started == []
     finally:
         management.backend.reply = None
-    management.check()
+    trigger.click()
+    management.button.click()
     assert started == [True] and calls == ["/health"]
     assert shell.search.connection_button.text() == "연결 확인 중"
+    assert popup.isVisible() and not management.button.isEnabled()
+    management.backend.result.emit("연결됨 — Backend TEST")
+    assert management.button.isEnabled() and "TEST" in management.status.text()
+    assert "없음" not in management.checked_at.text()
+    assert shell.geometry() == initial_geometry
+
+
+def test_connection_popup_preserves_answer_and_shares_the_last_result(app, shell):
+    """연결 상태를 닫아도 펼친 답변은 유지하고 관리 화면에서도 같은 결과를 읽는다."""
+    search, management = shell.search, shell.management
+    search.search_requested.disconnect()
+    answer = CompactAnswer("answer", "요약", "답변 본문")
+    search.search_requested.connect(lambda request, _: search.receive_result(request, answer))
+    search.query.setText(QUERY)
+    search.submit()
+    search.detail_button.click()
+    app.processEvents()
+    previous = shell.geometry()
+    search.connection_button.click()
+    management.backend.result.emit("서버 연결을 다시 시도해 주세요. " * 5)
+    app.processEvents()
+    assert management.status.height() >= management.status.heightForWidth(management.status.width())
+    assert management.connection_popup.screen().availableGeometry().contains(management.connection_popup.geometry())
+    QTest.keyClick(management.button, Qt.Key.Key_Escape)
+    assert not management.connection_popup.isVisible()
+    assert search.detail_panel.isVisible() and search.detail_text.toPlainText() == "답변 본문"
+    assert shell.geometry() == previous
+    shell.show_management(management.tabs.indexOf(management.current_activity_tab))
+    assert not management.status.isVisible()
+    management.connection_toggle.click()
+    assert management.status.isVisible() and "다시 시도" in management.status.text()
+    shell.show_search()
+    assert not management.connection_popup.isVisible() and not management.connection_toggle.isChecked()
 
 
 def test_management_fits_small_screen_and_keeps_back_button_accessible(app, shell, monkeypatch):

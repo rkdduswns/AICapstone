@@ -148,7 +148,7 @@ class CompactSearchWindow(QWidget):
         self.status = _plain_label()
         self.connection_button = QPushButton("연결 미확인")
         self.connection_button.setFlat(True)
-        self.connection_button.setAccessibleName("Backend 연결 및 기록 상태")
+        self.connection_button.setAccessibleName("서버 연결 상태")
         self.connection_button.hide()
         self.evidence_button = QPushButton("근거 보기")
         self.menu_button = QPushButton()

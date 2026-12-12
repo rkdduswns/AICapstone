@@ -50,7 +50,7 @@ class TestEmbeddings:
 
 
 @pytest.fixture
-def runtime(tmp_path):
+def runtime(tmp_path, tab_settings):
     """OS 감지와 모델의 추론 출력만 가상화하고 나머지 서버 경계를 실제 실행한다."""
     app = QApplication.instance() or QApplication([])
     app.setQuitOnLastWindowClosed(False)

@@ -331,8 +331,7 @@ class BackendSupervisor(QObject):
         self.probe.close()
         if not owned:
             self.poll_timer.stop()
-        self.window.search.connection_button.setToolTip(
-            "Backend 연결 상태입니다. 검색·답변 모델의 준비 상태는 각 요청에서 확인합니다.")
+        self.window.search.connection_button.setToolTip("서버 연결 상태 펼치기 · 접기")
         self.window.management.button.setEnabled(True)
         self._original_check()
 
@@ -340,7 +339,7 @@ class BackendSupervisor(QObject):
         """시작·실패 이유를 같은 창에서 보여 주고 내부 실행 인자나 파일 경로는 노출하지 않는다."""
         self.window.management.status.setText(f"{title} — {message}")
         self.window.search.connection_button.setText(title)
-        self.window.search.connection_button.setToolTip(message + " 현재 작업과 연결 설정을 엽니다.")
+        self.window.search.connection_button.setToolTip(message + " 서버 연결 상태 펼치기 · 접기")
         self.window.management.button.setEnabled(not busy)
 
     def _fail(self, message: str) -> None:

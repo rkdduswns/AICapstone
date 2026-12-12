@@ -8,7 +8,6 @@ from PySide6.QtGui import QTextOption
 from PySide6.QtWidgets import (
     QDialog,
     QPlainTextEdit,
-    QTabWidget,
     QVBoxLayout,
 )
 
@@ -16,6 +15,7 @@ from client.clipboard_widget import ClipboardWidget
 from client.document_content_client import DocumentContentClient
 from client.json_request import JsonRequest
 from client.material_links import MaterialLinks
+from client.ordered_tabs import OrderedTabs
 from client.records_client import read_primary_material
 from client.time_values import format_timestamp
 from client.web_content_client import WebContentClient
@@ -46,22 +46,26 @@ class RecordDetailsDialog(QDialog):
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         layout = QVBoxLayout(self)
-        self.tabs = QTabWidget(self)
-        layout.addWidget(self.tabs)
-        self.info = self._text_tab("작업 정보")
+        self.info = self._text_tab()
         self.set_summary(summary)
         self.materials = MaterialLinks(port=port)
         self.materials.body_requested.connect(self.show_web_source)
         self.materials.url_restored.connect(self._article_restored)
-        self.tabs.addTab(self.materials, "연결 자료")
         if self.primary or self.original_path:
             self.materials.show_materials(self.record_id, self.original_path, primary=self.primary)
-        self.web = self._text_tab("최신 웹 본문")
+        self.web = self._text_tab()
         self.selected_web_source = None
-        self.doc = self._text_tab("최신 문서 본문")
+        self.doc = self._text_tab()
         self.clipboard = ClipboardWidget(port, self)
         self.clipboard.set_record(self.record_id)
-        self.tabs.addTab(self.clipboard, "복사 텍스트")
+        self.tabs = OrderedTabs("record", {
+            "info": (self.info, "작업 정보"),
+            "materials": (self.materials, "연결 자료"),
+            "web": (self.web, "최신 웹 본문"),
+            "document": (self.doc, "최신 문서 본문"),
+            "clipboard": (self.clipboard, "복사 텍스트"),
+        })
+        layout.addWidget(self.tabs)
 
         self.material_client = JsonRequest(port, self)
         self.material_client.received.connect(self._materials_received)
@@ -79,7 +83,7 @@ class RecordDetailsDialog(QDialog):
         self.doc_client.content_received.connect(self._document_received)
         self.doc_client.content_failed.connect(lambda message: self._failed(self.doc, message))
         self.requested = set()
-        self.tabs.currentChanged.connect(self._read_tab)
+        self.tabs.page_changed.connect(self._read_tab)
         self.finished.connect(self._stop_requests)
         fit_window(self, QSize(780, 600))
 
@@ -116,12 +120,11 @@ class RecordDetailsDialog(QDialog):
         if self.isVisible() and self.tabs.currentWidget() in (self.info, self.materials):
             self.material_client.get(f"/records/{quote(self.record_id, safe='')}/materials")
 
-    def _text_tab(self, title):
+    def _text_tab(self):
         """공백 없는 긴 URL·경로도 창 너비에 맞게 줄바꿈하고 원문 복사를 허용한다."""
         view = QPlainTextEdit(self)
         view.setReadOnly(True)
         view.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        self.tabs.addTab(view, title)
         return view
 
     def _read_tab(self, index):

@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -23,6 +22,7 @@ from PySide6.QtWidgets import (
 from client.clipboard_widget import ClipboardWidget
 from client.document_content_widget import DocumentContentWidget
 from client.material_links import file_action, local_material, open_local_material
+from client.ordered_tabs import OrderedTabs
 from client.original_file import OriginalFileEditor, SourceOptions
 from client.record_details import RecordDetailsDialog
 from client.records_client import RecordsClient
@@ -102,17 +102,18 @@ class RecentRecordsWidget(QWidget):
         self.detail.setReadOnly(True)
         self.detail.setTabChangesFocus(True)
         self.detail.setPlaceholderText("기록을 선택하면 전체 제목과 시간 정보를 확인할 수 있습니다.")
-        self.detail_tabs = QTabWidget()
-        self.detail_tabs.addTab(self.detail, "작업 정보")
         self.clipboard = ClipboardWidget(port, self)
-        self.detail_tabs.addTab(self.clipboard, "복사 텍스트")
         self.web_content = WebContentWidget(port, self)
-        self.detail_tabs.addTab(self.web_content, "웹 본문")
         self.document_content = DocumentContentWidget(port, self)
-        self.detail_tabs.addTab(self.document_content, "문서 본문")
+        self.detail_tabs = OrderedTabs("recent", {
+            "info": (self.detail, "작업 정보"),
+            "clipboard": (self.clipboard, "복사 텍스트"),
+            "web": (self.web_content, "웹 본문"),
+            "document": (self.document_content, "문서 본문"),
+        })
         self.detail_tabs.setMinimumHeight(220)
         self.detail_tabs.setMaximumHeight(260)
-        self.detail_tabs.currentChanged.connect(self._detail_tab_changed)
+        self.detail_tabs.page_changed.connect(self._detail_tab_changed)
         layout.addWidget(self.detail_tabs)
         self.updated_at = QLabel("마지막 정상 조회: 없음")
         layout.addWidget(self.updated_at)

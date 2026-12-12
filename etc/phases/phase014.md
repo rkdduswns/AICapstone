@@ -62,3 +62,7 @@
 ## 2026-12-08 서버 변경 통합
 
 서버 브랜치 `4ed9e11`의 URL 차단, Windows 클립보드 재시도·반복 복사, 모델 설치 도구를 반영했다. PR #33의 개별 작업 기록과 출처 연결 화면을 유지하고 우클릭으로 연결된 URL을 차단한다. [실행 및 클립보드 확인](../../docs/dev/desktop-background.md).
+
+## 2026-12-12 연결 상태와 탭 순서
+
+`feat/desktop-background-ux`에서 검색창과 현재 작업 화면이 같은 서버 연결 팝업을 사용한다. `test_application_window.py`와 `test_live_backend.py`에서 창 크기와 답변 유지, 명시적인 서버 재확인을 검증했다. `test_tab_order.py`에서 탭 드래그, 메뉴 순서, 화면별 순서 복원과 웹 본문 유지를 확인했다.

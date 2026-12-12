@@ -187,12 +187,14 @@ def test_compact_shell_document_link_preserves_source_and_returns_small(
     query = "가상 자료의 저장 기준을 찾아줘"
     shell.search.query.setText(query)
     shell.search.connection_button.click()
-    assert management.tabs.currentWidget() is management.current_activity_tab
+    assert management.button.isVisible() and not management.isVisible()
     management.button.click()
     wait_for(app, lambda: shell.search.connection_button.text() == "연결됨")
+    assert "연결됨" in management.status.text() and shell.size() == initial_size
+    shell.search.connection_button.click()
 
     recent = management.recent
-    management.tabs.setCurrentWidget(recent)
+    shell.management_actions[management.tabs.indexOf(recent)].trigger()
     wait_for(app, lambda: bool(recent.records) and recent.attach_button.isEnabled())
     record_id = int(recent.records[recent.table.currentRow()].id)
     text = "작업에 명시적으로 연결한 가상 <b>문서 원문</b>"

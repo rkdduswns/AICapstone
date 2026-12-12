@@ -7,11 +7,11 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from client.ordered_tabs import OrderedTabs
 from client.privacy_client import PrivacyClient, normalize_processes
 from client.url_rules_widget import UrlRulesWidget
 from client.url_values import normalize_rule, normalize_rules
@@ -71,13 +71,14 @@ class PrivacyWidget(QWidget):
         layout.addLayout(clipboard_row)
         layout.addWidget(plain_label("클립보드 기록을 켜도 전체 일시정지와 차단 설정이 우선합니다."))
         # 프로그램과 URL 초안은 독립적으로 적용한다. 안쪽 탭으로 나눠 창 높이를 유지한다.
-        self.rule_tabs = QTabWidget()
         programs = QWidget()
         program_layout = QVBoxLayout(programs)
-        self.rule_tabs.addTab(programs, "프로그램 차단")
         self.urls = UrlRulesWidget()
         self.urls.apply_requested.connect(self.client.set_blocked_urls)
-        self.rule_tabs.addTab(self.urls, "URL 차단")
+        self.rule_tabs = OrderedTabs("privacy", {
+            "programs": (programs, "프로그램 차단"),
+            "urls": (self.urls, "URL 차단"),
+        })
         layout.addWidget(self.rule_tabs, 1)
         program_layout.addWidget(plain_label("차단 프로그램 · 실행 파일 이름을 한 줄에 하나씩 입력"))
         self.editor = QPlainTextEdit()

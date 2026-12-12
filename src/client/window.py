@@ -1,9 +1,10 @@
 """Backend 연결, 현재 작업 상태와 최근 저장 기록을 표시하는 화면."""
 
-from PySide6.QtCore import QDateTime, Qt, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import QDateTime, QEvent, QPoint, QSize, Qt, Signal
+from PySide6.QtGui import QCloseEvent, QHideEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
-    QTabWidget,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -22,12 +23,14 @@ from client.ai_clients import ModelStatusClient
 from client.backend_client import BackendClient
 from client.browser_setup import show_browser_setup
 from client.history_widget import HistoryWidget
+from client.ordered_tabs import OrderedTabs
 from client.privacy_widget import PrivacyWidget
 from client.recent_records import RecentRecordsWidget
 from client.record_details import RecordDetailsDialog
 from client.search_client import SearchClient
 from client.search_presentation import chunk_source
 from client.search_widget import SearchWidget
+from client.theme import set_role
 from client.time_values import format_duration, format_timestamp
 from shared.activity import CurrentActivity
 from shared.protocol import DEFAULT_PORT
@@ -44,6 +47,73 @@ def display_label(text: str) -> QLabel:
     return label
 
 
+class ConnectionPopup(QFrame):
+    """검색창과 관리 화면에서 같은 서버 확인 결과를 독립적으로 펼친다."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.anchor: QPushButton | None = None
+        self.setAccessibleName("서버 연결 상태")
+        set_role(self, "card")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        heading = QLabel("서버 연결 상태")
+        set_role(heading, "heading")
+        layout.addWidget(heading)
+
+    def bind(self, button: QPushButton) -> None:
+        """같은 버튼으로 다시 접을 수 있도록 실제 표시 상태에 맞춰 화살표를 바꾼다."""
+        button.setCheckable(True)
+        button.setIconSize(QSize(12, 12))
+        button.setIcon(button.style().standardIcon(QStyle.StandardPixmap.SP_ArrowDown))
+        button.setToolTip("서버 연결 상태 펼치기 · 접기")
+        button.clicked.connect(lambda checked: self._toggle(button, checked))
+
+    def _toggle(self, button: QPushButton, checked: bool) -> None:
+        """표시만 전환하며 서버 요청은 팝업 안에서 사용자가 직접 시작한다."""
+        if not checked:
+            self.hide()
+            return
+        self.anchor = button
+        button.setIcon(button.style().standardIcon(QStyle.StandardPixmap.SP_ArrowUp))
+        self._place()
+        self.show()
+
+    def _place(self) -> None:
+        """오류 문구가 길어져도 버튼이 있는 모니터 안에서 위나 아래로 펼친다."""
+        button = self.anchor
+        bounds = button.screen().availableGeometry()
+        width = min(320, bounds.width())
+        height = min(self.layout().totalHeightForWidth(width), bounds.height())
+        point = button.mapToGlobal(QPoint())
+        x = min(max(point.x(), bounds.left()), bounds.right() - width + 1)
+        y = point.y() + button.height() + 4
+        if y + height > bounds.bottom() + 1:
+            y = max(bounds.top(), point.y() - height - 4)
+        self.setGeometry(x, y, width, height)
+
+    def event(self, event: QEvent) -> bool:
+        """열어 둔 상태에서 확인 결과가 바뀌면 팝업 높이만 다시 계산한다."""
+        result = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest and self.isVisible() and self.anchor:
+            self._place()
+        return result
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        """원래 버튼을 다시 누를 때 바깥 클릭이 버튼에 재전달돼 다시 열리는 일을 막는다."""
+        if self.anchor and self.anchor.rect().contains(self.anchor.mapFromGlobal(event.globalPosition().toPoint())):
+            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        """Esc나 바깥 클릭으로 닫아도 상태 버튼을 접힌 모습으로 돌린다."""
+        if self.anchor:
+            self.anchor.setChecked(False)
+            self.anchor.setIcon(self.anchor.style().standardIcon(QStyle.StandardPixmap.SP_ArrowDown))
+            self.anchor = None
+        super().hideEvent(event)
+
+
 class MainWindow(QWidget):
     """감지 로직 없이 검증된 현재 상태만 표시하고 실패 시 이전 창 정보를 비운다."""
 
@@ -55,8 +125,8 @@ class MainWindow(QWidget):
         self.setWindowTitle("강써치 — 작업 기록")
         self.resize(620, 740)
         layout = QVBoxLayout(self)
-        connection = QGroupBox("Backend 연결 · 마지막 확인 결과")
-        connection_layout = QVBoxLayout(connection)
+        self.connection_popup = ConnectionPopup(self)
+        connection_layout = self.connection_popup.layout()
         self.status = display_label("미확인")
         self.checked_at = display_label("마지막 확인: 없음")
         self.button = QPushButton("연결 확인")
@@ -65,7 +135,9 @@ class MainWindow(QWidget):
         connection_layout.addWidget(self.button)
         self.current_activity_tab = QWidget()
         current_layout = QVBoxLayout(self.current_activity_tab)
-        current_layout.addWidget(connection)
+        self.connection_toggle = QPushButton("서버 연결 상태")
+        self.connection_popup.bind(self.connection_toggle)
+        current_layout.addWidget(self.connection_toggle)
         browser_setup = QPushButton("브라우저 확장 연결")
         browser_setup.clicked.connect(lambda: show_browser_setup(self, port))
         current_layout.addWidget(browser_setup)
@@ -101,7 +173,6 @@ class MainWindow(QWidget):
         activity_layout.addRow("작업 시작 (PC 현지 시각)", self.started_at)
         activity_layout.addRow("누적 활성 시간", self.active_duration)
         activity_layout.addRow(self.activity_updated_at)
-        self.tabs = QTabWidget()
         current_layout.addWidget(activity)
         model_controls = QHBoxLayout()
         self.model_button = QPushButton("AI 모델 확인")
@@ -117,11 +188,13 @@ class MainWindow(QWidget):
         self.recent = RecentRecordsWidget(port, self)
         self.search = SearchWidget(port, self)
         self.semantic = self.search.semantic
-        self.tabs.addTab(self.history, "전체 작업 기록")
-        self.tabs.addTab(self.recent, "최근 기록")
-        self.tabs.addTab(self.search, "검색")
-        self.tabs.addTab(self.current_activity_tab, "현재 작업·연결")
-        self.tabs.addTab(self.privacy, "개인정보 설정")
+        self.tabs = OrderedTabs("management", {
+            "history": (self.history, "전체 작업 기록"),
+            "recent": (self.recent, "최근 기록"),
+            "search": (self.search, "검색"),
+            "activity": (self.current_activity_tab, "현재 작업·연결"),
+            "privacy": (self.privacy, "개인정보 설정"),
+        })
         self.privacy.search_rules_changed.connect(self._invalidate_search)
         self.privacy.record_rules_changed.connect(self._reload_protected_sources)
         self.history.records_changed.connect(self._records_changed)
@@ -135,7 +208,7 @@ class MainWindow(QWidget):
         for view in (self.history.activities, self.recent.table, self.search.table, self.semantic.table):
             view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             view.customContextMenuRequested.connect(lambda pos, view=view: self._record_menu(view, pos))
-        self.tabs.currentChanged.connect(self._tab_changed)
+        self.tabs.page_changed.connect(self._tab_changed)
         layout.addWidget(self.tabs, 1)
 
         self.activity = ActivityClient(port, self)
@@ -389,6 +462,7 @@ class MainWindow(QWidget):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """화면 종료 이후 자동 조회나 응답 콜백이 남지 않도록 모든 요청을 정리한다."""
+        self.connection_popup.hide()
         self.activity.stop()
         self.backend.close()
         self.model_client.close()

@@ -70,19 +70,16 @@ class ApplicationWindow(QWidget):
             action = self.search.main_menu.addAction(label)
             action.setData(index)
             action.triggered.connect(
-                lambda _checked=False, tab_index=index: self.show_management(tab_index),
+                lambda _checked=False, item=action: self.show_management(item.data()),
             )
             self.management_actions[index] = action
+        self.management.tabs.tabBar().tabMoved.connect(self._move_management_action)
         self.search.connection_button.show()
-        self.search.connection_button.clicked.connect(
-            lambda: self.show_management(self.management.tabs.indexOf(self.management.current_activity_tab))
-        )
+        self.management.connection_popup.bind(self.search.connection_button)
         self.management.check_started.connect(self._connection_check_started)
         self.management.backend.connection_changed.connect(self._connection_changed)
         self.management.search_invalidated.connect(self.rag.close)
         self.management.search_invalidated.connect(self.search.reset_request)
-        self.search.connection_button.setText("연결 미확인")
-        self.search.connection_button.setToolTip("마지막 서버 연결 확인 결과입니다. 현재 작업과 연결 설정을 엽니다.")
         self.search.query.setPlaceholderText("기록 제목이나 질문을 입력하세요")
         self.search.query.setToolTip("질문을 입력하고 Enter를 누르세요. 제목으로 찾으려면 Alt+F를 누르세요.")
         self.search.search_button.setToolTip("질문을 입력하면 저장된 자료에서 답을 찾습니다.")
@@ -93,6 +90,20 @@ class ApplicationWindow(QWidget):
         self.back_button.clicked.connect(self.show_search)
         fit_window(self, self._search_size)
 
+    def _move_management_action(self, source: int, destination: int) -> None:
+        """탭에 대응하는 메뉴 항목만 이동하고 별도로 추가한 종료·설정 항목은 자리를 지킨다."""
+        menu = self.search.main_menu
+        actions = list(self.management_actions.values())
+        target = menu.actions().index(actions[0]) + destination
+        moved = actions.pop(source)
+        actions.insert(destination, moved)
+        menu.removeAction(moved)
+        remaining = menu.actions()
+        menu.insertAction(remaining[target] if target < len(remaining) else None, moved)
+        for index, action in enumerate(actions):
+            action.setData(index)
+            self.management_actions[index] = action
+
     def _search_records(self) -> None:
         """작은 창의 입력을 전체 기간·출처의 제목 검색에 넘기고 생성 모델은 호출하지 않는다."""
         widget = self.management.search
@@ -101,7 +112,7 @@ class ApplicationWindow(QWidget):
             self.search.show_request_error(f"기록 검색어는 {widget.keyword.maxLength()}자까지 입력해 주세요.")
             return
         self.show_management(self.management.tabs.indexOf(widget))
-        widget.results.setCurrentIndex(0)
+        widget.results.setCurrentWidget(widget.record_results)
         widget.process_name.clear()
         widget.source.setCurrentIndex(0)
         widget.period.setCurrentIndex(0)
@@ -195,6 +206,7 @@ class ApplicationWindow(QWidget):
 
     def show_management(self, index: int = 0) -> None:
         """같은 연결과 탭을 사용해 선택한 관리 화면을 연다."""
+        self.management.connection_popup.hide()
         self._management_open = True
         self.search.hide()
         self.management.tabs.setCurrentIndex(index)
@@ -204,6 +216,7 @@ class ApplicationWindow(QWidget):
 
     def show_search(self) -> None:
         """입력과 답변을 유지한 검색 화면의 크기로 돌아간다."""
+        self.management.connection_popup.hide()
         self._management_open = False
         self.management_panel.hide()
         self.search.show()
@@ -226,6 +239,7 @@ class ApplicationWindow(QWidget):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """두 화면이 소유한 통신과 대기 중인 검색을 종료한다."""
+        self.management.connection_popup.hide()
         if self.background and (self.tray or self.search._pending_id is not None):
             event.ignore()
             if self.tray:

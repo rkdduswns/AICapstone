@@ -18,11 +18,11 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from client.ordered_tabs import OrderedTabs
 from client.search_client import SearchClient, local_date_range, read_search_request
 from client.semantic_search_widget import SemanticSearchInput, SemanticSearchWidget
 from client.time_values import format_duration, format_timestamp
@@ -88,8 +88,8 @@ class SearchWidget(QWidget):
         actions.addWidget(self.cancel_button)
         layout.addLayout(actions)
         self.status = self._label("대기 — Backend 연결을 확인해 주세요.")
-        result_page = QWidget()
-        result_layout = QVBoxLayout(result_page)
+        self.record_results = QWidget()
+        result_layout = QVBoxLayout(self.record_results)
         result_layout.setContentsMargins(0, 0, 0, 0)
         result_layout.addWidget(self.status)
         self.applied = self._label("마지막 활성 시각 기준 · 최대 20건 · 적용된 검색 조건 없음")
@@ -114,12 +114,13 @@ class SearchWidget(QWidget):
         self.detail.setMaximumHeight(130)
         result_layout.addWidget(self.detail)
         self.semantic = SemanticSearchWidget(port=port, results_only=True)
-        self.results = QTabWidget()
-        self.results.addTab(result_page, "작업 기록")
-        self.results.addTab(self.semantic, "관련 본문")
+        self.results = OrderedTabs("search", {
+            "records": (self.record_results, "작업 기록"),
+            "semantic": (self.semantic, "관련 본문"),
+        })
         layout.addWidget(self.results, 1)
         self.semantic_request = None
-        self.results.currentChanged.connect(self._load_semantic)
+        self.results.page_changed.connect(self._load_semantic)
         self.semantic.client.results_received.connect(self._update_cancel)
         self.semantic.client.results_failed.connect(self._update_cancel)
         self.button.clicked.connect(self.search)
@@ -203,7 +204,7 @@ class SearchWidget(QWidget):
             request = self._request()
         except ValueError as error:
             self._reset_semantic()
-            self.results.setCurrentIndex(0)
+            self.results.setCurrentWidget(self.record_results)
             self._clear_results()
             self.status.setText(str(error))
             return
@@ -218,7 +219,7 @@ class SearchWidget(QWidget):
                                                        request.active_from, request.active_before)
             self._load_semantic()
         else:
-            self.results.setCurrentIndex(0)
+            self.results.setCurrentWidget(self.record_results)
 
     def cancel(self) -> None:
         """사용자 취소를 오류나 정상 빈 결과로 처리하지 않는다."""
