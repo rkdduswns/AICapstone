@@ -24,6 +24,7 @@ from client.document_content_widget import DocumentContentWidget
 from client.material_links import file_action, local_material, open_local_material
 from client.ordered_tabs import OrderedTabs
 from client.original_file import OriginalFileEditor, SourceOptions
+from client.pending_browser_link import PendingBrowserLink
 from client.record_details import RecordDetailsDialog
 from client.records_client import RecordsClient
 from client.time_values import format_duration, format_timestamp
@@ -53,6 +54,8 @@ class RecentRecordsWidget(QWidget):
         self.client = RecordsClient(port, self)
         self.client.records_received.connect(self._show_records)
         self.client.records_failed.connect(self._show_error)
+        self.pending_browser = PendingBrowserLink(port, self)
+        self.pending_browser.linked.connect(self._browser_linked)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(f"최근 {RECENT_RECORDS_LIMIT}건 · 마지막 활성 시각순 · PC 현지 시각"))
         self.status = QLabel("대기 — Backend 연결을 확인해 주세요.")
@@ -125,6 +128,7 @@ class RecentRecordsWidget(QWidget):
         self.refresh_timer.stop()
         self.original.close()
         self.client.close()
+        self.pending_browser.close()
         self.connected = connected
         self.restore_record_id = None
         self.loaded = False
@@ -155,6 +159,7 @@ class RecentRecordsWidget(QWidget):
                 return
             self.client.close()
         # 응답을 기다리는 동안 선택 강조·상세 정보와 사용자의 새 선택을 유지한다.
+        self.pending_browser.close()
         self.loaded = False
         self.status.setText("조회 중 — 최근 작업 기록을 불러오고 있습니다.")
         self.button.setEnabled(False)
@@ -205,10 +210,28 @@ class RecentRecordsWidget(QWidget):
         self.document_content.set_record(None)
         self.web_content.set_record(None)
         self._show_selection()
+        if records and (not records[0].primary_material or records[0].primary_material.kind == "web"):
+            self.pending_browser.watch(records[0].id, records[0].process_name)
         self.status.setText(f"최근 기록 {len(records)}건" if records else "저장된 작업 기록이 없습니다.")
         self.updated_at.setText("마지막 정상 조회: "
                                + QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm"))
         self.button.setEnabled(self.connected)
+
+    def _browser_linked(self, record_id, primary, page):
+        """표를 새로 만들지 않고 늦게 저장된 URL과 해당 작업의 본문만 보완한다."""
+        if not self.records or self.records[0].id != record_id:
+            return
+        if (self.records[0].primary_material, self.records[0].browser) == (primary, page):
+            # URL을 받은 뒤 본문만 채워졌다면 작업 요약의 선택과 스크롤을 건드리지 않는다.
+            if self.table.currentRow() == 0:
+                self.web_content.load_if_needed()
+            return
+        self.records[0] = replace(self.records[0], primary_material=primary, browser=page)
+        item = self.table.item(0, 4)
+        item.setText(primary.value)
+        item.setToolTip(primary.value)
+        if self.table.currentRow() == 0:
+            self._show_selection()
 
     def _show_selection(self) -> None:
         """선택 기록의 시간과 브라우저/파일 출처를 일반 텍스트로 표시한다.

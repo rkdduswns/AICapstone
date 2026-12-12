@@ -52,20 +52,29 @@ def context_record(store: ActivityStore, record, privacy_policy, primary_materia
     )
 
 
-def require_browser_activity(tracker: ActivityTracker, record_id: int, browser: str):
-    """요청이 관측한 작업과 현재 활성 브라우저가 같아야 연결/본문 저장을 허용한다."""
+def active_browser(tracker: ActivityTracker, browser: str):
+    """탭이 전경으로 돌아온 순간부터 브라우저의 실제 Windows 창을 관측한다."""
     activity = tracker.get_current_activity()
     expected_process = {"chrome": "chrome.exe", "edge": "msedge.exe"}[browser]
-    if (activity.collection_status != "collecting" or activity.record_id != str(record_id)
-            or activity.window is None or activity.window.process_name.casefold() != expected_process):
+    if (activity.collection_status != "collecting" or activity.window is None
+            or activity.window.process_name.casefold() != expected_process):
+        raise HTTPException(409, detail="Active browser activity changed")
+    return activity
+
+
+def require_browser_activity(tracker: ActivityTracker, record_id: int, browser: str):
+    """출처·본문 저장 시에는 최초 관측에 더해 활성 작업 ID까지 일치해야 한다."""
+    activity = active_browser(tracker, browser)
+    if activity.record_id != str(record_id):
         raise HTTPException(409, detail="Active browser activity changed")
     return activity
 
 
 def save_linked_browser(tracker: ActivityTracker, record_id: int, browser: str,
-                        url: str, title: str, captured_at: str) -> tuple[int, int]:
+                        url: str, title: str, captured_at: str, visit_id: str | None = None) -> tuple[int, int]:
     """같은 URL 재전송은 재사용하고 같은 제목의 URL 이동도 별도 작업 이력으로 보존한다."""
     require_browser_activity(tracker, record_id, browser)
+    boundary = tracker.take_browser_visit(record_id, visit_id) if visit_id else None
     store = tracker.store
     previous = store.get_record_browser(record_id)
     if previous and (previous.browser, previous.url) != (browser, url):
@@ -77,14 +86,16 @@ def save_linked_browser(tracker: ActivityTracker, record_id: int, browser: str,
             )
         ):
             return previous.id, record_id
-        activity = tracker.restart_browser_visit(record_id)
+        activity = tracker.restart_browser_visit(record_id, boundary)
         if activity is None or activity.timing is None:
             raise HTTPException(409, detail="Active browser activity changed")
         if activity.record_id is None:
             # 같은 탭의 새 방문만 재시도할 수 있도록 시작 시각을 식별자로 돌려준다.
+            remaining = max(1, MINIMUM_ACTIVE_SECONDS * 1000 - activity.timing.active_duration_ms)
             raise HTTPException(409, detail="Browser visit is pending", headers={
-                "Retry-After": str(MINIMUM_ACTIVE_SECONDS),
+                "Retry-After": str((remaining + 999) // 1000),
                 "X-ContextTrace-Visit-Start": activity.timing.started_at,
+                "X-ContextTrace-Visit-Remaining-Ms": str(remaining),
             })
         record_id = int(activity.record_id)
         require_browser_activity(tracker, record_id, browser)

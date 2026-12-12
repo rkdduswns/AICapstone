@@ -130,7 +130,8 @@ def verify_extension(work: Path, port: int, key_file: Path, extension_source: Pa
         try:
             # 합성 시험 서버의 경로·응답 코드와 재시도 헤더 유무만 보관한다.
             responses = deque(maxlen=12)
-            paths = {f"http://127.0.0.1:{port}/browser/{name}": name for name in ("connection", "source", "content")}
+            paths = {f"http://127.0.0.1:{port}/browser/{name}": name
+                     for name in ("connection", "visit", "source", "content")}
 
             def observe(response):
                 if name := paths.get(response.url):
@@ -275,7 +276,13 @@ def verify_onboarding(work, port, extension_source, *, headless=False):
                 record_id = wait_for_record(client, page, worker, url, ())
                 wait_for_body(client, page, worker, record_id, body, ())
                 record_ids.append(record_id)
-            assert len(set(record_ids)) == 2
+            # 한 창·탭에서 같은 제목의 페이지를 번갈아 재방문해도 각 작업에 URL과 본문이 남아야 한다.
+            for (url, body), previous_id in zip(fixtures.items(), tuple(record_ids)):
+                page.goto(url)
+                record_id = wait_for_record(client, page, worker, url, (), previous_id=previous_id)
+                wait_for_body(client, page, worker, record_id, body, ())
+                record_ids.append(record_id)
+            assert len(set(record_ids)) == 4
             assert worker.evaluate("chrome.storage.local.get(['globalBody','bodySites','autoSites']).then("
                                    "s => s.globalBody === true && !s.bodySites?.length && !s.autoSites?.length)")
         finally:

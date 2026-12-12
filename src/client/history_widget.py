@@ -15,9 +15,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from client.browser_recovery import BrowserRecoveryButton
 from client.json_request import JsonRequest
 from client.material_links import MaterialLinks
 from client.original_file import OriginalFileEditor, SourceOptions
+from client.pending_browser_link import PendingBrowserLink
 from client.record_details import RecordDetailsDialog, data_object
 from client.records_client import read_primary_material
 from client.time_values import format_duration, format_timestamp, parse_timestamp
@@ -60,6 +62,8 @@ class HistoryWidget(QWidget):
         self.material_client = JsonRequest(port, self)
         self.material_client.received.connect(self._materials_received)
         self.material_client.failed.connect(self._materials_failed)
+        self.pending_browser = PendingBrowserLink(port, self)
+        self.pending_browser.linked.connect(self._browser_linked)
         self.material_record_id = None
         self.material_urls = ()
         self.displayed_materials = None
@@ -85,7 +89,13 @@ class HistoryWidget(QWidget):
         self.activities.currentRowChanged.connect(self._show_materials)
         layout.addWidget(self.activities, 2)
         self.selection_label = QLabel("선택한 작업 없음")
-        layout.addWidget(self.selection_label)
+        selection = QHBoxLayout()
+        selection.addWidget(self.selection_label, 1)
+        self.recovery = BrowserRecoveryButton(port, self)
+        self.recovery.linked.connect(self.records_changed)
+        self.recovery.linked.connect(self.refresh)
+        selection.addWidget(self.recovery)
+        layout.addLayout(selection)
         layout.addWidget(self.materials, 1)
         self.refresh_button.clicked.connect(self.refresh)
         self.next_button.clicked.connect(self._next_page)
@@ -98,9 +108,11 @@ class HistoryWidget(QWidget):
         for dialog in self.findChildren(RecordDetailsDialog):
             dialog.close()
         self.materials.cancel_url_repair()
+        self.recovery.reset()
         for client in (self.list_client, self.delete_client, self.activity_client):
             client.close()
         self.activity_details.clear()
+        self.pending_browser.close()
         self.refresh_timer.stop()
         self.connected, self.before = connected, None
         self.refresh_rows = None
@@ -155,6 +167,7 @@ class HistoryWidget(QWidget):
         """진행 중인 페이지 요청을 취소하고 최근 작업부터 다시 조회한다."""
         self.refresh_timer.stop()
         if self.connected:
+            self.pending_browser.close()
             self.list_client.close()
             self.activity_client.close()
             self.activity_details.clear()
@@ -217,10 +230,24 @@ class HistoryWidget(QWidget):
         self.status.setText(f"작업 {self.activities.count()}건")
         if replacing:
             self._show_materials(self.activities.currentRow())
+            if rows and (rows[0].get("primary_material") or {}).get("kind", "web") == "web":
+                self.pending_browser.watch(rows[0]["id"], rows[0].get("process_name"))
             # 타임라인에 없는 실행 파일·시간은 기존 활동 API의 최근 200건에서만 보완한다.
             if any(not {"process_name", "active_duration_ms"} <= row.keys()
                    or not (row.get("ended_at") or row.get("last_active_at")) for row in rows[:200]):
                 self.activity_client.get(f"{ACTIVITY_HISTORY_PATH}?limit=200")
+
+    def _browser_linked(self, record_id, primary, _page, payload):
+        """새 방문이 처음 선택한 행과 같은 제목이어도 해당 ID의 행만 보완한다."""
+        item = self.activities.item(0)
+        if not item or str(item.data(Qt.ItemDataRole.UserRole)) != record_id:
+            return
+        if item is self.activities.currentItem():
+            self.material_client.close()
+            self._materials_received(payload)
+        else:
+            row = item.data(Qt.ItemDataRole.UserRole + 2)
+            self._display_row(item, row | {"primary_material": {"kind": primary.kind, "value": primary.value}})
 
     @staticmethod
     def _display_row(item, row):
@@ -321,6 +348,7 @@ class HistoryWidget(QWidget):
 
     def _show_materials(self, index, *, retry_original=True):
         """다른 작업에는 원본부터 표시하고, 같은 작업 갱신 중에는 이미 보이는 본문 링크를 유지한다."""
+        self.recovery.reset()
         self.material_client.close()
         self.material_record_id = None
         self.material_urls = ()
@@ -351,6 +379,7 @@ class HistoryWidget(QWidget):
 
     def _materials_failed(self, *_):
         """읽기에 실패한 자료의 URL을 차단 대상으로 사용하지 않는다."""
+        self.recovery.reset()
         self.material_record_id = None
         self.material_urls = ()
         self.displayed_materials = None
@@ -384,6 +413,11 @@ class HistoryWidget(QWidget):
         self.material_record_id = record_id
         self.material_urls = urls
         self.displayed_materials = (record_id, path, primary)
+        if (not (primary or path or data["documents"] or data["web_pages"])
+                and str(row.get("process_name")).casefold() in ("chrome.exe", "msedge.exe")):
+            self.recovery.check(record_id)
+        else:
+            self.recovery.reset()
         self.material_urls_changed.emit()
 
     def delete_selected(self):

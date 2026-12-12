@@ -28,7 +28,7 @@ def runtime(tmp_path):
     """OS 응답만 가상화하고 실제 추적기·HTTP 처리·DB를 사용한다."""
     state = SimpleNamespace(tick=0, process="chrome.exe", title="가상 페이지")
     detector = SimpleNamespace(
-        get_active_window_handle=lambda: 1, get_process_id=lambda handle: 123,
+        get_active_window_handle=lambda: getattr(state, "handle", 1), get_process_id=lambda handle: 123,
         get_process_name=lambda pid: state.process, normalize_app_name=lambda name: name,
         get_window_title=lambda handle: state.title,
     )
@@ -44,10 +44,111 @@ def runtime(tmp_path):
     return client, state, store, tracker
 
 
-def source(client, record_id, url="https://example.test/a", browser="chrome"):
+def source(client, record_id, url="https://example.test/a", browser="chrome", *, visit_id=None):
     """작업 ID를 명시한 브라우저 출처를 실제 API에 전송한다."""
-    return client.post("/browser/source", headers=AUTH,
-        json={"browser": browser, "url": url, "page_title": "가상 페이지", "record_id": record_id})
+    data = {"browser": browser, "url": url, "page_title": "가상 페이지", "record_id": record_id}
+    if visit_id:
+        data["visit_id"] = visit_id
+    return client.post("/browser/source", headers=AUTH, json=data)
+
+
+def begin_visit(client):
+    """탭에 돌아온 순간에는 브라우저 종류만 전송한다."""
+    response = client.post("/browser/visit", headers=AUTH, json={"browser": "chrome"})
+    assert response.status_code == 200
+    return response.json()["data"]["visit_id"]
+
+
+def test_returning_to_same_window_starts_observation_before_next_poll(runtime):
+    """OS 주기 조회가 없어도 같은 창에 재진입할 때마다 2초 후 별도 작업과 본문이 남는다."""
+    client, state, store, _ = runtime
+    for index in range(3):
+        if index:
+            state.process = "notepad.exe"
+            client.get("/activity/current")
+            state.tick += 1
+            state.process = "chrome.exe"
+        marker = begin_visit(client)
+        assert len(store.get_recent_browser_source_records()) == index
+        if index:
+            assert len(store.get_recent_records()) == index
+            state.tick += 2
+        rid = client.get("/activity/current").json()["data"]["record_id"]
+        sid = source(client, rid, visit_id=marker).json()["data"]["id"]
+        assert client.post("/browser/content", headers=AUTH, json={
+            "browser_source_id": sid, "content_text": f"방문 {index}",
+        }).status_code == 200
+        state.tick += 1
+    rows = read_recent_records(client.get("/records/recent").content)
+    assert len(rows) == 3
+    for index, row in enumerate(reversed(rows)):
+        assert row.primary_material.value == row.browser.url == "https://example.test/a"
+        sid = store.get_record_browser(int(row.id)).id
+        assert store.get_browser_content_record(sid).content_text == f"방문 {index}"
+
+
+@pytest.mark.parametrize("elapsed", [2, 1.875])
+def test_same_title_navigation_counts_elapsed_dwell_once(runtime, elapsed):
+    """주소만 다른 페이지로 넘어가면 서버에서 직접 관측한 2초 중 부족한 시간만 기다린다."""
+    client, state, store, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    first = source(client, rid).json()["data"]["id"]
+    state.tick = 5
+    marker = begin_visit(client)
+    state.tick += elapsed
+    result = source(client, rid, "https://example.test/b", visit_id=marker)
+    if elapsed < 2:
+        assert result.status_code == 409
+        assert result.headers["X-ContextTrace-Visit-Remaining-Ms"] == "125"
+        assert len(store.get_recent_records()) == 1
+        state.tick = 7
+        new_id = client.get("/activity/current").json()["data"]["record_id"]
+        result = source(client, new_id, "https://example.test/b")
+    assert result.status_code == 200 and result.json()["data"]["activity_record_id"] != rid
+    later, earlier = store.get_recent_records()
+    assert earlier.ended_at == later.started_at
+    assert (earlier.active_duration_ms, later.active_duration_ms) == (5000, 2000)
+    assert store.get_record_browser(earlier.id).url == "https://example.test/a"
+    assert store.get_record_browser(later.id).url == "https://example.test/b"
+    assert client.post("/browser/content", headers=AUTH, json={
+        "browser_source_id": first, "content_text": "뒤늦은 본문",
+    }).status_code == 409
+
+
+@pytest.mark.parametrize("change", ["another_visit", "expired", "consumed", "window"])
+def test_previous_visit_cannot_shorten_new_dwell(runtime, change):
+    """창·탭이 달라졌거나 이미 쓴 표식으로는 다음 방문의 체류 시간을 대신할 수 없다."""
+    client, state, store, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    source(client, rid)
+    marker = begin_visit(client)
+    state.tick += 2
+    if change == "another_visit":
+        begin_visit(client)
+    elif change == "expired":
+        state.tick += 9
+    elif change == "consumed":
+        assert source(client, rid, visit_id=marker).status_code == 200
+    else:
+        state.handle = 2
+        assert source(client, rid, "https://example.test/b", visit_id=marker).status_code == 409
+        assert len(store.get_recent_records()) == 1
+        return
+    result = source(client, rid, "https://example.test/b", visit_id=marker)
+    assert result.status_code == 409 and result.headers["X-ContextTrace-Visit-Remaining-Ms"] == "2000"
+    assert len(store.get_recent_records()) == 1
+
+
+def test_visit_requires_auth_and_collecting_foreground_browser(runtime):
+    """미인증 요청, 체류 전 URL, 다른 브라우저 및 수집 중지 상태는 거부한다."""
+    client, _, store, _ = runtime
+    valid = {"browser": "chrome"}
+    assert client.post("/browser/visit", json=valid).status_code in (401, 403)
+    assert client.post("/browser/visit", headers=AUTH, json={**valid, "url": "https://example.test"}).status_code == 422
+    assert client.post("/browser/visit", headers=AUTH, json={"browser": "edge"}).status_code == 409
+    client.put("/privacy/paused", json={"paused": True}, headers=DESKTOP)
+    assert client.post("/browser/visit", headers=AUTH, json=valid).status_code == 403
+    assert not store.get_recent_browser_source_records()
 
 
 def docx_bytes(text="가상 문서 본문"):

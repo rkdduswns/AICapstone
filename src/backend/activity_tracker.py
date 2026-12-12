@@ -2,9 +2,10 @@
 """같은 활성 창을 2초 이상 관측하면 작업 ID를 만들고 머문 시간을 갱신한다."""
 
 import logging
+import secrets
 import sys
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -20,6 +21,16 @@ from shared.activity import (
 logger = logging.getLogger(__name__)
 
 MINIMUM_ACTIVE_SECONDS = 2
+
+
+@dataclass(frozen=True)
+class BrowserVisit:
+    """확장이 전경 탭을 확인한 시점만 기록한다. 주소나 본문은 담지 않는다."""
+
+    visit_id: str
+    record_id: int | None
+    tick: float
+    started_at: str
 
 
 class ActivityTracker:
@@ -42,6 +53,7 @@ class ActivityTracker:
         self._started_at: str | None = None
         self._start_tick: float | None = None
         self._record_id: int | None = None
+        self._browser_visit: BrowserVisit | None = None
         self._privacy_policy = privacy_policy or PrivacyPolicy()
         self._last_sample: CurrentActivity | None = None
 
@@ -99,15 +111,18 @@ class ActivityTracker:
         self._started_at = None
         self._start_tick = None
         self._record_id = None
+        self._browser_visit = None
 
-    def _finish_current(self) -> None:
+    def _finish_current(self, boundary: BrowserVisit | None = None) -> None:
         """현재 세션의 마지막 시각·누적 시간을 갱신한 뒤 추적 상태를 비운다."""
         try:
             # 다른 창이 관측된 순간에는 이전 창이 언제 사라졌는지 알 수 없다.
             # 같은 창에서 시간을 확인해 ID를 발급한 작업만 마지막으로 갱신한다.
             if self._record_id is not None:
-                duration_ms = max(0, int((self._clock() - self._start_tick) * 1000))
-                self._get_store().update_record(self._record_id, self._now().isoformat(), duration_ms)
+                end_tick = boundary.tick if boundary else self._clock()
+                ended_at = boundary.started_at if boundary else self._now().isoformat()
+                duration_ms = max(0, int((end_tick - self._start_tick) * 1000))
+                self._get_store().update_record(self._record_id, ended_at, duration_ms)
         except Exception as exc:
             logger.warning("Activity persistence failed (%s)", type(exc).__name__)
         finally:
@@ -119,12 +134,33 @@ class ActivityTracker:
         self._identity, self._window = identity, window
         self._start_tick, self._started_at = tick, now
 
-    def restart_browser_visit(self, record_id: int) -> CurrentActivity | None:
-        """동일 브라우저 창에서 URL이 바뀐 경우 새 방문의 관측 시간을 시작한다."""
+    def observe_browser_visit(self) -> str:
+        """현재 창에 한해 탭 전환 시각을 잠시 보관하고, 다음 전환 때 이전 표식을 폐기한다."""
+        self._browser_visit = BrowserVisit(
+            secrets.token_hex(16), self._record_id, self._clock(), self._now().isoformat(),
+        )
+        return self._browser_visit.visit_id
+
+    def take_browser_visit(self, record_id: int, visit_id: str | None) -> BrowserVisit | None:
+        """첫 출처 요청에만 시간을 인정한다. 창·프로세스·제목 전환 시에는 이미 초기화된다."""
+        visit = self._browser_visit
+        if visit is None or visit.visit_id != visit_id:
+            return None
+        self._browser_visit = None
+        if visit.record_id == record_id and 0 <= self._clock() - visit.tick <= 10:
+            return visit
+        return None
+
+    def restart_browser_visit(self, record_id: int, boundary: BrowserVisit | None = None) -> CurrentActivity | None:
+        """같은 제목의 URL 전환은 확장이 확인한 시각부터 세고 앞 작업과의 중복 시간을 뺀다."""
         if self._record_id != record_id:
             return None
-        identity = self._identity
-        self.finish()
+        identity, window = self._identity, self._window
+        self._last_sample = None
+        self._finish_current(boundary)
+        if boundary:
+            self._identity, self._window = identity, window
+            self._start_tick, self._started_at = boundary.tick, boundary.started_at
         activity = self.get_current_activity()
         return activity if identity == self._identity else None
 

@@ -9,6 +9,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Callable
+from urllib.parse import unquote
 
 from backend.activity_deletion import ActivityDeletionMixin
 from backend.privacy import PrivacyPolicy
@@ -22,6 +23,7 @@ from shared.activity import (
     DocumentRecord,
 )
 from shared.browser import BrowserPage
+from shared.browser_values import is_legacy_article_viewer
 from shared.document import LocalDocument
 from shared.records import ContextRecord, PrimaryMaterial
 from shared.search_data import (
@@ -202,10 +204,15 @@ class ActivityStore(ActivityDeletionMixin):
                         browser TEXT NOT NULL,
                         url TEXT NOT NULL,
                         page_title TEXT NOT NULL,
-                        captured_at TEXT NOT NULL
+                        captured_at TEXT NOT NULL,
+                        recovered_from_id INTEGER
                     )
                     """
                 )
+                # 원본 방문 삭제 후에도 복구본을 새 방문의 근거로 쓰지 않도록 원래 번호만 남긴다.
+                if not any(row["name"] == "recovered_from_id"
+                           for row in connection.execute("PRAGMA table_info(browser_source_records)")):
+                    connection.execute("ALTER TABLE browser_source_records ADD COLUMN recovered_from_id INTEGER")
                 connection.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_browser_source_captured_at
@@ -1476,6 +1483,110 @@ class ActivityStore(ActivityDeletionMixin):
                     connection.execute("INSERT INTO record_browser_sources VALUES (?, ?)",
                                        (activity_record_id, source_id))
                 return source_id
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _prior_browser_source(connection: sqlite3.Connection, target: sqlite3.Row,
+                              policy: PrivacyPolicy) -> sqlite3.Row | None:
+        """같은 브라우저에서 하루 이내에 직접 확인했던 출처가 한 주소로 일치해야 한다."""
+        browser = {"chrome.exe": "chrome", "msedge.exe": "edge"}.get(target["process_name"].casefold())
+        if not browser or target["process_id"] <= 0:
+            return None
+        rows = connection.execute("""
+            SELECT s.id, s.url, s.page_title, s.captured_at, s.browser, a.application
+            FROM activity_records a JOIN record_browser_sources l ON l.record_id = a.id
+            JOIN browser_source_records s ON s.id = l.source_id
+            WHERE a.id < :id AND a.process_id = :process_id AND a.process_name = :process_name COLLATE NOCASE
+                AND a.window_title = :window_title AND s.recovered_from_id IS NULL
+                AND julianday(a.started_at) BETWEEN julianday(:started_at) - 1 AND julianday(:started_at)
+                AND julianday(s.captured_at) BETWEEN julianday(:started_at) - 1 AND julianday(:started_at)
+            ORDER BY julianday(s.captured_at) DESC, a.id DESC, s.id DESC
+        """, dict(target))
+        latest = None
+        for page in rows:
+            # 차단된 주소나 서로 다른 탭이 섞인 후보에서 남은 주소 하나를 임의 선택하지 않는다.
+            if (page["browser"] != browser or not page["page_title"].strip()
+                    or page["page_title"] not in target["window_title"] or policy.contains_sensitive_data(page["page_title"])
+                    or policy.is_blocked(page["application"], target["process_name"])
+                    or (latest and latest["url"] != page["url"])):
+                return None
+            if latest is None:
+                latest = page
+        if latest is None:
+            return None
+        url = latest["url"]
+        if (policy.visible_browser_url(browser, url) != url or policy.contains_sensitive_data(unquote(url))
+                or is_legacy_article_viewer(url)):
+            return None
+        return latest
+
+    def browser_recovery(self, record_id: int, policy: PrivacyPolicy,
+                         confirmation: dict | None = None) -> dict | None:
+        """후보만 조회하거나, 쓰기 잠금 안에서 다시 확인한 이전 자료를 독립된 출처로 복사한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE" if confirmation is not None else "BEGIN")
+                target = connection.execute("""
+                    SELECT id, application, process_name, process_id, window_title, started_at, original_file_path
+                    FROM activity_records WHERE id = ?
+                """, (record_id,)).fetchone()
+                if target is None:
+                    raise LookupError("Missing activity record")
+                # 이전 기록에는 확장의 시크릿 탭 여부가 없으므로 제목에 표시가 남아 있으면 제외한다.
+                title = target["window_title"].casefold()
+                private_markers = ("[redacted]", "incognito", "inprivate", "시크릿 모드", "시크릿 창")
+                if (policy.collection_paused or policy.is_blocked(target["application"], target["process_name"])
+                        or any(marker in title for marker in private_markers) or policy.contains_sensitive_data(title)
+                        or target["original_file_path"]):
+                    return None
+                linked = connection.execute("""
+                    SELECT s.recovered_from_id, s.url, s.browser, c.id IS NOT NULL AS has_content
+                    FROM record_browser_sources l JOIN browser_source_records s ON s.id = l.source_id
+                    LEFT JOIN browser_content_records c ON c.browser_source_id = s.id
+                    WHERE l.record_id = ? ORDER BY s.id DESC LIMIT 1
+                """, (record_id,)).fetchone()
+                if linked:
+                    # 첫 성공 응답이 유실돼 같은 요청을 보내더라도 자동 연결과 기존 본문은 건드리지 않는다.
+                    if (confirmation and linked["recovered_from_id"] == confirmation["source_id"]
+                            and linked["url"] == confirmation["url"]
+                            and bool(linked["has_content"]) == confirmation["has_content"]
+                            and policy.visible_browser_url(linked["browser"], linked["url"]) == linked["url"]):
+                        return confirmation
+                    return None
+                # 구형 데이터베이스의 문서 연결과 검색 출처만 남아 있는 작업도 보존한다.
+                if connection.execute("""
+                    SELECT 1 FROM record_document_sources WHERE record_id = :id
+                    UNION ALL SELECT 1 FROM search_sources WHERE context_id = :id LIMIT 1
+                """, {"id": record_id}).fetchone():
+                    return None
+                page = self._prior_browser_source(connection, target, policy)
+                if page is None:
+                    return None
+                body = connection.execute("""
+                    SELECT content_text, captured_at, truncated FROM browser_content_records
+                    WHERE browser_source_id = ? AND julianday(captured_at) BETWEEN julianday(?) AND julianday(?)
+                """, (page["id"], page["captured_at"], target["started_at"])).fetchone()
+                has_content = bool(body and body["content_text"].strip()
+                                   and not policy.contains_sensitive_data(body["content_text"]))
+                candidate = {"source_id": page["id"], "url": page["url"], "has_content": has_content}
+                if confirmation is None:
+                    return candidate
+                if confirmation != candidate:
+                    return None
+                new_id = connection.execute("""
+                    INSERT INTO browser_source_records(browser, url, page_title, captured_at, recovered_from_id)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (page["browser"], page["url"], page["page_title"], page["captured_at"], page["id"])).lastrowid
+                connection.execute("INSERT INTO record_browser_sources VALUES (?, ?)", (record_id, new_id))
+                if has_content:
+                    # 확보 시각은 이전 캡처를 유지하고 다음 검색 때 새 작업 ID로 본문을 색인한다.
+                    connection.execute("""
+                        INSERT INTO browser_content_records(browser_source_id, content_text, captured_at, truncated)
+                        VALUES (?, ?, ?, ?)
+                    """, (new_id, body["content_text"], body["captured_at"], body["truncated"]))
+                return candidate
         finally:
             connection.close()
 

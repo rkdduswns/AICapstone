@@ -12,7 +12,7 @@ import pytest
 import uvicorn
 from docx import Document
 from PySide6.QtCore import QSettings, Qt, QUrl
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from backend.activity_store import ActivityStore
 from backend.activity_tracker import ActivityTracker
@@ -22,6 +22,7 @@ from client.documents_client import DocumentsClient
 from client.onboarding import SetupDialog, extension_folder, unpacked_extension_id
 from client.record_details import RecordDetailsDialog
 from client.window import MainWindow
+from shared.activity import ActiveWindow
 
 
 @pytest.fixture(scope="module")
@@ -319,6 +320,98 @@ def test_file_selection_denied_by_privacy(app, window, live_backend, pick_docx, 
     assert "synthetic-denied" not in recent.status.text()
     assert live_backend[2].get_recent_document_records() == []
     assert live_backend[2].get_record(record_id).original_file_path is None
+
+
+def test_recover_previous_visit_only_after_confirming_selected_task(app, window, live_backend, monkeypatch):
+    """확인을 취소하거나 작업을 바꾸면 복구하지 않고, 승인하면 선택한 작업에만 복사한다."""
+    _, state, store = live_backend
+    browser = ActiveWindow("chrome.exe", "chrome.exe", 42, state.title)
+    url = "https://example.test/notes"
+    first = store.save_browser_source_record("chrome", url, state.title, "2026-10-21T00:00:02Z", 1)
+    store.save_browser_content_record(first, "이전 방문 원문", "2026-10-21T00:00:03Z")
+    second = store.save_record(browser, "2026-10-21T00:00:04Z", "2026-10-21T00:00:07Z", 3000)
+    history = window.history
+    window.tabs.setCurrentWidget(history)
+    history.refresh()
+    wait_for(app, lambda: history.activities.count() == 2)
+    history.activities.setCurrentRow(0)
+    wait_for(app, history.recovery.isVisible)
+
+    def cancel(_parent, _title, message, *_):
+        assert url in message and "본문" in message and f"#{second}" in message
+        return QMessageBox.StandardButton.No
+
+    def select_another(*_):
+        history.activities.setCurrentRow(1)
+        return QMessageBox.StandardButton.Yes
+
+    for action in (cancel, select_another):
+        monkeypatch.setattr(QMessageBox, "question", action)
+        history.recovery.click()
+        assert history.recovery.write.reply is None and store.get_record_browser(second) is None
+    assert not history.recovery.isVisible()
+    history.activities.setCurrentRow(0)
+    wait_for(app, history.recovery.isVisible)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    history.recovery.click()
+    wait_for(app, lambda: url in history.material_urls and history.material_record_id == second)
+    assert not history.recovery.isVisible() and history.activities.currentRow() == 0
+    assert store.get_record_browser(1).id == first
+    copy = store.get_record_browser(second)
+    assert copy.id != first and copy.url == url
+    assert store.get_browser_content_record(copy.id).content_text == "이전 방문 원문"
+
+
+@pytest.mark.parametrize("view", ["history", "recent"])
+@pytest.mark.parametrize("already_linked", [True, False])
+def test_revisited_browser_record_gets_late_link_without_reopening(app, window, live_backend, view, already_linked):
+    """같은 창·제목의 두 번째 작업만 늦게 연결돼도 목록과 선택을 직접 갱신한다."""
+    store = live_backend[2]
+    browser = ActiveWindow("chrome.exe", "chrome.exe", 42, "가상 조사 자료")
+    previous = "https://example.test/first"
+    store.save_browser_source_record("chrome", previous, browser.window_title, "2026-10-21T00:00:02Z", 1)
+    when = "2026-10-21T00:00:04Z"
+    another = store.save_record(browser, when, "2026-10-21T00:00:06Z", 2000)
+    address = "https://example.test/revisited"
+    if already_linked:
+        source = store.save_browser_source_record("chrome", address, browser.window_title, when, another)
+    listing = getattr(window, view)
+    listing.pending_browser.retry.setInterval(300)
+    window.tabs.setCurrentWidget(listing)
+    if view == "history":
+        listing.refresh()
+        wait_for(app, lambda: listing.activities.count() == 2 and listing.material_client.reply is None)
+        listing.activities.setCurrentRow(1)
+        wait_for(app, lambda: listing.material_record_id == 1)
+
+        def link_at(row):
+            return listing.activities.item(row).toolTip()
+    else:
+        wait_for(app, lambda: len(listing.records) == 2)
+        listing.table.selectRow(1)
+
+        def link_at(row):
+            return listing.table.item(row, 4).text()
+
+    if not already_linked:
+        assert link_at(0) in ("", "—") and link_at(1) == previous
+        source = store.save_browser_source_record("chrome", address, browser.window_title, when, another)
+    wait_for(app, lambda: address == link_at(0), timeout=3)
+    assert link_at(1) == previous
+    assert listing.selection_label.text() == "선택한 작업 #1"
+    if view == "history":
+        listing.activities.setCurrentRow(0)
+        wait_for(app, lambda: address in listing.material_urls)
+    else:
+        listing.table.selectRow(0)
+        wait_for(app, lambda: listing.web_content.loaded)
+        assert listing.open_url_button.isEnabled() and address in listing.detail.toPlainText()
+    store.save_browser_content_record(source, "재방문 본문", "2026-10-21T00:00:07Z")
+    if view == "history":
+        wait_for(app, lambda: bool(listing.materials.body_targets), timeout=3)
+    else:
+        wait_for(app, lambda: listing.web_content.text.toPlainText() == "재방문 본문", timeout=3)
+    assert not listing.pending_browser.retry.isActive()
 
 
 @pytest.mark.parametrize("kind", ["web", "file"])

@@ -37,6 +37,7 @@ from backend.document_extractor import (
 )
 from backend.embedding import EmbeddingService
 from backend.history_sources import (
+    active_browser,
     context_record,
     install_source_routes,
     require_browser_activity,
@@ -58,6 +59,7 @@ from shared.activity import (
     BROWSER_CONNECTION_PATH,
     BROWSER_CONTENT_PATH,
     BROWSER_SOURCE_PATH,
+    BROWSER_VISIT_PATH,
 )
 from shared.browser import BrowserPage
 from shared.document import LocalDocument, read_document
@@ -110,6 +112,13 @@ from shared.sessions import (
 logger = logging.getLogger(__name__)
 
 
+class BrowserVisitRequest(BaseModel):
+    """체류 확인 전에는 브라우저 종류만 받아 현재 창의 관측을 시작한다."""
+
+    model_config = {"extra": "forbid"}
+    browser: Literal["chrome", "edge"]
+
+
 class BrowserSourceRequest(BaseModel):
     """Validated data received from a browser extension."""
 
@@ -119,6 +128,7 @@ class BrowserSourceRequest(BaseModel):
     # 기존 수신 전용 요청은 None이다. 새 연결 요청은 관측한 실제 작업 ID를 반드시 보낸다.
     record_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     context_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
+    visit_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
     @field_validator("record_id", "context_id", mode="before")
     @classmethod
@@ -439,7 +449,8 @@ def create_app(
         CORSMiddleware, allow_origins=[], allow_origin_regex=EXTENSION_ORIGIN,
         allow_methods=["POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"],
         # 확장이 같은 방문을 다시 확인할 수 있도록 대기 시간과 시작 시각을 제공한다.
-        expose_headers=["Retry-After", "X-ContextTrace-Visit-Start"], allow_credentials=False,
+        expose_headers=["Retry-After", "X-ContextTrace-Visit-Start", "X-ContextTrace-Visit-Remaining-Ms"],
+        allow_credentials=False,
     )
     app.state.activity_store = activity_store
     app.state.browser_privacy_policy = policy
@@ -1322,6 +1333,14 @@ def create_app(
         return {"ok": True, "error": None,
                 "data": {"service": SERVICE_NAME, "api_version": API_VERSION, "connected": True}}
 
+    @app.post(BROWSER_VISIT_PATH)
+    async def begin_browser_visit(payload: BrowserVisitRequest, authorization: str | None = Header(default=None)):
+        """전경 탭의 체류와 OS 작업 관측을 동시에 시작하고 한 번 쓸 표식만 돌려준다."""
+        require_browser_token(authorization)
+        check_collection()
+        active_browser(tracker, payload.browser)
+        return {"ok": True, "error": None, "data": {"visit_id": tracker.observe_browser_visit()}}
+
     @app.post(BROWSER_SOURCE_PATH)
     async def save_browser_source(
         payload: BrowserSourceRequest,
@@ -1362,9 +1381,12 @@ def create_app(
         if payload.record_id is not None and payload.context_id is not None and payload.record_id != payload.context_id:
             raise HTTPException(422, detail="Conflicting context IDs")
         linked_record_id = payload.context_id if payload.context_id is not None else payload.record_id
+        if payload.visit_id is not None and linked_record_id is None:
+            raise HTTPException(422, detail="A visit needs an active record")
         if linked_record_id is not None:
             record_id, linked_record_id = save_linked_browser(
-                tracker, linked_record_id, payload.browser, sanitized_url, sanitized_title, captured_at)
+                tracker, linked_record_id, payload.browser, sanitized_url, sanitized_title, captured_at,
+                payload.visit_id)
             captured_at = store.get_record_browser(linked_record_id).captured_at
         else:
             record_id = store.save_browser_source_record(

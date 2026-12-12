@@ -40,6 +40,15 @@ class BrowserUrlCorrection(BaseModel):
     corrected_url: str = Field(min_length=1, max_length=4096)
 
 
+class BrowserRecovery(BaseModel):
+    """사용자가 확인한 이전 방문 자료의 주소와 본문 유무까지 대조한다."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_id: int = Field(ge=1, le=2**63 - 1)
+    expected_url: str = Field(min_length=1, max_length=4096, serialization_alias="url")
+    has_content: bool
+
+
 class PausedRequest(BaseModel):
     """문자열/숫자를 bool로 강제 변환하거나 다른 설정을 함께 쓰지 않는다."""
 
@@ -103,6 +112,33 @@ def install_client_routes(app: FastAPI) -> None:
                             app.state.clipboard_enabled, list(policy.blocked_urls)),
             RecordingStatus(reason == "allowed", reason),
         )))
+
+    def browser_recovery(record_id: int, confirmation: BrowserRecovery | None = None):
+        """같은 창 제목만으로는 방문을 확정할 수 없어 명시적으로 확인한 자료만 연결한다."""
+        if not 0 < record_id < 2**63:
+            raise HTTPException(422)
+        tracker = app.state.activity_tracker
+        try:
+            candidate = tracker.store.browser_recovery(
+                record_id, tracker.privacy_policy,
+                confirmation.model_dump(by_alias=True) if confirmation else None,
+            )
+        except LookupError:
+            raise HTTPException(404) from None
+        if confirmation and candidate is None:
+            raise HTTPException(409)
+        data = {"linked": True} if confirmation else {"candidate": candidate}
+        return {"ok": True, "error": None, "data": data}
+
+    @app.get("/records/{record_id}/browser-recovery", dependencies=[Depends(desktop_request)])
+    async def previous_browser_source(record_id: int):
+        """후보를 미리 볼 때는 저장된 이전 본문이나 창 제목을 전송하지 않는다."""
+        return browser_recovery(record_id)
+
+    @app.put("/records/{record_id}/browser-recovery", dependencies=[Depends(desktop_request)])
+    async def link_previous_browser_source(record_id: int, payload: BrowserRecovery):
+        """사용자가 미리 본 주소와 연결 범위가 달라지면 다시 선택하도록 한다."""
+        return browser_recovery(record_id, payload)
 
     @app.put("/records/{record_id}/browser-url", dependencies=[Depends(desktop_request)])
     async def restore_browser_url(record_id: int, payload: BrowserUrlCorrection):

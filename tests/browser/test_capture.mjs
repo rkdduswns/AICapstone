@@ -340,6 +340,45 @@ test("서버가 같은 제목의 URL 전환으로 시작한 방문만 다시 연
   }
 });
 
+test("방문 관측의 남은 시간만 기다리되 같은 주소의 탭이 다른 창으로 옮겨졌으면 포기한다", async t => {
+  for (const [header, delay, moved] of [["4", 4, false], ["1", 1, true], ["0", 2000, false],
+    ["2001", 2000, false], ["1.5", 2000, false]]) {
+    const f = fixture();
+    const tab = {windowId: 3, id: 7, url: "https://example.test/article", title: "기사"};
+    f.setTab(tab);
+    const posts = [];
+    const fetcher = async (url, options) => {
+      if (url.endsWith("/browser/source")) {
+        posts.push(JSON.parse(options.body));
+        if (posts.length === 1) return {ok: false, status: 409, headers: new Headers({
+          "X-ContextTrace-Visit-Start": "split", "X-ContextTrace-Visit-Remaining-Ms": header,
+        })};
+        return {ok: true, json: async () => ({ok: true, error: null, data: {id: 3, activity_record_id: 15}})};
+      }
+      if (url.endsWith("/activity/current") && posts.length) {
+        return {ok: true, json: async () => ({ok: true, error: null, data: {
+          collection_status: "collecting", record_id: "15", window: {process_name: "chrome.exe"},
+          timing: {started_at: "split", active_duration_ms: 2000},
+        }})};
+      }
+      return f.fetcher(url, options);
+    };
+    t.mock.method(globalThis, "setTimeout", (resume, wait) => {
+      assert.equal(wait, delay);
+      if (moved) f.setTab({...tab, windowId: 4});
+      resume();
+    });
+    const checkpoint = {visitId: "a".repeat(32)};
+    const result = capturePage(f.api, settings, fetcher, "chrome", {includeBody: false, checkpoint});
+    if (moved) await assert.rejects(result, /이동/);
+    else assert.equal((await result).recordId, "15");
+    assert.equal(posts[0].visit_id, "a".repeat(32));
+    assert.deepEqual(posts.map(post => post.record_id), moved ? ["12"] : ["12", "15"]);
+    if (!moved) assert.ok(!("visit_id" in posts[1]));
+    t.mock.restoreAll();
+  }
+});
+
 
 test("수동 연결도 이미 열린 브라우저 창에서 방금 바뀐 탭은 2초 뒤 확인한다", async t => {
   const f = fixture();

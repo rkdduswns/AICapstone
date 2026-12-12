@@ -1,4 +1,4 @@
-import {CaptureError, captureErrorMessage, capturePage} from "./capture.mjs";
+import {beginBrowserVisit, CaptureError, captureErrorMessage, capturePage} from "./capture.mjs";
 import {focusedSource, linkActiveSource, samePage} from "./automatic.mjs";
 import {activateInstallerTab, openInstallerTab} from "./installer.mjs";
 
@@ -16,8 +16,9 @@ chrome.runtime.onInstalled.addListener(async ({reason}) => {
 
 const ALARM = "check-focused-source";
 const DWELL_MS = 2000;
-const POLL_MS = 3000;
-let timer, revision = 0, watching = false, windowId, lastNotice;
+const POLL_MS = 1000;
+const FOCUS_RETRY_MS = 150;
+let timer, revision = 0, watching = false, windowId, watchedTab, lastNotice;
 
 async function showNotice(message) {
   if (!message || message === lastNotice) return;
@@ -30,31 +31,47 @@ function stop() {
   clearTimeout(timer);
   watching = false;
   windowId = undefined;
+  watchedTab = undefined;
 }
 
 // 주소·본문은 저장하지 않고 이 전경 방문의 작업과 본문 지문만 메모리에서 비교한다.
-async function update() {
+async function update(expected) {
   stop();
   const visit = revision;
   const current = () => visit === revision;
   watching = true;
-  const {token} = await chrome.storage.local.get("token");
+  windowId = expected?.windowId;
+  const settings = await chrome.storage.local.get({port: 8765, token: ""});
   if (!current()) return;
-  if (!token) { stop(); return; }
+  if (!settings.token) { stop(); return; }
+  const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
   async function check(previous, checkpoint, failures) {
     if (!current()) return;
     let page;
     try {
       page = await focusedSource(chrome);
       if (!current()) return;
-      if (!page) { stop(); return; }
-      windowId = page.tab.windowId;
-      if (!samePage(page, previous)) {
-        // 탭 이벤트를 받지 못한 SPA 주소 변경에도 새 주소에서 온전히 2초 체류했는지 확인한다.
-        timer = setTimeout(() => check(page, {}, 0), DWELL_MS);
+      // 창 전환 알림보다 탭 조회 결과가 늦게 바뀌기도 한다. 이전 창을 연결하지 않고 짧게 다시 확인한다.
+      if (!previous && expected && (!page || expected.windowId !== page.tab.windowId ||
+          (expected.tabId !== undefined && expected.tabId !== page.tab.id))) {
+        if (failures < 3) timer = setTimeout(() => check(undefined, checkpoint, failures + 1), FOCUS_RETRY_MS);
+        // 오래된 이벤트에 계속 묶이지 않게 현재 전경 창부터 새로 확인하고 체류를 다시 잰다.
+        else timer = setTimeout(() => update(), POLL_MS);
         return;
       }
-      const browser = /Edg\//.test(navigator.userAgent) ? "edge" : "chrome";
+      if (!page) { stop(); return; }
+      windowId = page.tab.windowId;
+      watchedTab = page.tab;
+      if (!samePage(page, previous)) {
+        // 탭 이벤트를 받지 못한 SPA 주소 변경에도 새 주소에서 온전히 2초 체류했는지 확인한다.
+        const next = {};
+        timer = setTimeout(() => check(page, next, 0), DWELL_MS);
+        // 서버의 방문 확인이 늦어져도 저장은 기다리지 않는다. 다른 창·탭으로 옮긴 뒤의 응답은 버린다.
+        beginBrowserVisit(settings, browser).then(visitId => {
+          if (current() && visitId && !next.recordId) next.visitId = visitId;
+        });
+        return;
+      }
       const result = await linkActiveSource(chrome, browser, fetch, current, page, checkpoint);
       if (!current()) return;
       if (result) await showNotice(result.hasText ? "URL과 본문을 연결했습니다." :
@@ -66,8 +83,9 @@ async function update() {
       failures++;
     }
     if (!current()) return;
-    if (!page || failures >= 3) { stop(); return; }
-    timer = setTimeout(() => check(page, checkpoint, failures), POLL_MS);
+    // 서버가 재시작되거나 OS 작업 전환과 겹쳐도 같은 전경 페이지를 다음 알람까지 방치하지 않는다.
+    const delay = failures >= 3 ? 3000 : POLL_MS;
+    timer = setTimeout(() => check(page, checkpoint, failures), delay);
   }
   await check(undefined, {}, 0);
 }
@@ -104,12 +122,18 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === ALARM && !watching) return update();
 });
 chrome.tabs.onActivated.addListener(info => {
-  if (windowId === undefined || info.windowId === windowId) return update();
+  if ((windowId === undefined || info.windowId === windowId) &&
+      (!watchedTab || info.tabId !== watchedTab.id)) return update(info);
 });
-chrome.tabs.onUpdated.addListener((_id, change, tab) => {
-  if (tab.active && (windowId === undefined || tab.windowId === windowId) && (change.url || change.status)) return update();
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (!tab.active || (windowId !== undefined && tab.windowId !== windowId) || !(change.url || change.status)) return;
+  if (change.status === "loading") return stop();
+  // 같은 탭의 완료 이벤트가 중복돼도 체류 시간이나 진행 중인 본문 연결을 초기화하지 않는다.
+  if (watchedTab?.id === tabId && watchedTab.url === tab.url && tab.status === "complete" && !tab.pendingUrl) return;
+  return update({windowId: tab.windowId, tabId});
 });
-chrome.windows.onFocusChanged.addListener(id => id === chrome.windows.WINDOW_ID_NONE ? stop() : update());
+chrome.windows.onFocusChanged.addListener(id =>
+  id === chrome.windows.WINDOW_ID_NONE ? stop() : update({windowId: id}));
 // 브라우저 설정에서 권한을 회수해도 대기 중인 자동 전송을 즉시 무효화한다.
 function settingsChanged() {
   stop();

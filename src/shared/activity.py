@@ -8,6 +8,7 @@ from shared.protocol import API_VERSION, SERVICE_NAME
 ACTIVITY_PATH = "/activity/current"
 ACTIVITY_HISTORY_PATH = "/activity/history"
 BROWSER_CONNECTION_PATH = "/browser/connection"
+BROWSER_VISIT_PATH = "/browser/visit"
 BROWSER_SOURCE_PATH = "/browser/source"
 BROWSER_CONTENT_PATH = "/browser/content"
 

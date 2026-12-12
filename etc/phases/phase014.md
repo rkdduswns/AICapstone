@@ -66,3 +66,7 @@
 ## 2026-12-12 연결 상태와 탭 순서
 
 `feat/desktop-background-ux`에서 검색창과 현재 작업 화면이 같은 서버 연결 팝업을 사용한다. `test_application_window.py`와 `test_live_backend.py`에서 창 크기와 답변 유지, 명시적인 서버 재확인을 검증했다. `test_tab_order.py`에서 탭 드래그, 메뉴 순서, 화면별 순서 복원과 웹 본문 유지를 확인했다.
+
+## 2026-12-12 브라우저 재방문 연결
+
+`feat/desktop-background-ux`에서 확장 0.4.1의 전경 탭 확인과 Windows 창 관측을 함께 시작한다. `test_automatic_dwell.mjs`와 `test_history_sources.py`에서 전경 전환 지연, 같은 페이지 복귀, 같은 제목의 다른 URL과 2초 경계를 확인했다. `test_browser_recovery.py`와 `test_live_backend.py`에서 이전 방문 후보의 중복·차단 처리, 확인 후 복구, 열린 두 목록의 지연 반영을 검증했다. [사용 방법](../../docs/dev/history-source-linking.md)

@@ -3,9 +3,12 @@ import {isSetupPage} from "./installer.mjs";
 /** 페이지 주소·제목 등이 들어갈 수 있는 브라우저 예외는 그대로 표시하거나 보관하지 않는다. */
 export class CaptureError extends Error {}
 class PendingVisit extends Error {
-  constructor(startedAt) {
+  constructor(startedAt, remaining) {
     super("Browser visit is pending");
     this.startedAt = startedAt;
+    // 네트워크 이동 시간만큼 부족한 경우만 남은 시간을 기다리고 구버전은 기존 2초를 적용한다.
+    this.remaining = /^[1-9]\d{0,3}$/.test(remaining) && Number(remaining) <= MIN_VIEW_MS
+      ? Number(remaining) : MIN_VIEW_MS;
   }
 }
 const MIN_VIEW_MS = 2000;
@@ -57,21 +60,19 @@ function readPage(expectedUrl) {
     retryEmpty: Boolean(visible && !text.trim())};
 }
 
-/** 현재 페이지를 명시적인 작업 ID에 연결한다. 토큰·본문을 로그에 남기지 않는다. */
-export async function capturePage(api, settings, fetcher = fetch, browser = "chrome",
-    {includeBody = true, activeTab, waitForPage = false, checkpoint} = {}) {
+/** 방문 시작과 실제 저장 모두 설정한 로컬 포트로만 보내고 리디렉션은 허용하지 않는다. */
+function localClient(settings, fetcher) {
   const port = Number(settings.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535 || !settings.token?.trim()) {
     throw new CaptureError("Backend 포트와 연결 토큰을 먼저 저장해 주세요.");
   }
   const base = `http://127.0.0.1:${port}`;
-  /** 요청 목적지는 고정 loopback 경로이며 응답의 URL을 네트워크 목적지로 쓰지 않는다. */
-  async function request(path, payload) {
+  return async function request(path, payload) {
     const response = await fetcher(base + path, {
       method: payload ? "POST" : "GET",
       redirect: "error",
       credentials: "omit",
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(path === "/browser/visit" ? MIN_VIEW_MS : 10000),
       headers: payload ? {"Content-Type": "application/json", Authorization: `Bearer ${settings.token}`}
                        : {Accept: "application/json"},
       ...(payload ? {body: JSON.stringify(payload)} : {}),
@@ -80,7 +81,7 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
       // 새 방문을 시작한 409에만 시작 시각 헤더가 있다. 오류 본문은 다른 충돌과 같은 형식이다.
       const startedAt = response.headers?.get("X-ContextTrace-Visit-Start");
       if (path === "/browser/source" && response.status === 409 && startedAt) {
-        throw new PendingVisit(startedAt);
+        throw new PendingVisit(startedAt, response.headers.get("X-ContextTrace-Visit-Remaining-Ms"));
       }
       throw new CaptureError(({
         401: "연결 토큰을 확인해 주세요.",
@@ -94,7 +95,24 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
       throw new CaptureError("호환되지 않는 Backend 응답입니다.");
     }
     return body.data;
+  };
+}
+
+/** 실제 주소·제목은 보내지 않고 서버가 지금부터 창의 체류 시간을 관측할 수 있게 한다. */
+export async function beginBrowserVisit(settings, browser, fetcher = fetch) {
+  try {
+    const request = localClient(settings, fetcher);
+    const {visit_id: visitId} = await request("/browser/visit", {browser});
+    if (typeof visitId === "string" && /^[0-9a-f]{32}$/.test(visitId)) return visitId;
+  } catch {
+    // 구버전 서버나 일시적인 연결 오류여도 체류 후 현재 작업 ID를 확인하는 절차는 계속한다.
   }
+}
+
+/** 현재 페이지를 명시적인 작업 ID에 연결한다. 토큰·본문을 로그에 남기지 않는다. */
+export async function capturePage(api, settings, fetcher = fetch, browser = "chrome",
+    {includeBody = true, activeTab, waitForPage = false, checkpoint} = {}) {
+  const request = localClient(settings, fetcher);
   // 수동 연결은 팝업의 활성 탭, 자동 연결은 사이트 권한까지 확인된 활성 탭만 사용한다.
   const getTab = activeTab || (async () => (await api.tabs.query({active: true, currentWindow: true}))[0]);
   const tab = await getTab();
@@ -103,7 +121,7 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
   }
   async function confirmTab() {
     const current = await getTab();
-    if (current?.id !== tab.id || current.url !== tab.url || current.incognito) {
+    if (current?.id !== tab.id || current.windowId !== tab.windowId || current.url !== tab.url || current.incognito) {
       throw new CaptureError("페이지가 이동했거나 연결 권한이 변경됐습니다.");
     }
     return current;
@@ -152,16 +170,19 @@ export async function capturePage(api, settings, fetcher = fetch, browser = "chr
   // 체크포인트는 한 전경 탭의 같은 URL·권한에서만 유지한다. 새 OS 작업은 같은 페이지라도 별도로 연결한다.
   if (checkpoint && checkpoint.recordId === String(activity.record_id) && checkpoint.title === title &&
       (!includeBody || Date.now() < checkpoint.nextBodyCheck)) return;
-  const saveSource = recordId => request("/browser/source", {
+  const saveSource = (recordId, visitId) => request("/browser/source", {
     browser, url: snapshot.url, page_title: title,
-    record_id: recordId,
+    record_id: recordId, visit_id: visitId,
   });
+  // 같은 탭에서 이후에 생긴 다른 작업과 본문 재확인에는 이전 방문 확인값을 재사용하지 않는다.
+  const visitId = checkpoint?.visitId;
+  if (checkpoint) delete checkpoint.visitId;
   let source;
   try {
-    source = await saveSource(activity.record_id);
+    source = await saveSource(activity.record_id, visitId);
   } catch (error) {
     if (!(error instanceof PendingVisit)) throw error;
-    const next = await waitForVisit(error.startedAt, MIN_VIEW_MS);
+    const next = await waitForVisit(error.startedAt, error.remaining);
     await confirmTab();
     source = await saveSource(next.record_id);
   }

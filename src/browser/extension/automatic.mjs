@@ -27,7 +27,8 @@ export async function focusedSource(api) {
   const win = await api.windows.getLastFocused();
   if (!win.focused || win.incognito) return;
   const [tab] = await api.tabs.query({windowId: win.id, active: true});
-  if (!tab?.url || tab.incognito || tab.status !== "complete" || tab.pendingUrl) return;
+  if (!tab?.url || tab.incognito || tab.status !== "complete" || tab.pendingUrl ||
+      (tab.windowId !== undefined && tab.windowId !== win.id)) return;
   const url = new URL(tab.url);
   if (!["https:", "http:"].includes(url.protocol) || isSetupPage(url)) return;
   const access = await automaticSiteAccess(api, url);
@@ -38,7 +39,8 @@ export async function focusedSource(api) {
 }
 
 export function samePage(left, right) {
-  return Boolean(left && right && left.tab.id === right.tab.id && left.tab.url === right.tab.url
+  return Boolean(left && right && left.tab.windowId === right.tab.windowId &&
+    left.tab.id === right.tab.id && left.tab.url === right.tab.url
     && left.includeBody === right.includeBody);
 }
 
