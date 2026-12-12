@@ -55,10 +55,17 @@ class HistoryWidget(QWidget):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.cleanup_client = JsonRequest(port, self)
+        self.cleanup_client.received.connect(self._cleanup_received)
+        self.cleanup_client.failed.connect(lambda *_: self._show_pending_copies(None))
+        self.cleanup_button = QPushButton()
+        self.cleanup_button.hide()
+        self.cleanup_button.clicked.connect(self._retry_cleanup)
+        layout.addWidget(self.cleanup_button)
         buttons = QHBoxLayout()
         self.original = OriginalFileEditor(port, self)
         self.original.changed.connect(self.original_changed)
-        self.original.failed.connect(self.status.setText)
+        self.original.failed.connect(self._original_failed)
         self.material_client = JsonRequest(port, self)
         self.material_client.received.connect(self._materials_received)
         self.material_client.failed.connect(self._materials_failed)
@@ -83,6 +90,7 @@ class HistoryWidget(QWidget):
         self.activities.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.materials = MaterialLinks(port=port)
         self.materials.body_requested.connect(self._open_web_source)
+        self.materials.retry_requested.connect(self._choose_original)
         self.materials.url_restored.connect(self._article_restored)
         self.activities.itemDoubleClicked.connect(self._open_details)
         self.activities.setToolTip("기록을 더블클릭하면 전체 정보를 볼 수 있습니다.")
@@ -112,6 +120,8 @@ class HistoryWidget(QWidget):
         for client in (self.list_client, self.delete_client, self.activity_client):
             client.close()
         self.activity_details.clear()
+        self.cleanup_client.close()
+        self.cleanup_button.hide()
         self.pending_browser.close()
         self.refresh_timer.stop()
         self.connected, self.before = connected, None
@@ -135,6 +145,12 @@ class HistoryWidget(QWidget):
         item = self.activities.currentItem()
         if item:
             self.original.choose(item.data(Qt.ItemDataRole.UserRole), item.data(Qt.ItemDataRole.UserRole + 1))
+
+    def _original_failed(self, message):
+        """같은 파일을 다시 골랐다가 실패하면 이전 본문의 상태도 다시 확인한다."""
+        self.status.setText(message)
+        if self.connected and self.activities.currentItem():
+            self._show_materials(self.activities.currentRow(), retry_original=False)
 
     def original_changed(self, record_id, path):
         """현재 페이지와 선택을 보존하면서 해당 경로·자료만 새로 조회한다."""
@@ -191,6 +207,7 @@ class HistoryWidget(QWidget):
             # 새 페이지를 검증한 다음 교체한다. 이전 페이지에 있던 선택도 ID로 복원한다.
             if any(type(row["id"]) is not int or row["id"] < 1 for row in rows):
                 raise ValueError
+            self._show_pending_copies(data.get("pending_copy_count", 0))
             item = self.activities.currentItem()
             selected_id = item.data(Qt.ItemDataRole.UserRole) if item else None
             replacing = self.refresh_rows is not None
@@ -232,7 +249,7 @@ class HistoryWidget(QWidget):
             self._show_materials(self.activities.currentRow())
             if rows and (rows[0].get("primary_material") or {}).get("kind", "web") == "web":
                 self.pending_browser.watch(rows[0]["id"], rows[0].get("process_name"))
-            # 타임라인에 없는 실행 파일·시간은 기존 활동 API의 최근 200건에서만 보완한다.
+            # 실행 파일·시간이 빠진 구형 서버만 최근 200건으로 보완한다.
             if any(not {"process_name", "active_duration_ms"} <= row.keys()
                    or not (row.get("ended_at") or row.get("last_active_at")) for row in rows[:200]):
                 self.activity_client.get(f"{ACTIVITY_HISTORY_PATH}?limit=200")
@@ -400,7 +417,11 @@ class HistoryWidget(QWidget):
             path = data.get("original_file_path", path)
             raw = data.get("primary_material", row.get("primary_material"))
             primary = read_primary_material(raw)
-            urls = self.materials.show_materials(record_id, path, data["documents"], data["web_pages"], primary=primary)
+            urls = self.materials.show_materials(
+                record_id, path, data["documents"], data["web_pages"], primary=primary,
+                refresh_failed=data.get("document_refresh_failed") is True,
+                last_success=data.get("document_last_success_at"),
+            )
             if raw != row.get("primary_material") or path != row.get("original_file_path"):
                 self._display_row(item, row | {"primary_material": raw, "original_file_path": path})
                 item.setData(Qt.ItemDataRole.UserRole + 1, path)
@@ -449,8 +470,35 @@ class HistoryWidget(QWidget):
         except (ValueError, TypeError):
             self._error("삭제 결과를 확인할 수 없습니다. 새로고침해 주세요.")
             return
+        self._show_pending_copies(data.get("pending_copy_count", 0))
         self.records_changed.emit()
         self.refresh()
+
+    def _show_pending_copies(self, count):
+        """기록 목록 갱신으로 사본 정리 실패 안내가 사라지지 않게 별도 버튼을 쓴다."""
+        if type(count) is int and count == 0:
+            self.cleanup_button.hide()
+            return
+        status = f"문서 사본 {count}개 삭제 대기" if type(count) is int and count > 0 else "사본 삭제 상태 미확인"
+        self.cleanup_button.setText(f"{status}  ·  파일을 닫고 삭제 재시도")
+        self.cleanup_button.setEnabled(self.cleanup_client.reply is None)
+        self.cleanup_button.show()
+
+    def _retry_cleanup(self):
+        """이미 승인한 사본만 대상으로 재시도하고 새 기록에는 영향을 주지 않는다."""
+        if self.connected and self.cleanup_client.reply is None:
+            self.cleanup_button.setEnabled(False)
+            self.cleanup_client.post("/records/retry-copy-cleanup", b"{}")
+
+    def _cleanup_received(self, payload):
+        """정리 결과가 확인되기 전에는 완료로 표시하지 않는다."""
+        try:
+            data = data_object(payload)
+            if data.get("retried") is not True:
+                raise ValueError
+            self._show_pending_copies(data.get("pending_copy_count", 0))
+        except (TypeError, ValueError):
+            self._show_pending_copies(None)
 
     def _error(self, message):
         """이전 상세를 현재 결과로 오인하지 않게 비운다."""

@@ -361,6 +361,9 @@ def test_ollama_declines_with_evidence_or_reports_missing_model(tmp_path):
     assert response.status_code == 200
     assert response.json()["data"]["insufficient_evidence"] is True
     assert "Ollama가 검색된 본문에서" in response.json()["data"]["answer"]
+    related = response.json()["data"]["evidence"]
+    assert len(related) == 1 and "강의동 3층" in related[0]["text"]
+    assert related[0]["context_id"] == "1" and related[0]["source"]["kind"] == "document"
     generator.generate.assert_called_once()
 
     ollama_client = _client(store, generator=OllamaAnswerGenerator())
@@ -369,3 +372,39 @@ def test_ollama_declines_with_evidence_or_reports_missing_model(tmp_path):
         response = ollama_client.post("/records/answer", json=question)
     assert response.status_code == 424
     assert response.json()["error"]["code"] == "OLLAMA_MODEL_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("change", ["delete", "block", "replace", "relink"])
+@pytest.mark.parametrize("citation", ["both", "time_only", "none"])
+def test_rag_invalidates_entire_response_if_any_model_input_changes(tmp_path, change, citation):
+    """모델이 장소 문서를 인용하지 않아도 답변·열람 후보 어디에도 변경 전 자료를 남기지 않는다."""
+    store = ActivityStore(tmp_path / "activity.db")
+    place = _add_document(store, tmp_path, name="place.pdf", text="집결지는 은방울역입니다.")
+    clock = _add_document(store, tmp_path, name="time.pdf", text="세 시에 모입니다.", process="chrome.exe")
+    policy = PrivacyPolicy()
+    generator = Mock()
+
+    def generate(query, evidence):
+        """입력 선정 뒤에 사용자가 삭제하거나 정책·원본을 바꾸는 시점을 재현한다."""
+        assert {row.id for row in evidence} == {f"chunk-{place}", f"chunk-{clock}"}
+        if change == "delete":
+            store.delete_activity_record(1)
+        elif change == "block":
+            policy.blocked_applications.add("code.exe")
+        elif change == "replace":
+            with store._connect() as db:
+                db.execute("UPDATE search_chunks SET text='장소 변경' WHERE id=?", (f"chunk-{place}",))
+        else:
+            with store._connect() as db:
+                db.execute("UPDATE search_sources SET context_id=2 WHERE document_id=?", (place,))
+        refs = {"none": [], "both": [f"chunk-{place}", f"chunk-{clock}"], "time_only": [f"chunk-{clock}"]}
+        return RAGAnswer("은방울역에서 세 시에 모입니다.", refs[citation])
+
+    generator.generate.side_effect = generate
+    response = _client(store, policy=policy, generator=generator).post(
+        "/records/answer", json={"query": "집결지와 시간은?"}
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["insufficient_evidence"] and data["evidence"] == []
+    assert "변경" in data["answer"] and "은방울역" not in data["answer"]

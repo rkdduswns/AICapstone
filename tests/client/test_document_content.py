@@ -82,7 +82,7 @@ def server():
                 records = [ContextRecord(
                     identifier, "가상 문서 앱", "sample.exe", "가상 문서 창",
                     "2026-10-12T10:00:00+09:00", f"2026-10-12T10:{20-index:02d}:00+09:00",
-                    10000, 1, document=document,
+                    10000, 1, document=document, original_file_path=settings.get("paths", {}).get(identifier),
                 ) for index, (identifier, document) in enumerate(settings["sources"].items())]
                 body = asdict(RecentRecordsResponse(RecentRecords(records)))
                 if settings["legacy"]:
@@ -361,3 +361,28 @@ def test_legacy_record_does_not_request_document(app, window, server):
     window.recent.detail_tabs.setCurrentWidget(widget)
     assert server[1]["requests"] == []
     assert "파일 출처가 없습니다" in widget.status.text() and not widget.button.isEnabled()
+
+
+def test_failed_refresh_retains_original_for_reselection(app, window, server, monkeypatch):
+    """원본만 남은 작업은 저장 문서가 없다는 안내 대신 실패 시각과 재선택 동작을 제공한다."""
+    failure = asdict(RecordDocumentContentResponse(RecordDocumentContent("9", None)))
+    failure["data"].update(document_refresh_failed=True, document_last_success_at=CONTENT.captured_at)
+    server[1].update(sources={"9": None}, paths={"9": PDF.file_path}, override=failure)
+    widget = open_records(app, window)
+    window.recent.detail_tabs.setCurrentWidget(widget)
+    wait_for(app, lambda: "문서 갱신 실패" in widget.status.text())
+    assert "마지막 성공" in widget.status.text()
+    assert not widget.loaded and not widget.text.toPlainText() and not widget.source.toPlainText()
+    assert widget.retry.isVisible() and widget.button.isEnabled() and window.width() == 620
+    selected = []
+    monkeypatch.setattr(window.recent.original, "choose", lambda *args: selected.append(args))
+    widget.retry.click()
+    assert selected == [(9, PDF.file_path)]
+    server[1].update(override=None, contents={"9": CONTENT})
+    widget.button.click()
+    wait_for(app, lambda: widget.loaded)
+    assert widget.text.toPlainText() == TEXT
+    server[1].update(override=failure)
+    window.recent.original.failed.emit("재선택 실패")
+    wait_for(app, lambda: "문서 갱신 실패" in widget.status.text())
+    assert not widget.text.toPlainText()

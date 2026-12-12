@@ -1,7 +1,9 @@
 """개별 작업과 구형 세션 호환, 삭제·종료 API를 OS 창 감지와 분리해 검증한다."""
 
 from datetime import datetime, timezone
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.activity_store import ActivityStore
@@ -168,6 +170,75 @@ def test_delete_activity_and_delete_all_api_require_correct_target_and_confirmat
         assert client.get("/sessions").json()["data"]["sessions"] == []
 
 
+@pytest.mark.parametrize("mode", ["single", "all", "document"])
+def test_locked_managed_copy_retries_after_restart_without_removing_original(tmp_path, monkeypatch, mode):
+    """관리 사본 잠금은 삭제 실패로 남기고 잠금 해제 후 별도 삭제나 재시작으로 정리한다."""
+    directory = tmp_path / "copies"
+    directory.mkdir()
+    source = tmp_path / "original.docx"
+    copy = directory / "kept.docx"
+    copy.write_bytes(b"copy")
+    source.write_bytes(b"original")
+    store = ActivityStore(tmp_path / "cleanup.db")
+    stamp = "2026-12-12T02:00:00+00:00"
+    rid = _save_activity(store, stamp, stamp)
+    did = store.save_document_record(
+        copy, "문서 내용", stamp, context_id=rid, stored_file_path=str(copy), original_file_path=str(source),
+    )
+    endpoint = {"single": f"/records/{rid}", "all": "/records?confirm=true", "document": f"/documents/{did}"}[mode]
+
+    def restart():
+        """매번 DB를 새로 열어 대기 항목이 프로세스 메모리에만 남는 문제를 막는다."""
+        return TestClient(create_app(activity_store=ActivityStore(tmp_path / "cleanup.db"),
+                                     document_storage_dir=directory, collection_interval=None))
+
+    real_unlink = Path.unlink
+
+    def locked(path, *args, **kwargs):
+        """파일을 열어 둔 Windows 앱이 삭제를 거절하는 상황을 모든 플랫폼에서 재현한다."""
+        if path == copy:
+            raise PermissionError("locked")
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", locked)
+        with restart() as client:
+            response = client.delete(endpoint)
+            assert response.json()["data"]["pending_copy_count"] == 1
+            assert copy.exists() and store.get_document_file_path(did) is None
+            assert str(copy) not in response.text
+        with restart() as client:
+            assert client.get("/records/timeline").json()["data"]["pending_copy_count"] == 1
+            assert client.post("/records/retry-copy-cleanup").status_code == 403
+            if mode == "single":
+                patch.setattr(Path, "unlink", real_unlink)
+                result = client.post("/records/retry-copy-cleanup", headers={"X-ContextTrace-Client": "desktop"})
+                assert result.json()["data"] == {"retried": True} and not copy.exists()
+            if mode == "document":
+                copy.write_bytes(b"another file, same name")
+    with restart() as client:
+        assert "pending_copy_count" not in client.get("/records/timeline").json()["data"]
+        assert copy.exists() == (mode == "document")
+        assert source.read_bytes() == b"original"
+
+
+def test_pending_copy_outside_storage_and_current_original_are_never_deleted(tmp_path):
+    """오래된 DB에 남은 경로가 관리 폴더 밖이거나 여전히 원본이면 삭제하지 않는다."""
+    store = ActivityStore(tmp_path / "safe.db")
+    directory = tmp_path / "managed"
+    directory.mkdir()
+    origin = directory / "original.pdf"
+    outside = tmp_path / "outside.pdf"
+    stamp = "2026-12-12T02:00:00+00:00"
+    for path in (origin, outside):
+        path.write_bytes(b"keep")
+        store.save_document_record(path, "본문", stamp, stored_file_path=str(path),
+                                   original_file_path=str(origin))
+    store.delete_all_records()
+    assert store.retry_copy_cleanup(directory) == 0
+    assert origin.exists() and outside.exists()
+
+
 def test_app_shutdown_flushes_current_activity_once(tmp_path):
     store = ActivityStore(tmp_path / "shutdown.db")
     clock = [100.0]
@@ -307,6 +378,10 @@ def test_search_endpoint_response_time_with_hundreds_of_records(tmp_path):
         second = restarted_client.get("/records/timeline", params={"before": first["before"]}).json()["data"]
         assert len(second["records"]) == 100
         assert second["before"] is None
+        # 최근 200건 밖에서도 추가 조회 없이 해당 행의 시간과 프로세스를 식별한다.
+        oldest = second["records"][-1]
+        assert oldest["process_id"] == 1234 and oldest["active_duration_ms"] == 60_000
+        assert oldest["ended_at"] == "2026-11-19T09:00:30+00:00"
         assert [row["window_title"] for row in first["records"] + second["records"]] == [
             f"phase14 benchmark {index}.py" for index in reversed(range(300))
         ]

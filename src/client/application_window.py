@@ -23,6 +23,7 @@ from client.theme import apply_client_style, set_role
 from client.window import MainWindow
 from client.window_geometry import fit_window
 from shared.protocol import DEFAULT_PORT
+from shared.search import MAX_SEARCH_KEYWORD
 
 
 class ApplicationWindow(QWidget):
@@ -82,8 +83,11 @@ class ApplicationWindow(QWidget):
         self.management.search_invalidated.connect(self.search.reset_request)
         self.search.query.setPlaceholderText("기록 제목이나 질문을 입력하세요")
         self.search.query.setToolTip("질문을 입력하고 Enter를 누르세요. 제목으로 찾으려면 Alt+F를 누르세요.")
-        self.search.search_button.setToolTip("질문을 입력하면 저장된 자료에서 답을 찾습니다.")
+        self.search.search_button.setToolTip("Enter로 저장된 웹 페이지와 PDF, DOCX 본문에 대해 질문합니다.")
         self.search.records_button.clicked.connect(self._search_records)
+        self.search.related_button.clicked.connect(lambda: self._search_records(body_only=True))
+        self.management.connection_settings.show()
+        self.management.connection_settings.clicked.connect(self._show_connection_settings)
         self.search.open_record_action.triggered.connect(self._open_linked_record)
         self.search.preferred_size_changed.connect(self._resize_search)
         self.search.search_requested.connect(self.rag.ask)
@@ -104,14 +108,20 @@ class ApplicationWindow(QWidget):
             action.setData(index)
             self.management_actions[index] = action
 
-    def _search_records(self) -> None:
-        """작은 창의 입력을 전체 기간·출처의 제목 검색에 넘기고 생성 모델은 호출하지 않는다."""
+    def _show_connection_settings(self) -> None:
+        """서버 확인과 모델 준비, 확장 권한 설정은 서로 다른 단계임을 구분한다."""
+        self.show_management(self.management.tabs.indexOf(self.management.current_activity_tab))
+
+    def _search_records(self, *, body_only: bool = False) -> None:
+        """좁은 창에서 요청한 전체 기간 검색에는 직전 관리 화면의 조건을 적용하지 않는다."""
         widget = self.management.search
         keyword = self.search.query.text().strip()
-        if len(keyword) > widget.keyword.maxLength():
-            self.search.show_request_error(f"기록 검색어는 {widget.keyword.maxLength()}자까지 입력해 주세요.")
+        if not body_only and len(keyword) > MAX_SEARCH_KEYWORD:
+            self.search.show_request_error(f"기록 검색어는 {MAX_SEARCH_KEYWORD}자까지 입력해 주세요.")
             return
         self.show_management(self.management.tabs.indexOf(widget))
+        if widget.cancel_button.isEnabled():
+            widget.cancel()
         widget.results.setCurrentWidget(widget.record_results)
         widget.process_name.clear()
         widget.source.setCurrentIndex(0)
@@ -119,7 +129,10 @@ class ApplicationWindow(QWidget):
         widget.order.setCurrentIndex(0)
         widget.keyword.setText(keyword)
         widget.keyword.setFocus()
-        widget.search()
+        if body_only:
+            widget.search_body()
+        else:
+            widget.search()
 
     def _open_linked_record(self) -> None:
         """근거의 명시적 작업 ID로 상세를 열고 재연결 시 최근 기록과 함께 닫는다."""

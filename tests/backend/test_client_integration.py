@@ -1,5 +1,6 @@
 """실제 추적기·정책·SQLite를 사용하여 Client용 API의 연결 경계를 검증한다."""
 
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -240,8 +241,8 @@ def test_pause_blocks_browser_ingestion(runtime):
     assert store.get_recent_browser_source_records() == []
 
 
-def test_copy_before_dwell_is_not_read_or_replayed(runtime):
-    """최초 2초 안에 관측한 복사 내용은 읽지 않고 작업 확정 뒤의 새 복사만 저장한다."""
+def test_copy_before_dwell_is_read_only_after_confirmation(runtime):
+    """최초 2초에는 본문을 열지 않고, 같은 창·같은 변경 번호에 한해 확정 뒤 수집한다."""
     _, clock, store, tracker = runtime
     state = SimpleNamespace(sequence=1, text="확정 전 복사")
     reads = []
@@ -250,24 +251,97 @@ def test_copy_before_dwell_is_not_read_or_replayed(runtime):
         reads.append(state.text)
         return state.text
 
+    start = datetime(2026, 10, 21, tzinfo=timezone.utc)
     collector = ClipboardCollector(tracker, clipboard_reader=read,
-                                   clipboard_stamp=lambda: (state.sequence, 42))
+                                   clipboard_stamp=lambda: (state.sequence, 42),
+                                   now=lambda: start + timedelta(seconds=clock.tick))
     collector.set_enabled(True)
     assert collector.collect_once() is None
     clock.tick = 1
     state.sequence += 1
     assert collector.collect_once() is None
-    assert not store.get_recent_records()
+    assert not reads and not store.get_recent_records() and not store.get_recent_clipboard_records()
     clock.tick = 2
-    assert collector.collect_once() is None
+    assert collector.collect_once() is not None
     assert len(store.get_recent_records()) == 1
-    assert not reads and not store.get_recent_clipboard_records()
+    saved, = store.get_recent_clipboard_records()
+    assert saved.content == "확정 전 복사"
+    assert saved.captured_at == (start + timedelta(seconds=1)).isoformat()
+    assert collector.collect_once() is None
 
     state.sequence += 1
     state.text = "확정 뒤 복사"
     assert collector.collect_once() is not None
-    assert reads == [state.text]
-    assert [row.content for row in store.get_recent_clipboard_records()] == [state.text]
+    assert reads == ["확정 전 복사", state.text]
+    assert [row.content for row in store.get_recent_clipboard_records()] == [state.text, "확정 전 복사"]
+
+
+def test_unconfirmed_copy_is_discarded_when_same_process_switches_windows(runtime, monkeypatch):
+    """같은 제목·프로세스·감지 시각으로 다른 창에 들어가도 이전 복사를 넘겨 저장하지 않는다."""
+    _, clock, store, tracker = runtime
+    state = SimpleNamespace(sequence=1, handle=1)
+    monkeypatch.setattr(tracker._detector, "get_active_window_handle", lambda: state.handle)
+    collector = ClipboardCollector(
+        tracker, enabled=True, clipboard_reader=lambda: pytest.fail("짧은 창의 본문을 읽었습니다."),
+        clipboard_stamp=lambda: (state.sequence, 42),
+    )
+    state.sequence += 1
+    assert collector.collect_once() is None
+    state.handle = 2
+    assert collector.collect_once() is None
+    clock.tick = 2
+    assert collector.collect_once() is None
+    assert len(store.get_recent_records()) == 1
+    assert not store.get_recent_clipboard_records()
+
+
+def test_pending_copy_is_cleared_on_pause_and_only_newest_sequence_can_be_read(runtime):
+    """대기 중 비활성 구간을 만나면 복사를 폐기하고 새 창에서는 덮어쓴 원문을 추측하지 않는다."""
+    client, clock, store, _ = runtime
+    state = SimpleNamespace(sequence=1, text="처음")
+    collector = client.app.state.clipboard_collector
+    collector._stamp = lambda: (state.sequence, 42)
+    reads = []
+    collector._clipboard_reader = lambda: reads.append(state.text) or state.text
+    client.put("/privacy/clipboard", json={"clipboard_enabled": True}, headers=HEADERS)
+    state.sequence += 1
+    client.get("/activity/current")
+    client.put("/privacy/paused", json={"paused": True}, headers=HEADERS)
+    client.put("/privacy/paused", json={"paused": False}, headers=HEADERS)
+    confirm_window(client, clock)
+    assert not reads and not store.get_recent_clipboard_records()
+    clock.title = "다음 창"
+    for text in ("새 복사", "마지막 복사"):
+        state.sequence += 1
+        state.text = text
+        client.get("/activity/current")
+    assert not reads
+    clock.tick += 2
+    client.get("/activity/current")
+    assert reads == ["마지막 복사"]
+    assert [entry.content for entry in store.get_recent_clipboard_records()] == reads
+
+
+def test_background_copies_between_regular_samples_keep_both_events(runtime):
+    """정규 창 조회를 30초로 늦춰도 별도 API 조회 없이 두 복사를 감지하며, 유휴 중 창은 읽지 않는다."""
+    _, clock, store, tracker = runtime
+    state = SimpleNamespace(sequence=1)
+    app = create_app(activity_tracker=tracker, activity_store=store, collection_interval=30,
+                     clipboard_reader=lambda: f"복사 {state.sequence}")
+    app.state.clipboard_collector._stamp = lambda: (state.sequence, 42)
+    with TestClient(app) as client:
+        confirm_window(client, clock)
+        client.put("/privacy/clipboard", json={"clipboard_enabled": True}, headers=HEADERS)
+        for count in (1, 2):
+            state.sequence += 1
+            deadline = time.monotonic() + 3
+            while len(store.get_recent_clipboard_records()) != count:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        reads = clock.reads
+        time.sleep(0.25)
+        assert clock.reads == reads
+        assert [r.content for r in store.get_recent_clipboard_records()] == ["복사 3", "복사 2"]
 
 
 def test_clipboard_sequence_and_owner_prevent_stale_association(runtime):

@@ -129,6 +129,13 @@ class ActivityStore(ActivityDeletionMixin):
                 # 지연된 자동 추출이 수동으로 교체한 원본을 덮어쓰지 않도록 세대를 보존한다.
                 if "original_revision" not in activity_columns:
                     connection.execute("ALTER TABLE activity_records ADD COLUMN original_revision INTEGER NOT NULL DEFAULT 0")
+                # 실패한 본문은 삭제한다. 다시 읽기 안내에 필요한 마지막 성공 시각만 보관한다.
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS document_refresh_failures (
+                        record_id INTEGER PRIMARY KEY REFERENCES activity_records(id) ON DELETE CASCADE,
+                        last_success_at TEXT
+                    )
+                """)
                 if "session_id" not in activity_columns:
                     connection.execute(
                         """
@@ -205,7 +212,8 @@ class ActivityStore(ActivityDeletionMixin):
                         url TEXT NOT NULL,
                         page_title TEXT NOT NULL,
                         captured_at TEXT NOT NULL,
-                        recovered_from_id INTEGER
+                        recovered_from_id INTEGER,
+                        url_reduced INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
@@ -213,6 +221,10 @@ class ActivityStore(ActivityDeletionMixin):
                 if not any(row["name"] == "recovered_from_id"
                            for row in connection.execute("PRAGMA table_info(browser_source_records)")):
                     connection.execute("ALTER TABLE browser_source_records ADD COLUMN recovered_from_id INTEGER")
+                # 쿼리 원문·지문을 저장하지 않고, 원문 이동이 불완전한 자료라는 표시만 보존한다.
+                if not any(row["name"] == "url_reduced"
+                           for row in connection.execute("PRAGMA table_info(browser_source_records)")):
+                    connection.execute("ALTER TABLE browser_source_records ADD COLUMN url_reduced INTEGER NOT NULL DEFAULT 0")
                 connection.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_browser_source_captured_at
@@ -295,6 +307,7 @@ class ActivityStore(ActivityDeletionMixin):
                     connection.execute("ALTER TABLE document_records ADD COLUMN original_file_path TEXT")
                 if "stored_file_path" not in columns:
                     connection.execute("ALTER TABLE document_records ADD COLUMN stored_file_path TEXT")
+                self._install_copy_cleanup(connection)
                 if connection.execute("SELECT 1 FROM record_document_sources l JOIN activity_records a ON a.id=l.record_id "
                                       "JOIN document_records d ON d.id=l.source_id WHERE a.original_file_path IS NULL "
                                       "AND d.original_file_path IS NOT NULL LIMIT 1").fetchone():
@@ -553,17 +566,27 @@ class ActivityStore(ActivityDeletionMixin):
             connection.close()
 
     def capture_revision(self, record_id, path):
-        """현재 작업과 원본 경로가 일치할 때만 자동 갱신용 세대 번호를 준다."""
+        """최초 수동 연결의 빈 경로까지 포함해 갱신을 시작한 원본의 세대 번호를 준다."""
         connection = self._connect()
         try:
             row = connection.execute("SELECT original_revision FROM activity_records "
-                                     "WHERE id=? AND original_file_path=?", (record_id, path)).fetchone()
+                                     "WHERE id=? AND original_file_path IS ?", (record_id, path)).fetchone()
             return row[0] if row else None
         finally:
             connection.close()
 
-    def refresh_document(self, record_id, path, revision, text, captured_at):
-        """본문 변경 시 새 문서 ID를 발급해 오래된 병렬 색인 작업이 이전 근거를 복원하지 못하게 한다."""
+    def document_refresh_status(self, record_id: int) -> dict:
+        """정상 응답의 기존 계약은 유지하고, 갱신 실패 때만 추가 상태를 제공한다."""
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT last_success_at FROM document_refresh_failures WHERE record_id=?",
+                                     (record_id,)).fetchone()
+            return {"document_refresh_failed": True, "document_last_success_at": row[0]} if row else {}
+        finally:
+            connection.close()
+
+    def refresh_document(self, record_id, path, revision, text, captured_at, *, manual_failure=False):
+        """같은 세대의 원본만 갱신한다. 실패 시 검색 조각과 벡터도 외래 키로 함께 지운다."""
         connection = self._connect()
         try:
             with connection:
@@ -575,12 +598,29 @@ class ActivityStore(ActivityDeletionMixin):
                 if not current:
                     return []
                 rows = connection.execute(
-                    "SELECT id, extracted_text, stored_file_path FROM document_records "
+                    "SELECT id, extracted_text, stored_file_path, captured_at FROM document_records "
                     "WHERE context_id=? AND original_file_path=? ORDER BY id DESC", (record_id, path),
                 ).fetchall()
+                copies = [r["stored_file_path"] for r in rows if r["stored_file_path"]
+                          and PureWindowsPath(r["stored_file_path"]) != PureWindowsPath(path)]
+                if text is None:
+                    # 재시도 실패가 반복되더라도 마지막으로 성공한 시각은 잃지 않는다.
+                    connection.execute("""
+                        INSERT INTO document_refresh_failures(record_id, last_success_at) VALUES(?,?)
+                        ON CONFLICT(record_id) DO UPDATE
+                        SET last_success_at=COALESCE(excluded.last_success_at, last_success_at)
+                    """, (record_id, rows[0]["captured_at"] if rows else None))
+                    if manual_failure:
+                        # 재선택 전 시작한 자동 추출이 무효화한 본문을 뒤늦게 되살리지 못하게 한다.
+                        connection.execute("UPDATE activity_records SET original_revision=original_revision+1 "
+                                           "WHERE id=?", (record_id,))
+                else:
+                    connection.execute("DELETE FROM document_refresh_failures WHERE record_id=?", (record_id,))
                 if len(rows) == 1 and rows[0]["extracted_text"] == text:
                     return []
                 connection.executemany("DELETE FROM document_records WHERE id=?", [(row["id"],) for row in rows])
+                if text is None:
+                    return copies
                 source = PureWindowsPath(path)
                 cursor = connection.execute(
                     "INSERT INTO document_records(context_id,file_path,original_file_path,file_name,file_type,"
@@ -588,23 +628,23 @@ class ActivityStore(ActivityDeletionMixin):
                     (record_id, path, path, source.name, source.suffix.lower(), text, captured_at),
                 )
                 connection.execute("INSERT INTO record_document_sources VALUES(?,?)", (record_id, cursor.lastrowid))
-                return [r["stored_file_path"] for r in rows if r["stored_file_path"]
-                        and PureWindowsPath(r["stored_file_path"]) != PureWindowsPath(path)]
+                return copies
         finally:
             connection.close()
 
-    def replace_original(self, record_id, previous, path, text=None, captured_at=None):
+    def replace_original(self, record_id, previous, path, text=None, captured_at=None, *, revision=None):
         """원본 포인터·본문 교체와 이전 근거 삭제를 한 번에 커밋한다."""
         connection = self._connect()
         try:
             with connection:
                 cursor = connection.execute(
                     "UPDATE activity_records SET original_file_path=?, original_revision=original_revision+1 "
-                    "WHERE id=? AND original_file_path IS ?",
-                    (path, record_id, previous),
+                    "WHERE id=? AND original_file_path IS ? AND (? IS NULL OR original_revision=?)",
+                    (path, record_id, previous, revision, revision),
                 )
                 if not cursor.rowcount:
                     raise ValueError("Original changed")
+                connection.execute("DELETE FROM document_refresh_failures WHERE record_id=?", (record_id,))
                 old = connection.execute(
                     "SELECT id, original_file_path, stored_file_path FROM document_records WHERE context_id=? "
                     "AND original_file_path IS NOT NULL ORDER BY id", (record_id,),
@@ -705,23 +745,46 @@ class ActivityStore(ActivityDeletionMixin):
         finally:
             connection.close()
 
-    def get_chunk_provenance(self, chunk_id: str):
-        """근거가 가진 실제 작업 연결과 확보 당시 메타데이터를 함께 반환한다."""
+    def get_answer_passages(self, chunk_ids: list[str]) -> dict[str, DocumentChunk]:
+        """답변 후보의 본문, 작업 연결, 출처를 한 시점에 읽어 생성 전후를 비교한다."""
+        if not chunk_ids:
+            return {}
+        # 긴 모델 호출 동안 쓰기를 막지 않고, 각 검증은 하나의 SELECT로 처리한다.
+        marks = ",".join("?" for _ in chunk_ids)
         connection = self._connect()
         try:
-            row = connection.execute(
-                "SELECT ss.context_id,ss.metadata_json FROM search_sources ss "
-                "JOIN search_chunks c ON c.search_source_id=ss.id WHERE c.id=?", (chunk_id,),
-            ).fetchone()
+            rows = connection.execute(
+                "SELECT c.id,c.text,c.chunk_index,c.semantic_data_id,ss.context_id,ss.metadata_json, "
+                "CASE WHEN d.original_file_path IS NULL THEN d.file_name END AS upload_name "
+                "FROM search_chunks c JOIN search_sources ss ON c.search_source_id=ss.id "
+                "LEFT JOIN document_records d ON d.id=ss.document_id "
+                f"WHERE c.id IN ({marks})", chunk_ids,
+            ).fetchall()
         finally:
             connection.close()
-        if row is None:
-            return None
-        raw = json.loads(row["metadata_json"])
-        browser = BrowserPage(**raw["browser"]) if raw.get("browser") else None
-        document = LocalDocument(**raw["document"]) if raw.get("document") else None
-        return (str(row["context_id"]) if row["context_id"] is not None else None,
-                SourceMetadata(**{**raw, "browser": browser, "document": document}))
+        passages = {}
+        for row in rows:
+            try:
+                raw = json.loads(row["metadata_json"])
+                if not isinstance(raw, dict):
+                    continue
+                browser = BrowserPage(**raw["browser"]) if raw.get("browser") else None
+                document = LocalDocument(**raw["document"]) if raw.get("document") else None
+                metadata = SourceMetadata(**{**raw, "browser": browser, "document": document})
+            except (ValueError, TypeError):
+                # 손상된 출처는 누락된 근거와 마찬가지로 답변에 사용할 수 없다.
+                continue
+            passages[row["id"]] = DocumentChunk(
+                id=row["id"], context_id=str(row["context_id"]) if row["context_id"] is not None else None,
+                chunk_index=row["chunk_index"], text=row["text"], source=metadata,
+                semantic_data_id=row["semantic_data_id"], citation_title=row["upload_name"],
+            )
+        return passages
+
+    def get_chunk_provenance(self, chunk_id: str):
+        """근거가 가진 실제 작업 연결과 확보 당시 메타데이터를 함께 반환한다."""
+        passage = self.get_answer_passages([chunk_id]).get(chunk_id)
+        return (passage.context_id, passage.source) if passage else None
 
     def update_privacy_settings(
         self, changes: dict, defaults: StoredPrivacySettings,
@@ -938,11 +1001,17 @@ class ActivityStore(ActivityDeletionMixin):
         connection = self._connect()
         try:
             rows = connection.execute(
-                "SELECT id, application, process_name, window_title, started_at, original_file_path FROM activity_records "
+                "SELECT id, application, process_name, process_id, window_title, started_at, "
+                "ended_at, active_duration_ms, original_file_path FROM activity_records "
                 "WHERE id<=? ORDER BY id DESC LIMIT ?", ((before - 1) if before else 2**63-1, limit + 1),
             ).fetchall()
-            return {"records": [dict(r) for r in rows[:limit]],
+            data = {"records": [dict(r) for r in rows[:limit]],
                     "before": rows[limit - 1]["id"] if len(rows) > limit else None}
+            # 목록을 다시 열어도 잠긴 사본의 잔여 건수를 볼 수 있다. 파일명은 반환하지 않는다.
+            pending = connection.execute("SELECT COUNT(*) FROM pending_copy_deletions").fetchone()[0]
+            if pending:
+                data["pending_copy_count"] = pending
+            return data
         finally:
             connection.close()
 
@@ -1152,7 +1221,7 @@ class ActivityStore(ActivityDeletionMixin):
             # 같은 시각에 수집됐다는 이유로 다른 세션의 웹 출처를 연결하지 않는다.
             browser_rows = connection.execute(
                 "SELECT DISTINCT b.id,b.browser,b.url,b.page_title,b.captured_at,link.record_id AS context_id,"
-                "CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS has_content "
+                "b.url_reduced, CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS has_content "
                 "FROM browser_source_records b "
                 "JOIN record_browser_sources link ON link.source_id=b.id "
                 "JOIN activity_records a ON a.id=link.record_id "
@@ -1183,6 +1252,7 @@ class ActivityStore(ActivityDeletionMixin):
                     "page_title": str(row["page_title"]),
                     "captured_at": str(row["captured_at"]),
                     "has_content": bool(row["has_content"]),
+                    **({"url_reduced": True} if row["url_reduced"] else {}),
                     "context_id": int(row["context_id"]),
                 }
                 for row in browser_rows
@@ -1452,6 +1522,8 @@ class ActivityStore(ActivityDeletionMixin):
         page_title: str,
         captured_at: str,
         activity_record_id: int | None = None,
+        *,
+        url_reduced: bool = False,
     ) -> int:
         """브라우저 출처를 저장하고 명시한 작업 연결도 같은 트랜잭션에서 확정한다."""
         if not browser.strip():
@@ -1472,11 +1544,12 @@ class ActivityStore(ActivityDeletionMixin):
                         browser,
                         url,
                         page_title,
-                        captured_at
+                        captured_at,
+                        url_reduced
                     )
-                    VALUES (?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (browser, url, page_title, captured_at),
+                    (browser, url, page_title, captured_at, int(url_reduced)),
                 )
                 source_id = int(cursor.lastrowid)
                 if activity_record_id is not None:
@@ -1494,7 +1567,7 @@ class ActivityStore(ActivityDeletionMixin):
         if not browser or target["process_id"] <= 0:
             return None
         rows = connection.execute("""
-            SELECT s.id, s.url, s.page_title, s.captured_at, s.browser, a.application
+            SELECT s.id, s.url, s.url_reduced, s.page_title, s.captured_at, s.browser, a.application
             FROM activity_records a JOIN record_browser_sources l ON l.record_id = a.id
             JOIN browser_source_records s ON s.id = l.source_id
             WHERE a.id < :id AND a.process_id = :process_id AND a.process_name = :process_name COLLATE NOCASE
@@ -1506,7 +1579,7 @@ class ActivityStore(ActivityDeletionMixin):
         latest = None
         for page in rows:
             # 차단된 주소나 서로 다른 탭이 섞인 후보에서 남은 주소 하나를 임의 선택하지 않는다.
-            if (page["browser"] != browser or not page["page_title"].strip()
+            if (page["url_reduced"] or page["browser"] != browser or not page["page_title"].strip()
                     or page["page_title"] not in target["window_title"] or policy.contains_sensitive_data(page["page_title"])
                     or policy.is_blocked(page["application"], target["process_name"])
                     or (latest and latest["url"] != page["url"])):
@@ -1599,11 +1672,11 @@ class ActivityStore(ActivityDeletionMixin):
             with connection:
                 # 활성 탭 재확인은 사용자가 출처를 지정하지 않으므로 작업 내 유일한 같은 제목만 허용한다.
                 updated = connection.execute("""
-                    UPDATE browser_source_records SET url=:url, captured_at=COALESCE(:captured_at, captured_at)
+                    UPDATE browser_source_records SET url=:url, url_reduced=0, captured_at=COALESCE(:captured_at, captured_at)
                     WHERE id=:source_id AND url=:previous
                         AND EXISTS (SELECT 1 FROM record_browser_sources
                                     WHERE source_id=:source_id AND record_id=:record_id)
-                        AND (:title IS NULL OR (page_title=:title AND NOT EXISTS (
+                        AND (:title IS NULL OR (url_reduced=0 AND page_title=:title AND NOT EXISTS (
                             SELECT 1 FROM record_browser_sources WHERE source_id<>:source_id AND record_id=:record_id)))
                         AND NOT EXISTS (SELECT 1 FROM browser_content_records WHERE browser_source_id=:source_id)
                         AND NOT EXISTS (SELECT 1 FROM search_sources WHERE browser_source_id=:source_id)
@@ -1837,6 +1910,11 @@ class ActivityStore(ActivityDeletionMixin):
                     if original_file_path:
                         connection.execute("UPDATE activity_records SET original_file_path=? WHERE id=? "
                                            "AND original_file_path IS NULL", (original_file_path, activity_record_id))
+                        # 같은 원본을 다시 업로드한 경우에만 실패 표시를 해제한다.
+                        connection.execute("DELETE FROM document_refresh_failures WHERE record_id=? "
+                                           "AND EXISTS (SELECT 1 FROM activity_records WHERE id=? "
+                                           "AND original_file_path=?)",
+                                           (activity_record_id, activity_record_id, original_file_path))
                     connection.execute("INSERT INTO record_document_sources VALUES (?, ?)",
                                        (activity_record_id, source_id))
                 return source_id

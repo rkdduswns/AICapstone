@@ -1,5 +1,6 @@
 """Phase 4 저장 기록 조회 계약. DB 형식과 저장 로직은 Backend에서 결정한다."""
 
+import ntpath
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
@@ -11,6 +12,13 @@ from shared.protocol import API_VERSION, SERVICE_NAME
 
 RECENT_RECORDS_PATH = "/records/recent"
 RECENT_RECORDS_LIMIT = 20
+
+
+def reserved_windows_path(value: str | PureWindowsPath) -> bool:
+    """플랫폼과 관계없이 Windows 예약 이름을 검사하고 Python 3.11·3.12도 지원한다."""
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(value)
+    return PureWindowsPath(value).is_reserved()
 
 
 def valid_primary_path(value: object) -> bool:
@@ -27,7 +35,7 @@ def valid_primary_path(value: object) -> bool:
         if path.drive.startswith("\\\\"):
             parts = tuple(path.drive[2:].split("\\")) + parts
         return all(part not in (".", "..") and not part.endswith((" ", "."))
-                   and not any(c in '<>:"|?*' for c in part) and not PureWindowsPath(part).is_reserved()
+                   and not any(c in '<>:"|?*' for c in part) and not reserved_windows_path(part)
                    for part in parts)
     # POSIX 환경에서 기록된 파일은 경로를 표시하고 Windows용 실행기로 넘기지 않는다.
     posix = PurePosixPath(value)

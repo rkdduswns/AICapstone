@@ -69,7 +69,9 @@ class PrivacyWidget(QWidget):
         clipboard_row.addWidget(self.clipboard_status, 1)
         clipboard_row.addWidget(self.clipboard_toggle)
         layout.addLayout(clipboard_row)
-        layout.addWidget(plain_label("클립보드 기록을 켜도 전체 일시정지와 차단 설정이 우선합니다."))
+        layout.addWidget(plain_label(
+            "URL 차단 규칙을 쓰면 Chrome·Edge는 확장이 확인한 허용 탭만 기록합니다. "
+            "복사한 탭은 구분할 수 없어 두 브라우저의 복사 기록은 중지됩니다."))
         # 프로그램과 URL 초안은 독립적으로 적용한다. 안쪽 탭으로 나눠 창 높이를 유지한다.
         programs = QWidget()
         program_layout = QVBoxLayout(programs)
@@ -256,7 +258,7 @@ class PrivacyWidget(QWidget):
             "allowed": "기록 가능", "paused": "기록 일시정지됨",
             "self_excluded": "기록 제외 · 강써치 사용 중",
             "blocked_program": "기록 차단 · 차단 프로그램",
-            "blocked_url": "기록 차단 · 차단 URL",
+            "blocked_url": "기록 보류 · 차단 URL 또는 미확인 주소",
             "sensitive_content": "기록 차단 · 민감 문자열",
             "no_active_window": "기록 대기 · 활성 창 없음",
             "unsupported": "기록 불가 · 미지원 환경", "error": "기록 불가 · 보호 검사 오류",
@@ -298,6 +300,8 @@ class PrivacyWidget(QWidget):
         clipboard_status = ("미확인" if self.state is None else "기능 미지원")
         if enabled is not None:
             clipboard_status = "켜짐" if enabled else "꺼짐"
+            if enabled and self.state.settings.blocked_urls:
+                clipboard_status += " (Chrome·Edge 제외)"
         self.clipboard_status.setText("클립보드 기록 · " + clipboard_status)
         if self.state is None:
             self.toggle.setText("기록 일시정지")

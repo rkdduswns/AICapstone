@@ -5,7 +5,7 @@ from html import escape
 from math import ceil
 from typing import Literal
 
-from PySide6.QtCore import QEvent, QRect, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QRect, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QActionGroup,
     QCloseEvent,
@@ -118,7 +118,12 @@ class CompactSearchWindow(QWidget):
         super().__init__()
         apply_client_style(self)
         self.setWindowTitle("강써치 — 검색 미리보기")
+        self._desktop = desktop_actions
         self._answer_label = "AI 질문" if desktop_actions else "검색"
+        self._elapsed = QElapsedTimer()
+        self._pending_timer = QTimer(self)
+        self._pending_timer.setInterval(1000)
+        self._pending_timer.timeout.connect(self._show_wait)
         self._view = "compact"
         self._result: CompactAnswer | None = None
         self._pending_id: int | None = None
@@ -150,7 +155,12 @@ class CompactSearchWindow(QWidget):
         self.connection_button.setFlat(True)
         self.connection_button.setAccessibleName("서버 연결 상태")
         self.connection_button.hide()
-        self.evidence_button = QPushButton("근거 보기")
+        self.shortcuts = _plain_label("제목 검색 Alt+F   AI 질문 Enter")
+        self.shortcuts.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        set_role(self.shortcuts, "muted")
+        self.evidence_button = QPushButton("관련 본문 보기")
+        self.related_button = QPushButton("관련 본문 찾기")
+        self.related_button.setToolTip("이 질문으로 저장된 웹 페이지와 PDF, DOCX 본문을 검색합니다.")
         self.menu_button = QPushButton()
         apply_menu_icon(self.menu_button, "menu", "화면과 설정 메뉴")
         self.menu_button.setProperty("menuControl", True)
@@ -158,8 +168,10 @@ class CompactSearchWindow(QWidget):
         self.result_view_action = self.main_menu.addAction("결과 보기")
         self.menu_button.setMenu(self.main_menu)
         controls.addWidget(self.connection_button)
-        controls.addStretch(1)
+        controls.addWidget(self.shortcuts, 1)
+        controls.addStretch(0)
         controls.addWidget(self.evidence_button)
+        controls.addWidget(self.related_button)
         controls.addWidget(self.menu_button)
         layout.addLayout(controls)
         layout.addWidget(self.status)
@@ -195,6 +207,8 @@ class CompactSearchWindow(QWidget):
         self.answer_citation_action = self.answer_menu.addAction("선택 근거의 답변으로")
         self.answer_menu_button.setMenu(self.answer_menu)
         detail_controls.addWidget(self.detail_heading, 1)
+        self.record_button = QPushButton("연결 작업 열기")
+        detail_controls.addWidget(self.record_button)
         detail_controls.addWidget(self.answer_menu_button)
         detail_controls.addWidget(self.collapse_button)
         detail_layout.addLayout(detail_controls)
@@ -256,6 +270,8 @@ class CompactSearchWindow(QWidget):
         self.evidence_order_actions["relevance"].setChecked(True)
         self.evidence_menu_button.setMenu(self.evidence_menu)
         evidence_controls.addWidget(self.evidence_picker, 1)
+        self.body_button = QPushButton("본문 보기")
+        evidence_controls.addWidget(self.body_button)
         evidence_controls.addWidget(self.evidence_menu_button)
         evidence_layout.addLayout(evidence_controls)
         self.evidence_body = QWidget()
@@ -291,7 +307,8 @@ class CompactSearchWindow(QWidget):
         layout.addWidget(self.detail_panel, 1)
 
         set_role(self.search_button, "primary")
-        for button in (self.detail_button, self.evidence_button, self.collapse_button):
+        for button in (self.detail_button, self.evidence_button, self.collapse_button,
+                       self.record_button, self.related_button, self.body_button):
             set_role(button, "secondary")
         for button in (self.connection_button, self.menu_button, self.answer_menu_button,
                        self.evidence_menu_button):
@@ -308,6 +325,8 @@ class CompactSearchWindow(QWidget):
         self.result_view_action.triggered.connect(self._toggle_results)
         self.detail_button.clicked.connect(self._show_detail)
         self.evidence_button.clicked.connect(self._show_detail)
+        self.record_button.clicked.connect(self.open_record_action.trigger)
+        self.body_button.clicked.connect(self._toggle_body)
         self.collapse_button.clicked.connect(self._fold_detail)
         self.answer_top_action.triggered.connect(self._answer_top)
         self.answer_citation_action.triggered.connect(self._goto_citation)
@@ -328,6 +347,9 @@ class CompactSearchWindow(QWidget):
             return
         self._request_id += 1
         self._pending_id = self._request_id
+        self._elapsed.start()
+        if self._desktop:
+            self._pending_timer.start()
         self._clear_result()
         self._notice = ""
         self._view = "compact"
@@ -335,10 +357,22 @@ class CompactSearchWindow(QWidget):
         self._render()
         self.search_requested.emit(self._request_id, query)
 
+    def _show_wait(self) -> None:
+        """서버가 단계별 진행률을 제공하지 않아 실제 경과 시간만 표시한다."""
+        if self._pending_id is None:
+            return
+        seconds = self._elapsed.elapsed() // 1000
+        text = f"저장된 본문 검색 및 AI 답변 생성 중  ·  {seconds}초" if self._desktop else "검색 중…"
+        if self._desktop and seconds >= 10:
+            text = f"AI 대기 {seconds}초  ·  첫 질문은 더 걸릴 수 있습니다."
+        self.status.setText(text)
+        self.empty_message.setText(text)
+
     def receive_result(self, request_id: int, result: CompactAnswer) -> None:
         """유효한 요청의 응답만 받아 요약이나 근거 부족·실패 상태로 전환한다."""
         if request_id != self._pending_id:
             return
+        self._pending_timer.stop()
         self._pending_id = None
         if result.status == "answer" and not result.full_answer.strip():
             result = CompactAnswer("error")
@@ -512,6 +546,13 @@ class CompactSearchWindow(QWidget):
         self.detail_text.ensureCursorVisible()
         self.detail_text.setFocus()
 
+    def _toggle_body(self) -> None:
+        """출처 정보를 읽고 있을 때는 접기 전에 선택한 본문으로 되돌린다."""
+        if self.source_details_action.isChecked():
+            self.source_details_action.setChecked(False)
+        else:
+            self.evidence_content_action.trigger()
+
     def _change_evidence_content(self, visible: bool) -> None:
         """내용을 숨기면 출처 정보 선택도 해제하고 드롭다운은 그대로 둔다."""
         if not visible:
@@ -532,8 +573,10 @@ class CompactSearchWindow(QWidget):
         newly_expanded = expanded and not self._evidence_was_expanded
         self.evidence_body.setVisible(expanded)
         count = len(self._result.evidence) if self._result is not None else 0
-        self.evidence_heading.setText(f"근거 {count}개")
+        related = self._result is not None and self._result.status == "insufficient"
+        self.evidence_heading.setText(f"관련 본문 {count}개" if related else f"근거 {count}개")
         showing_source = self.source_details_action.isChecked()
+        self.body_button.setText("본문 접기" if expanded and not showing_source else "본문 보기")
         self.evidence_reading.setCurrentWidget(self.source_details if showing_source else self.evidence_text)
         answered = self._result is not None and self._result.status == "answer"
         screen = self.screen()
@@ -583,6 +626,10 @@ class CompactSearchWindow(QWidget):
         self.answer_top_action.setEnabled(detail and answered)
         self.answer_citation_action.setEnabled(detail and answered and bool(self._citation_spans))
         self.open_record_action.setEnabled(source_active and self.linked_evidence() is not None)
+        self.record_button.setVisible(self._desktop and self.open_record_action.isEnabled())
+        self.body_button.setVisible(self._desktop and source_active and (
+            answered or self.source_details_action.isChecked()
+        ))
         self.copy_source_action.setEnabled(source_active)
         self.source_details_action.setEnabled(source_active)
         self.evidence_content_action.setVisible(answered)
@@ -629,6 +676,7 @@ class CompactSearchWindow(QWidget):
     def _invalidate_request(self) -> None:
         """취소 알림을 보내기 전에 식별자를 폐기해 늦은 응답을 막는다."""
         pending = self._pending_id
+        self._pending_timer.stop()
         self._pending_id = None
         if pending is not None:
             self.search_cancelled.emit(pending)
@@ -715,15 +763,21 @@ class CompactSearchWindow(QWidget):
         self.result_view_action.setText("결과 보기" if self._view == "compact" else "결과 숨기기")
         self.collapse_button.setText("요약으로" if answered else "검색으로")
         self.evidence_button.setVisible(evidence and not answered and not detail_open)
-        self.status.setText("검색 중…" if loading else "" if empty_open else self._notice)
+        self.related_button.setVisible(bool(
+            self._desktop and result and result.status == "insufficient" and not evidence and not detail_open
+        ))
+        self.shortcuts.setVisible(self._desktop and not result and not loading and not self._notice)
+        self.status.setText("" if empty_open else self._notice)
+        self.empty_message.setText(self._notice or "아직 검색 결과가 없습니다.")
+        if loading:
+            self._show_wait()
+            if empty_open:
+                self.status.clear()
         self.status.setVisible(bool(self.status.text()))
-        self.empty_message.setText(
-            "검색 결과를 기다리는 중입니다." if loading else self._notice or "아직 검색 결과가 없습니다.",
-        )
         self.empty_message.setVisible(empty_open)
         self.summary_panel.setVisible(summary_open)
         self.detail_panel.setVisible(detail_open)
-        self.detail_heading.setText("전체 답변" if answered else "확인할 근거")
+        self.detail_heading.setText("전체 답변" if answered else "관련 본문")
         self.answer_section.setVisible(answered)
         self.evidence_section.setVisible(evidence)
         self.evidence_picker.setVisible(evidence)

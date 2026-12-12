@@ -225,6 +225,55 @@ def verify_extension(work: Path, port: int, key_file: Path, extension_source: Pa
             context.close()
 
 
+def verify_distinct_visits(client, page, worker, desktop):
+    """같은 제목·경로의 두 자료와 차단 탭을 별도 프로필에서 실제 확장으로 확인한다."""
+    watch = "https://qa-pages.example.test/watch"
+    blocked = "https://qa-hidden.example.test/private"
+    allowed = "https://qa-pages.example.test/public"
+    fixtures = {watch + "?v=red": "첫 방문의 빨강 메모입니다.",
+                watch + "?v=blue": "둘째 방문의 파랑 메모입니다.",
+                blocked: "기록되면 안 되는 비공개 메모입니다.",
+                allowed: "차단 탭 다음의 공개 메모입니다."}
+    private_title = "GangSearch restricted fixture"
+
+    def render(route):
+        """시험 주소는 네트워크에 접속하지 않고 같은 탭에서 합성 본문을 렌더링한다."""
+        url = route.request.url
+        title = private_title if url == blocked else TITLE
+        route.fulfill(content_type="text/html", body=f"<meta charset=utf-8><title>{title}</title>"
+                      f"<article>{fixtures[url]}</article>")
+
+    for url in fixtures:
+        page.route(url, render)
+    previous, visited = None, {}
+    for color in ("red", "blue"):
+        url = watch + "?v=" + color
+        page.goto(url)
+        previous = wait_for_record(client, page, worker, watch, (), previous_id=previous)
+        wait_for_body(client, page, worker, previous, fixtures[url], ())
+        visited[previous] = fixtures[url]
+    assert len(visited) == 2
+    for record_id, text in visited.items():
+        result = client.get("/records/web-content", params={"record_id": record_id}).raise_for_status()
+        assert result.json()["data"]["content"]["text"] == text
+
+    path = "/privacy/blocked-urls"
+    rules = [{"kind": "domain", "value": "qa-hidden.example.test"}]
+    client.put(path, headers=desktop, json={"blocked_urls": rules}).raise_for_status()
+    try:
+        page.goto(blocked)
+        page.wait_for_timeout(4000)
+        current = client.get("/activity/current").raise_for_status().json()["data"]
+        assert current["record_id"] is None and current.get("pending_browser_id")
+        page.goto(allowed)
+        record_id = wait_for_record(client, page, worker, allowed, ())
+        wait_for_body(client, page, worker, record_id, fixtures[allowed], ())
+        recent = client.get("/records/recent").raise_for_status().text
+        assert private_title not in recent and blocked not in recent
+    finally:
+        client.put(path, headers=desktop, json={"blocked_urls": []}).raise_for_status()
+
+
 def verify_onboarding(work, port, extension_source, *, headless=False):
     """새 프로필에서 설치 마법사 연결·권한 적용부터 서로 다른 사이트의 본문 수집까지 확인한다."""
     from client.onboarding import unpacked_extension_id
@@ -285,6 +334,7 @@ def verify_onboarding(work, port, extension_source, *, headless=False):
             assert len(set(record_ids)) == 4
             assert worker.evaluate("chrome.storage.local.get(['globalBody','bodySites','autoSites']).then("
                                    "s => s.globalBody === true && !s.bodySites?.length && !s.autoSites?.length)")
+            verify_distinct_visits(client, page, worker, desktop)
         finally:
             context.close()
 

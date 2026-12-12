@@ -79,6 +79,45 @@ test("명시적 작업 ID로 출처와 본문을 고정된 loopback에 보낸다
   assert.ok(f.calls.every(call => call.url.startsWith("http://127.0.0.1:8765/")));
   assert.ok(f.calls.every(call => call.options.redirect === "error"));
 });
+test("URL 규칙이 있으면 대기 표식으로 먼저 주소를 확인하고 허용된 탭에서만 본문을 읽는다", async () => {
+  for (const blocked of [true, false]) {
+    const f = fixture();
+    const marker = "abc1".repeat(8);
+    const fetcher = (url, options) => {
+      if (url.endsWith("/activity/current")) {
+        return {ok: true, json: async () => ({ok: true, error: null, data: {
+          collection_status: "collecting", window: {process_name: "chrome.exe"},
+          record_id: null, pending_browser_id: marker,
+        }})};
+      }
+      if (blocked) f.state.fail = 403;
+      return f.fetcher(url, options);
+    };
+    const result = capturePage(f.api, settings, fetcher);
+    if (blocked) await assert.rejects(result, /차단|허용|거부/);
+    else assert.equal((await result).recordId, "12");
+    const source = JSON.parse(f.calls[0].options.body);
+    assert.equal(source.pending_browser_id, marker);
+    assert.ok(!("record_id" in source));
+    assert.equal(f.state.scriptReads, Number(!blocked));
+    assert.equal(f.calls.length, blocked ? 1 : 2);
+  }
+});
+test("URL 확인을 기다리다 같은 제목의 다른 탭으로 바뀌면 새 표식에 저장하지 않는다", async t => {
+  const f = fixture();
+  let reads = 0;
+  const fetcher = async url => {
+    assert.ok(url.endsWith("/activity/current"));
+    const marker = (++reads === 1 ? "a" : "b").repeat(32);
+    return {ok: true, json: async () => ({ok: true, error: null, data: {
+      collection_status: "collecting", window: {process_name: "chrome.exe"},
+      record_id: null, pending_browser_id: marker, timing: {started_at: "same", active_duration_ms: 500},
+    }})};
+  };
+  t.mock.method(globalThis, "setTimeout", resume => resume());
+  await assert.rejects(capturePage(f.api, settings, fetcher), /활성 작업이 바뀌었습니다/);
+  assert.equal(f.state.scriptReads, 0);
+});
 test("편집·입력·숨김 영역을 본문과 함께 보내지 않는다", async () => {
   const f = fixture();
   f.state.sections = [

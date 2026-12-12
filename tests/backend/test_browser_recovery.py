@@ -161,6 +161,14 @@ def test_edge_url_only(runtime, content, minute):
     assert store.get_browser_content_record(store.get_record_browser(target).id) is None
 
 
+def test_do_not_suggest_a_page_with_an_omitted_selector(runtime):
+    """제목이 같아도 상세 주소가 누락된 웹페이지는 다른 작업의 복구 후보로 쓰지 않는다."""
+    store, _, client = runtime
+    store.save_browser_source_record("chrome", "https://example.test/watch", "자료 검색",
+                                     stamp(0), visit(store, 0), url_reduced=True)
+    assert client.get(route(visit(store))).json()["data"]["candidate"] is None
+
+
 def test_desktop_only_and_strict_confirmation(runtime):
     """웹 요청과 후보의 일부 정보만 포함한 요청은 거절한다."""
     store, _, client = runtime
@@ -183,6 +191,7 @@ def test_migrate_existing_source_and_roll_back_failed_copy(runtime):
     target = visit(store)
     with sqlite3.connect(store._db_path) as connection:
         connection.execute("ALTER TABLE browser_source_records DROP COLUMN recovered_from_id")
+        connection.execute("ALTER TABLE browser_source_records DROP COLUMN url_reduced")
         connection.execute("CREATE TRIGGER fail_recovery BEFORE INSERT ON browser_content_records "
                            "BEGIN SELECT RAISE(ABORT, 'injected'); END")
     migrated = ActivityStore(store._db_path)

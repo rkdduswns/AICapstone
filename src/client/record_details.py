@@ -16,6 +16,7 @@ from client.document_content_client import DocumentContentClient
 from client.json_request import JsonRequest
 from client.material_links import MaterialLinks
 from client.ordered_tabs import OrderedTabs
+from client.original_file import OriginalFileEditor
 from client.records_client import read_primary_material
 from client.time_values import format_timestamp
 from client.web_content_client import WebContentClient
@@ -51,6 +52,10 @@ class RecordDetailsDialog(QDialog):
         self.materials = MaterialLinks(port=port)
         self.materials.body_requested.connect(self.show_web_source)
         self.materials.url_restored.connect(self._article_restored)
+        self.original = OriginalFileEditor(port, self)
+        self.materials.retry_requested.connect(self._choose_original)
+        self.original.changed.connect(self._original_changed)
+        self.original.failed.connect(lambda message: self._failed(self.materials, message))
         if self.primary or self.original_path:
             self.materials.show_materials(self.record_id, self.original_path, primary=self.primary)
         self.web = self._text_tab()
@@ -82,7 +87,6 @@ class RecordDetailsDialog(QDialog):
         self.doc_client = DocumentContentClient(port, self)
         self.doc_client.content_received.connect(self._document_received)
         self.doc_client.content_failed.connect(lambda message: self._failed(self.doc, message))
-        self.requested = set()
         self.tabs.page_changed.connect(self._read_tab)
         self.finished.connect(self._stop_requests)
         fit_window(self, QSize(780, 600))
@@ -109,6 +113,22 @@ class RecordDetailsDialog(QDialog):
         """기록을 열 때 해당 ID의 최신 연결 상태를 요청한다."""
         super().showEvent(event)
         self._read_tab(self.tabs.currentIndex())
+
+    def _choose_original(self):
+        """상세 창을 연 뒤 목록의 선택이 바뀌어도 창에 고정된 작업만 갱신한다."""
+        if self.original_path:
+            self.original.choose(int(self.record_id), self.original_path)
+
+    def _original_changed(self, record_id, path):
+        """갱신 전 문서의 본문과 경로를 버리고 현재 보이는 탭을 다시 확인한다."""
+        if str(record_id) != self.record_id:
+            return
+        self.doc_client.close()
+        self.doc.clear()
+        self.document = None
+        self.sync_materials(None, path)
+        self._read_tab(self.tabs.currentIndex())
+        self.materials_changed.emit()
 
     def _article_restored(self):
         self.material_client.close()
@@ -146,11 +166,9 @@ class RecordDetailsDialog(QDialog):
         if tab is self.clipboard:
             self.clipboard.load_if_needed()
             return
-        if tab in self.requested:
-            return
-        self.requested.add(tab)
-        tab.setPlainText("조회 중…")
         if tab is self.doc:
+            # 같은 경로에서 갱신에 실패했을 수 있으므로 재진입할 때 저장 상태를 확인한다.
+            tab.setPlainText("조회 중…")
             self.doc_client.fetch(self.record_id, self.document)
 
     def show_web_source(self, record_id, source_id, page):
@@ -173,6 +191,8 @@ class RecordDetailsDialog(QDialog):
             path = data.get("original_file_path", self.original_path)
             self.materials.show_materials(
                 self.record_id, path, data["documents"], data["web_pages"], primary=primary, detailed=True,
+                refresh_failed=data.get("document_refresh_failed") is True,
+                last_success=data.get("document_last_success_at"),
             )
         except (ValueError, TypeError, KeyError):
             self._failed(self.materials, "연결 자료 응답을 읽을 수 없습니다.")
@@ -220,12 +240,12 @@ class RecordDetailsDialog(QDialog):
 
     def _failed(self, tab, message):
         """실패한 탭은 다음 진입 시 다시 조회할 수 있게 한다."""
-        self.requested.discard(tab)
         tab.setPlainText(message)
 
     def _stop_requests(self):
         """닫거나 연결이 초기화된 창으로 늦은 응답이 전달되지 않게 한다."""
         self.material_timer.stop()
         self.materials.cancel_url_repair()
+        self.original.close()
         for client in (self.material_client, self.web_client, self.doc_client, self.clipboard.client):
             client.close()

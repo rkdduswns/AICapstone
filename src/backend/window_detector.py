@@ -4,6 +4,8 @@ import ctypes
 import re
 from ctypes import wintypes
 
+from shared.records import reserved_windows_path
+
 # 프로세스 정보 조회에 필요한 Windows API 접근 권한
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
@@ -275,7 +277,7 @@ def verified_local_file(candidate, policy):
     path = Path(candidate)
     if (not path.is_absolute() or len(path.drive) != 2 or ".." in path.parts
             or any(part.endswith((".", " ")) or any(c in '<>:"|?*' for c in part)
-                   for part in path.parts[1:]) or path.is_reserved()):
+                   for part in path.parts[1:]) or reserved_windows_path(path)):
         return None
     try:
         # 이동식·네트워크 드라이브 및 파일 시스템 재분석 지점은 자동으로 열지 않는다.

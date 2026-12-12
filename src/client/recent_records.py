@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -33,6 +34,19 @@ from shared.browser_values import normalize_http_url
 from shared.records import RECENT_RECORDS_LIMIT, ContextRecord
 
 
+class MaterialNameDelegate(QStyledItemDelegate):
+    """좁은 열에서는 파일명이나 도메인을 먼저 보여 주고 선택·복사·도움말에는 전체 값을 유지한다."""
+
+    def displayText(self, value, locale):
+        """주소에서 프로토콜을 덜어 내고 Windows 경로에서 마지막 파일명을 꺼낸다."""
+        if isinstance(value, str):
+            if value.casefold().startswith(("https://", "http://")):
+                return value.split("://", 1)[1]
+            if PureWindowsPath(value).is_absolute():
+                return PureWindowsPath(value).name or value
+        return super().displayText(value, locale)
+
+
 class RecentRecordsWidget(QWidget):
     """목록은 응답 단위로 교체하고 조회 실패 시 이전 기록을 비운다."""
 
@@ -45,7 +59,7 @@ class RecentRecordsWidget(QWidget):
         self.restore_record_id = None
         self.original = OriginalFileEditor(port, self)
         self.original.changed.connect(lambda *_: self.refresh())
-        self.original.failed.connect(lambda message: self.status.setText(message))
+        self.original.failed.connect(self._attachment_failed)
         # 탭 표시와 앱 활성화가 같은 순간에 발생해도 목록 조회를 한 번만 예약한다.
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setSingleShot(True)
@@ -75,6 +89,7 @@ class RecentRecordsWidget(QWidget):
         layout.addWidget(self.manual_button)
         layout.addWidget(self.sources)
         self.table = QTableWidget(0, 5)
+        self.table.setItemDelegateForColumn(4, MaterialNameDelegate(self.table))
         self.table.setHorizontalHeaderLabels(["프로그램", "창 제목", "마지막 활성", "활성 시간", "연결 자료 1"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -108,6 +123,7 @@ class RecentRecordsWidget(QWidget):
         self.clipboard = ClipboardWidget(port, self)
         self.web_content = WebContentWidget(port, self)
         self.document_content = DocumentContentWidget(port, self)
+        self.document_content.retry_requested.connect(self._attach_document)
         self.detail_tabs = OrderedTabs("recent", {
             "info": (self.detail, "작업 정보"),
             "clipboard": (self.clipboard, "복사 텍스트"),
@@ -370,6 +386,11 @@ class RecentRecordsWidget(QWidget):
         if self.connected and 0 <= row < len(self.records):
             record = self.records[row]
             self.original.choose(int(record.id), record.original_file_path)
+
+    def _attachment_failed(self, message: str) -> None:
+        """같은 원본을 다시 읽다 실패한 경우 이전 본문이 화면에 남지 않게 한다."""
+        self.status.setText(message)
+        self.document_content.invalidate()
 
     def _detail_tab_changed(self, index: int) -> None:
         """복사·문서 탭은 열 때 조회하고 웹 본문은 선택 시 시작한 조회를 재사용한다."""

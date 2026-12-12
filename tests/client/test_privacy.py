@@ -220,9 +220,12 @@ def test_blocked_url_status_requires_configured_rule(app, window, server):
     """차단 성공은 Backend 사유에만 따르며 차단 규칙 없는 모순 응답은 거부한다."""
     data = server[1]["state"]["data"]
     data["settings"]["blocked_urls"] = [{"kind": "domain", "value": "example.com"}]
+    data["settings"]["clipboard_enabled"] = True
     data["recording"] = {"allowed": False, "reason": "blocked_url"}
     privacy = connect(app, window)
     assert "차단 URL" in privacy.summary.text()
+    assert "미확인 주소" in privacy.summary.text()
+    assert "Chrome·Edge 제외" in privacy.clipboard_status.text()
     data["settings"]["blocked_urls"] = []
     privacy.client.refresh()
     wait_for(app, lambda: privacy.state is None)

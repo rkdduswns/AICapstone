@@ -1,6 +1,7 @@
 
 """같은 활성 창을 2초 이상 관측하면 작업 ID를 만들고 머문 시간을 갱신한다."""
 
+import hashlib
 import logging
 import secrets
 import sys
@@ -21,6 +22,7 @@ from shared.activity import (
 logger = logging.getLogger(__name__)
 
 MINIMUM_ACTIVE_SECONDS = 2
+PENDING_BROWSER_TITLE = "URL 차단 규칙 확인 전 · 제목 비공개"
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,10 @@ class ActivityTracker:
         self._start_tick: float | None = None
         self._record_id: int | None = None
         self._browser_visit: BrowserVisit | None = None
+        # 창 전환 전후의 복사 이벤트와 주소 확인 응답을 다음 작업에 넘기지 않는다.
+        self.activity_marker: object | None = None
+        self.pending_browser_id: str | None = None
+        self.active_browser_page: tuple[int, bytes] | None = None
         self._privacy_policy = privacy_policy or PrivacyPolicy()
         self._last_sample: CurrentActivity | None = None
 
@@ -112,6 +118,9 @@ class ActivityTracker:
         self._start_tick = None
         self._record_id = None
         self._browser_visit = None
+        self.activity_marker = None
+        self.pending_browser_id = None
+        self.active_browser_page = None
 
     def _finish_current(self, boundary: BrowserVisit | None = None) -> None:
         """현재 세션의 마지막 시각·누적 시간을 갱신한 뒤 추적 상태를 비운다."""
@@ -133,9 +142,41 @@ class ActivityTracker:
         self._finish_current()
         self._identity, self._window = identity, window
         self._start_tick, self._started_at = tick, now
+        self.activity_marker = object()
+        if self._privacy_policy.requires_browser_confirmation(window.process_name):
+            # 실제 URL을 승인하기 전에는 DB 행을 만들지 않고 이 창에만 유효한 표식을 쓴다.
+            self._last_sample = None
+            self._window = replace(window, window_title=PENDING_BROWSER_TITLE, original_file_path=None)
+            self.pending_browser_id = secrets.token_hex(16)
+
+    def confirm_browser(self, pending_id: str, approved_title: str) -> int | None:
+        """URL 검사와 전경 재확인을 마친 탭만 확장 제목으로 저장한다. OS 제목은 쓰지 않는다."""
+        window = self._window
+        if (not pending_id or pending_id != self.pending_browser_id or window is None
+                or self._start_tick is None or self._started_at is None or self._record_id is not None):
+            return None
+        elapsed = self._clock() - self._start_tick
+        if elapsed < MINIMUM_ACTIVE_SECONDS:
+            return None
+        confirmed = replace(window, window_title=approved_title)
+        self._persist(confirmed, self._started_at, self._now().isoformat(), int(elapsed * 1000))
+        self._window = confirmed
+        self.pending_browser_id = None
+        return self._record_id
+
+    def reject_browser(self, process: str, record_id: int | None, pending_id: str | None) -> None:
+        """같은 제목의 차단 탭으로 넘어간 경우 앞 작업과의 연결도 끊는다. 늦은 응답은 무시한다."""
+        if not self._window or self._window.process_name.casefold() != process:
+            return
+        if ((record_id is not None and record_id == self._record_id)
+                or (pending_id is not None and pending_id == self.pending_browser_id)):
+            self.finish()
 
     def observe_browser_visit(self) -> str:
         """현재 창에 한해 탭 전환 시각을 잠시 보관하고, 다음 전환 때 이전 표식을 폐기한다."""
+        if self._window and self._privacy_policy.requires_browser_confirmation(self._window.process_name):
+            # 같은 제목으로 차단 탭에 이동해도 앞 탭의 작업 ID와 승인 상태를 재사용하지 않는다.
+            self._begin(self._identity, self._window, self._clock(), self._now().isoformat())
         self._browser_visit = BrowserVisit(
             secrets.token_hex(16), self._record_id, self._clock(), self._now().isoformat(),
         )
@@ -151,7 +192,8 @@ class ActivityTracker:
             return visit
         return None
 
-    def restart_browser_visit(self, record_id: int, boundary: BrowserVisit | None = None) -> CurrentActivity | None:
+    def restart_browser_visit(self, record_id: int, boundary: BrowserVisit | None = None,
+                              *, approved_title: str | None = None) -> CurrentActivity | None:
         """같은 제목의 URL 전환은 확장이 확인한 시각부터 세고 앞 작업과의 중복 시간을 뺀다."""
         if self._record_id != record_id:
             return None
@@ -159,9 +201,11 @@ class ActivityTracker:
         self._last_sample = None
         self._finish_current(boundary)
         if boundary:
-            self._identity, self._window = identity, window
-            self._start_tick, self._started_at = boundary.tick, boundary.started_at
+            self._begin(identity, window, boundary.tick, boundary.started_at)
         activity = self.get_current_activity()
+        if self._identity == identity and approved_title and self.pending_browser_id:
+            if self.confirm_browser(self.pending_browser_id, approved_title) is not None:
+                activity = self.get_current_activity()
         return activity if identity == self._identity else None
 
     def _persist(self, window: ActiveWindow, started_at: str, ended_at: str,
@@ -220,15 +264,23 @@ class ActivityTracker:
             if not title or not title.strip():
                 return self._empty_activity("no_active_window")
 
-            safe_title = self._privacy_policy.sanitize_title(title)
+            guarded = self._privacy_policy.requires_browser_confirmation(process_name)
+            # URL 판정 전의 OS 제목은 창 변경 비교용 지문만 메모리에 남긴다.
+            safe_title = PENDING_BROWSER_TITLE if guarded else self._privacy_policy.sanitize_title(title)
             window = ActiveWindow(application, process_name, process_id, safe_title)
-            identity = (handle, process_id, process_name, safe_title)
+            fingerprint = hashlib.sha256(title.encode("utf-8", "surrogatepass")).hexdigest() if guarded else safe_title
+            identity = (handle, process_id, process_name, fingerprint)
             tick, now = self._clock(), self._now().isoformat()
             if identity != self._identity:
                 self._begin(identity, window, tick, now)
             elapsed = max(0.0, tick - self._start_tick)
 
-            if elapsed >= MINIMUM_ACTIVE_SECONDS:
+            if guarded:
+                # 허용된 탭도 확장이 확인한 제목만 보여 주며 창 제목에서 경로를 추출하지 않는다.
+                window = self._window
+                if self._record_id is not None:
+                    self._persist(window, self._started_at, now, int(elapsed * 1000))
+            elif elapsed >= MINIMUM_ACTIVE_SECONDS:
                 # 잠깐 나타난 창은 파일 경로를 찾거나 문서를 열지 않는다.
                 path = None
                 resolver = getattr(detector, "get_original_path", None)

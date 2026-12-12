@@ -116,7 +116,12 @@ class ClipboardWidget(QWidget):
             self.selector.setCurrentIndex(start)
         if not self.entries:
             message = ("이 작업에 저장된 복사 텍스트가 없습니다. "
-                       "개인정보 설정에서 클립보드 기록을 켠 뒤 이 작업에서 복사한 텍스트가 표시됩니다.")
+                       "개인정보 설정에서 클립보드 기록을 켠 뒤 같은 창에 2초 이상 머물러 주세요. "
+                       "그 전에 여러 번 복사하면 마지막 문구만 남습니다.")
+            self.text.setPlaceholderText(
+                "아주 빠른 연속 복사, 민감한 내용, 차단된 프로그램의 복사문은 저장되지 않을 수 있습니다.\n"
+                "URL 차단 규칙이 있으면 Chrome과 Edge에서는 복사 텍스트를 수집하지 않습니다."
+            )
         else:
             message = f"복사 텍스트 {len(self.entries)}건 · 최신순"
         if result.has_more and self.next_cursor is None:
@@ -139,6 +144,7 @@ class ClipboardWidget(QWidget):
         self.more_button.hide()
         self.selector.clear()
         self.text.clear()
+        self.text.setPlaceholderText("이 작업에 저장된 복사 텍스트가 여기에 표시됩니다.")
 
     def _show_error(self, message: str) -> None:
         """빈 결과와 실패를 구분하고 사용자가 다시 요청할 수 있게 한다."""

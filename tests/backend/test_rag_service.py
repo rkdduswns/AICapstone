@@ -2,49 +2,20 @@
 """Tests for evidence-grounded RAG orchestration."""
 
 from types import SimpleNamespace
-from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
+from backend.privacy import PrivacyPolicy
 from backend.rag_service import AnswerGenerationError, RAGService
 from shared.rag import RAGAnswer, RAGEvidence, RAGRequest
+from shared.search_data import DocumentChunk, SourceMetadata
 
 
-class FakePrivacyPolicy:
+class FakePrivacyPolicy(PrivacyPolicy):
     """Minimal privacy policy for RAG service tests."""
 
     def contains_sensitive_data(self, text: str) -> bool:
         return "test@example.com" in text
-
-    def is_blocked(
-        self,
-        application: str,
-        process_name: str,
-    ) -> bool:
-        return application == "BlockedApp"
-
-    def is_blocked_url(self, url: str) -> bool:
-        """기본 테스트 정책에는 차단 URL이 없다."""
-        return False
-
-    def sanitize_title(self, title: str) -> str:
-        return title
-
-    def sanitize_browser_url(self, url: str) -> str:
-        parsed = urlsplit(url)
-
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("unsupported URL")
-
-        return urlunsplit(
-            (
-                parsed.scheme,
-                parsed.netloc,
-                parsed.path,
-                "",
-                "",
-            )
-        )
 
 
 class FakeEmbeddingService:
@@ -89,10 +60,14 @@ class FakeActivityStore:
         )
         return self.hits, False
 
-    def get_answer_passage(self, chunk_id: str):
-        """본문과 선택적인 실제 업로드 이름을 반환한다."""
-        text = self.chunk_texts.get(chunk_id)
-        return (text, None) if text is not None else None
+    def get_answer_passages(self, chunk_ids: list[str]):
+        """실제 DB처럼 한 번의 조회에 현재 본문과 출처를 함께 반환한다."""
+        return {
+            hit["chunk_id"]: DocumentChunk(hit["chunk_id"], hit["context_id"], hit["chunk_index"],
+                                           self.chunk_texts[hit["chunk_id"]], hit["source"])
+            for hit in self.hits
+            if hit["chunk_id"] in chunk_ids and hit["chunk_id"] in self.chunk_texts
+        }
 
 
 class FakeAnswerGenerator:
@@ -165,6 +140,10 @@ def make_hit(
 
     return {
         "chunk_id": chunk_id,
+        "context_id": str(source_id),
+        "source": SourceMetadata(source_kind, application, process_name, page_title,
+                                 record.last_active_at, record.last_active_at, record.last_active_at,
+                                 content_truncated, browser, document),
         "chunk_index": chunk_index,
         "similarity": similarity,
         "record": record,
@@ -186,7 +165,7 @@ def make_service(
         store=store,
         embedding_service=FakeEmbeddingService(),
         answer_generator=answer_generator,
-        privacy_policy=FakePrivacyPolicy(),
+        privacy_policy=FakePrivacyPolicy(blocked_applications={"BlockedApp"}),
     )
 
     return service, store, answer_generator
@@ -367,10 +346,11 @@ def test_blocked_application_evidence_is_excluded() -> None:
     assert generator.calls == []
 
 
-def test_url_blocked_during_generation_discards_answer(monkeypatch):
+@pytest.mark.parametrize("suffix", ["", "?utm_source=old"])
+def test_url_blocked_during_generation_discards_answer(monkeypatch, suffix):
     """생성 도중 차단된 웹 근거를 모델이 인용하지 않아도 답변 전체를 폐기한다."""
     sensitive = "https://example.com/draft"
-    hits = [make_hit("chunk-1", url=sensitive), make_hit("chunk-2")]
+    hits = [make_hit("chunk-1", url=sensitive + suffix), make_hit("chunk-2")]
     service, _, generator = make_service(hits, {"chunk-1": "이후 차단될 내용", "chunk-2": "공개 자료"})
 
     def generate(query, evidence):

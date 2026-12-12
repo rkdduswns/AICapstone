@@ -38,7 +38,7 @@ if (parts && Number(parts[1]) <= 65535) {
     scope.textContent = data.collect_body ?
       "모든 사이트에서 전경 탭의 URL·제목과 화면에 표시된 본문을 자동 저장합니다. 기존 사이트별 제외 설정을 유지합니다." :
       data.collect_urls ? "모든 사이트에서 전경 탭의 URL과 제목을 자동 저장합니다. 본문은 개별 허용한 사이트에서 저장합니다." :
-      "강써치와 이 브라우저를 연결하고 모든 사이트 자동 저장을 끕니다. 기존 사이트별 설정은 유지합니다.";
+      "전체 사이트의 자동 저장 기본값을 끕니다. 개별 허용 사이트는 계속 저장할 수 있습니다. 모두 멈추려면 확장 팝업에서 ‘개별 허용까지 모두 끄기’를 누르세요.";
     apply.disabled = cancel.disabled = false;
   } catch { claim = undefined; }
 }

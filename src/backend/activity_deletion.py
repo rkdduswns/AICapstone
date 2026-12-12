@@ -1,8 +1,71 @@
 """Delete activity and source records with their dependent indexed data."""
 
+from pathlib import Path
+
 
 class ActivityDeletionMixin:
     """ActivityStore deletion operations that preserve database consistency."""
+
+    @staticmethod
+    def _install_copy_cleanup(connection) -> None:
+        """사본 삭제 예약과 본문 삭제를 같은 트랜잭션으로 묶는다. 외래 키에 따른 삭제도 포함한다."""
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS pending_copy_deletions ("
+            "path TEXT PRIMARY KEY, file_identity TEXT)"
+        )
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS enqueue_deleted_document_copy
+            AFTER DELETE ON document_records
+            WHEN OLD.stored_file_path IS NOT NULL AND OLD.stored_file_path != ''
+             AND OLD.stored_file_path IS NOT OLD.original_file_path COLLATE NOCASE
+            BEGIN
+                INSERT OR IGNORE INTO pending_copy_deletions(path) VALUES(OLD.stored_file_path);
+            END
+        """)
+
+    def retry_copy_cleanup(self, directory: Path) -> int:
+        """등록된 앱 사본만 지운다. 잠긴 파일은 식별자를 보존해 같은 이름의 새 파일을 보호한다."""
+        connection = self._connect()
+        try:
+            with connection:
+                if not connection.execute("SELECT 1 FROM pending_copy_deletions LIMIT 1").fetchone():
+                    return 0
+                connection.execute("BEGIN IMMEDIATE")
+                root = directory.resolve()
+                # 재사용 중인 자료나 사용자가 원본으로 지정한 파일을 정리 대상으로 삼지 않는다.
+                protected = {Path(row[0]) for row in connection.execute(
+                    "SELECT stored_file_path FROM document_records WHERE stored_file_path IS NOT NULL "
+                    "UNION SELECT original_file_path FROM document_records WHERE original_file_path IS NOT NULL "
+                    "UNION SELECT original_file_path FROM activity_records WHERE original_file_path IS NOT NULL"
+                )}
+                rows = connection.execute("SELECT path, file_identity FROM pending_copy_deletions").fetchall()
+                for raw, identity in rows:
+                    path = Path(raw)
+                    try:
+                        # 업로드 사본은 관리 폴더 바로 아래에만 생성된다. 링크는 따라가지 않는다.
+                        if (path.is_absolute() and path.parent == root and path not in protected
+                                and path.suffix.lower() in {".pdf", ".docx"} and not path.is_symlink()):
+                            stat = path.stat()
+                            current = f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
+                            if identity is None or identity == current:
+                                try:
+                                    path.unlink()
+                                except FileNotFoundError:
+                                    pass
+                                except OSError:
+                                    connection.execute(
+                                        "UPDATE pending_copy_deletions SET file_identity=? WHERE path=?",
+                                        (current, raw),
+                                    )
+                                    continue
+                    except FileNotFoundError:
+                        pass  # 이전 실행이 파일만 지우고 종료한 경우에도 대기 행은 정리한다.
+                    except OSError:
+                        continue
+                    connection.execute("DELETE FROM pending_copy_deletions WHERE path=?", (raw,))
+                return connection.execute("SELECT COUNT(*) FROM pending_copy_deletions").fetchone()[0]
+        finally:
+            connection.close()
 
     @staticmethod
     def _validate_record_id(record_id: int, name: str) -> None:

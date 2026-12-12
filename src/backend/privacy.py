@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 from shared.browser import UrlBlockRule
-from shared.browser_values import article_query, article_viewer_without_id, normalize_http_url
+from shared.browser_values import normalize_http_url, public_page_query
 from shared.records import valid_primary_path
 
 SENSITIVE_PATTERNS = (
@@ -38,6 +38,10 @@ class PrivacyPolicy:
             or process_name.casefold() in blocked
         )
 
+    def requires_browser_confirmation(self, process_name: str) -> bool:
+        """창 제목과 복사 소유 PID만으로는 같은 브라우저의 차단 탭을 구분할 수 없다."""
+        return bool(self.blocked_urls) and process_name.casefold() in {"chrome.exe", "msedge.exe"}
+
     def is_blocked_url(self, url: str) -> bool:
         """원본 URL을 정규화해 도메인·전체 주소·접두 규칙을 일관되게 판정한다."""
         try:
@@ -47,7 +51,8 @@ class PrivacyPolicy:
             return True
         parsed = urlsplit(normalized)
         hostname = (parsed.hostname or "").casefold()
-        viewer_url = article_viewer_without_id(normalized)
+        # 구버전에서 전체 뷰어 경로를 차단한 규칙은 새 공개 ID가 붙어도 유지한다.
+        viewer_url = parsed._replace(query="", fragment="").geturl() if public_page_query(parsed) else None
         for rule in self.blocked_urls:
             if rule.kind == "domain":
                 if hostname == rule.value or hostname.endswith("." + rule.value):
@@ -101,7 +106,7 @@ class PrivacyPolicy:
         except ValueError as exc:
             raise ValueError("Invalid browser URL") from exc
 
-        # 인증 정보·추적 값·fragment를 제외하되, 주소 자체에 필요한 공개 기사 번호는 보존한다.
+        # 인증 정보·추적 값·fragment를 제외하고, 검증한 기사 번호와 영상 ID만 보존한다.
         if ":" in hostname and not hostname.startswith("["):
             hostname = f"[{hostname}]"
 
@@ -114,7 +119,7 @@ class PrivacyPolicy:
                 parsed.scheme.lower(),
                 netloc,
                 parsed.path,
-                article_query(parsed),
+                public_page_query(parsed),
                 "",
             )
         )

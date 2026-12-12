@@ -1,6 +1,8 @@
 """선택 작업의 저장 문서 본문과 추출 당시 출처를 보여주는 읽기 전용 화면."""
 
-from PySide6.QtCore import QDateTime, Qt
+from pathlib import PureWindowsPath
+
+from PySide6.QtCore import QDateTime, Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -14,12 +16,14 @@ from PySide6.QtWidgets import (
 from client.document_content_client import DocumentContentClient
 from client.document_reader import add_document_reader
 from client.time_values import format_timestamp
-from shared.document import LocalDocument, RecordDocumentContent
+from shared.document import LocalDocument, RecordDocumentContent, read_document
 from shared.records import ContextRecord
 
 
 class DocumentContentWidget(QWidget):
     """본문은 상세 탭에서만 읽고, 선택이 바뀌거나 조회가 실패하면 이전 내용을 비운다."""
+
+    retry_requested = Signal()
 
     def __init__(self, port: int, parent: QWidget | None = None) -> None:
         """조회 상태, 파일 출처, 원문을 분리해 일부 본문과 빈 결과를 명확히 표시한다."""
@@ -36,11 +40,16 @@ class DocumentContentWidget(QWidget):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.button = QPushButton("문서 본문 새로고침")
+        self.button = QPushButton("저장본 새로고침")
         self.button.setEnabled(False)
         self.button.clicked.connect(self.refresh)
+        self.retry = QPushButton("원본 다시 읽기…")
+        self.retry.setToolTip("원본 PDF·DOCX 파일을 다시 선택해 저장 본문과 검색 결과를 갱신합니다.")
+        self.retry.clicked.connect(self.retry_requested.emit)
+        self.retry.hide()
         header.addWidget(self.status, 1)
         header.addWidget(self.button)
+        header.addWidget(self.retry)
         layout.addLayout(header)
         # 긴 파일 경로 때문에 앱 전체가 커지지 않도록 출처도 높이가 고정된 텍스트 영역을 쓴다.
         self.source = QPlainTextEdit()
@@ -57,6 +66,16 @@ class DocumentContentWidget(QWidget):
         """작업 ID와 파일 출처를 함께 비교해 같은 ID의 파일 변경도 새 선택으로 처리한다."""
         identifier = record.id if record else None
         document = record.document if record else None
+        path = record.original_file_path if record else None
+        # 자동 갱신 실패로 저장 본문이 사라져도 검증된 원본 경로가 있으면 실패 상태를 조회한다.
+        if path and document is None:
+            try:
+                document = read_document({"file_path": path, "file_type": PureWindowsPath(path).suffix[1:].lower()})
+            except ValueError:
+                document = None
+        self.retry.setVisible(bool(path and document and identifier and identifier.isascii()
+                                   and identifier.isdecimal() and len(identifier) <= 19
+                                   and 0 < int(identifier) < 2**63))
         if (identifier, document) == (self.record_id, self.document):
             return
         self.client.close()
@@ -80,6 +99,14 @@ class DocumentContentWidget(QWidget):
     def load_if_needed(self) -> None:
         """탭 최초 진입 또는 실패 뒤 재진입 때 조회하며 성공한 본문을 반복해서 요청하지 않는다."""
         if not self.loaded:
+            self.refresh()
+
+    def invalidate(self) -> None:
+        """원본 변경 시도 후 기존 응답을 버리고, 열린 문서 탭만 다시 확인한다."""
+        self.client.close()
+        self._clear_content()
+        self.loaded = False
+        if self.isVisible():
             self.refresh()
 
     def refresh(self) -> None:

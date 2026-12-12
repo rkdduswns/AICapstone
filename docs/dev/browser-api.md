@@ -98,6 +98,10 @@ HTTP(S) URL은 최대 8,192자이며 호스트가 필수다. 인증 정보, 공�
 일반 regex, `*` 패턴, 경로 dot-segment/percent encoding 동치 변환은 이번 계약에 포함하지 않는다.
 기록에서 추가한 규칙은 저장된 주소를 기준으로 한다. 수집할 때는 방문 주소와 저장 주소 양쪽에서 차단 규칙을 확인한다. 일반 주소는 쿼리·fragment를 제거한다. `gameple.co.kr`와 `www.gameple.co.kr`의 기본 포트 `/news/articleView.html`은 기사 식별에 필요한 `idxno` 하나만 보존한다. 값은 인코딩되지 않은 ASCII 숫자 1~20자리여야 하고, 중복 값과 추가 인자·fragment는 저장하지 않는다. 구버전에서 기사 번호를 잃은 자료는 원문 URL을 확인한 사용자가 **기사 주소 복구**로 해당 자료를 지정할 수 있다. [작업별 복구 방법](history-source-linking.md)
 
+`youtube.com`, `www.youtube.com`, `m.youtube.com`의 HTTPS 기본 포트 `/watch`는 영상 식별자 `v` 하나만 보존한다. 값은 ASCII 영문·숫자·하이픈·밑줄로 이루어진 11자리여야 한다. 중복 키나 인코딩된 식별자는 저장하지 않는다. 두 서비스 모두 기존의 뷰어 경로 전체 주소 차단 규칙이 식별자를 포함한 주소에도 적용된다.
+
+공개 식별자가 없으면 서버는 현재 방문에서만 쿼리와 fragment의 차이를 비교한다. `utm_` 접두사와 `gclid`, `fbclid`, `msclkid`는 비교에서 제외한다. 비교에 사용한 원문과 임시 HMAC 값은 DB에 남기지 않는다. 상세 주소를 생략한 경우에만 `GET /records/{id}/materials`의 해당 `web_pages` 항목에 `url_reduced: true`를 보낸다. 이전 버전에서 이미 누락된 상세 주소는 판별할 수 없다.
+
 규칙은 `(kind, value)` 기준 중복 제거 및 문자열 오름차순으로 전송한다.
 서버 응답은 이 정규형이어야 한다. 반대로 최근 기록의 URL은 유효성만 검사하고 표시 원문을 유지한다.
 Python의 URL 분리 함수는 자체 검증기가 아니므로, 원문의 제어 문자 등을 파싱 전에 검사한다.
@@ -105,9 +109,18 @@ Python의 URL 분리 함수는 자체 검증기가 아니므로, 원문의 제�
 
 ## 보호 상태와 호환성
 
-현재 `/privacy`의 `recording`은 활성 창 수집 상태를 반환하며, 브라우저 확장이 아직 전송하지 않은 현재 탭 URL을 추측하지 않는다.
-URL 차단은 브라우저 출처·본문 요청이 Backend에 도착하는 즉시 검사하고 차단된 요청을 HTTP 403으로 거부한다.
-Client 계약은 향후 URL별 상태 사유 `blocked_url`도 읽을 수 있지만, 현재 상태 응답은 실제 URL을 포함하지 않는다.
+URL 차단 규칙이 하나라도 있을 때 Chrome·Edge 작업은 아래 순서로 확정한다.
+
+1. `GET /activity/current`는 URL 확인 전 창 제목을 가리고 `record_id: null`과 일회용 `pending_browser_id`(소문자 16진수 32자리)를 돌려준다.
+   서버는 작업 행을 만들지 않고 제목 변경을 구별할 지문만 메모리에 둔다. `/privacy`에는 `allowed: false`, `reason: blocked_url`이 표시된다.
+2. 확장 0.4.2 이상은 전경 탭에서 2초 체류를 확인한 뒤 `POST /browser/source`에 `record_id` 대신 `pending_browser_id`를 보낸다.
+   `record_id`나 `context_id`와 함께 보내면 HTTP 422, 전경 창이나 표식이 바뀌었거나 체류가 부족하면 HTTP 409다.
+   `POST /browser/visit`으로 새 탭 방문을 알리면 제목이 같아도 이전 표식을 폐기한다.
+3. 서버는 받은 주소와 실제 저장할 주소 양쪽을 검사한다. 차단된 요청은 HTTP 403으로 거부하고 확장은 본문을 읽지 않는다.
+   허용된 탭은 확장의 페이지 제목을 정제해 작업과 출처를 연결하고 `activity_record_id`를 반환한다. 이후 본문 요청에도 차단 규칙을 적용한다.
+
+확장 미연결·권한 미부여 탭은 주소를 확인할 수 없어 자동 기록이 보류된다. 규칙이 있으면 두 브라우저 모두에서 복사 기록도 중지한다.
+규칙이 없으면 기존 작업 ID 방식으로 동작한다. [개인정보 설정과 제한](privacy-api.md)을 참고한다.
 전체 일시정지는 계속 최우선이며 `paused: true`와 `reason: paused`가 함께 와야 한다.
 실제 일치 URL/민감 내용은 보호 상태 응답에 넣지 않는다.
 

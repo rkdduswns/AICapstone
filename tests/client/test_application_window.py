@@ -215,9 +215,14 @@ def test_menu_reuses_management_tabs_and_roundtrip_preserves_search(app, shell):
     search.submit()
     search.detail_button.click()
     search.evidence_picker.setCurrentIndex(search.evidence_picker.findData(1))
-    assert not search.open_record_action.isEnabled()
+    assert not search.open_record_action.isEnabled() and not search.record_button.isVisible()
     search.evidence_picker.setCurrentIndex(search.evidence_picker.findData(0))
-    assert search.open_record_action.isEnabled()
+    assert search.open_record_action.isEnabled() and search.record_button.isVisible()
+    assert search.body_button.isVisible()
+    search.body_button.click()
+    assert search.evidence_body.isVisible()
+    search.body_button.click()
+    assert not search.evidence_body.isVisible()
     search.evidence_content_action.trigger()
     search.evidence_order_actions["longest"].trigger()
     search.source_details_action.trigger()
@@ -259,6 +264,91 @@ def test_normal_query_calls_actual_answer_client_without_example_answer(shell, m
     assert search.detail_text.toPlainText() == ""
     assert search.evidence_picker.count() == 0
     assert "준비 중" not in search.status.text()
+
+
+def test_insufficient_question_preserves_long_input_for_body_only(app, shell, monkeypatch):
+    """500자까지 허용된 AI 질문을 제목 200자 제한으로 자르거나 제목 URL에 싣지 않는다."""
+    search, widget = shell.search, shell.management.search
+    widget.set_connected(True)
+    widget.process_name.setText("stale.exe")
+    widget.period.setCurrentIndex(1)
+    widget.source.setCurrentIndex(1)
+    calls = []
+    monkeypatch.setattr(widget.client, "search", lambda *_: pytest.fail("Unexpected title lookup"))
+    monkeypatch.setattr(widget.semantic.client, "search", calls.append)
+    monkeypatch.setattr(shell.rag, "post", lambda *_: None)
+    assert search.shortcuts.isVisible()
+    assert all(k in search.shortcuts.text() for k in ("Enter", "Alt+F"))
+    query = "시험" * 246 + "🌾" * 8
+    search.query.setText(query)
+    search.submit()
+    assert search._pending_timer.isActive() and "본문 검색" in search.status.text()
+    search.receive_result(search._pending_id, CompactAnswer("insufficient", full_answer="관련 인용 없음"))
+    assert not search._pending_timer.isActive()
+    assert search.related_button.isVisible() and not search.evidence_button.isVisible()
+    search.related_button.click()
+    app.processEvents()
+    assert widget.results.currentWidget() is widget.semantic
+    assert widget.keyword.text() == query
+    assert len(calls) == 1 and calls[0].query == query
+    assert calls[0].process_name == "" and calls[0].source_type == "all"
+    assert calls[0].active_from is calls[0].active_before is None
+    widget.button.click()
+    assert len(calls) == 2 and calls[-1].query == query
+    widget.keyword.setText("짧은 질문")
+    assert widget.button.text() == "본문 검색"
+    widget.button.click()
+    assert len(calls) == 3 and calls[-1].query == "짧은 질문"
+    widget.cancel()
+    assert "취소" in widget.semantic.status.text()
+    shell.back_button.click()
+    search.query.clear()
+    assert not search.related_button.isVisible() and search.shortcuts.isVisible()
+
+
+def test_insufficient_with_verified_body_opens_selected_record(shell, monkeypatch):
+    """답변을 보류해도 관련 문구와 연결된 작업으로 직접 이동할 수 있다."""
+    search = shell.search
+    chunk = DocumentChunk(
+        "evidence", "48", 0, "일정 변경은 수업 사흘 전까지 가능합니다.",
+        SourceMetadata(
+            "web", "가상 앱", "chrome.exe", "수업 안내",
+            "2026-11-08T09:00:00+09:00", "2026-11-08T09:02:00+09:00",
+            "2026-11-08T09:01:00+09:00", False,
+            browser=BrowserPage("chrome", "수업 안내", "https://example.test/class"),
+        ),
+    )
+    monkeypatch.setattr(shell.rag, "post", lambda *_: None)
+    monkeypatch.setattr("client.record_details.RecordDetailsDialog.open",
+                        lambda dialog: opened.append(dialog.record_id))
+    opened = []
+    search.query.setText(QUERY)
+    search.submit()
+    search.receive_result(search._pending_id, CompactAnswer("insufficient", evidence=(chunk,)))
+    assert search.evidence_button.isVisible() and not search.related_button.isVisible()
+    search.evidence_button.click()
+    assert not search.answer_section.isVisible() and search.evidence_text.isVisible()
+    assert search.evidence_text.toPlainText() == chunk.text
+    assert search.record_button.isVisible()
+    search.record_button.click()
+    assert opened == ["48"]
+    search.query.setText("새 검색")
+    assert not search.record_button.isVisible()
+    search.submit()
+    search.search_button.click()
+    assert not search._pending_timer.isActive()
+
+
+def test_connection_popup_shares_last_model_reading_without_new_requests(shell, monkeypatch):
+    """팝업은 마지막 확인 결과만 보여주고 설정 화면 진입만으로 AI 설치를 시작하지 않는다."""
+    m = shell.management
+    monkeypatch.setattr(m.model_client, "check", lambda: pytest.fail("unexpected model request"))
+    m.model_status.setText("Ollama 연결됨 · 시험모델 사용 가능")
+    shell.search.connection_button.click()
+    assert "시험모델 사용 가능" in m.model_summary.text() and m.connection_settings.isVisible()
+    m.connection_settings.click()
+    assert not m.connection_popup.isVisible() and m.tabs.currentWidget() is m.current_activity_tab
+    assert m.model_button.isVisible()
 
 
 def test_compact_record_lookup_uses_metadata_without_model(shell, monkeypatch):

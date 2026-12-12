@@ -129,6 +129,8 @@ class BrowserSourceRequest(BaseModel):
     record_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     context_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     visit_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    # URL 차단 목록이 있으면 주소 승인 전 작업 행 대신 현재 전경 창의 일회용 표식을 받는다.
+    pending_browser_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
     @field_validator("record_id", "context_id", mode="before")
     @classmethod
@@ -215,6 +217,7 @@ def create_app(
     policy = privacy_policy or tracker.privacy_policy
     tracker.configure(store=activity_store, privacy_policy=policy)
     collector = ClipboardCollector(tracker, privacy_policy=policy, clipboard_reader=clipboard_reader)
+    sampling_changed: asyncio.Event | None = None
     application_blocks = {name for name in policy.blocked_applications if not name.endswith(".exe")}
     initial_settings = StoredPrivacySettings(
         paused=policy.collection_paused,
@@ -241,6 +244,7 @@ def create_app(
             # 적용 실패 뒤 내부 사용 여부가 같아도 복원 이전의 복사를 새 이벤트로 읽지 않는다.
             collector.reset_baseline()
         policy_changed = (settings.paused != policy.collection_paused
+                          or settings.blocked_urls != policy.blocked_urls
                           or set(settings.blocked_processes) != policy.blocked_applications - application_blocks)
         nonlocal policy_generation, last_document_record
         if policy_changed:
@@ -254,6 +258,8 @@ def create_app(
         policy.blocked_applications = set(settings.blocked_processes) | application_blocks
         policy.blocked_urls = list(settings.blocked_urls)
         app.state.clipboard_enabled = settings.clipboard_enabled
+        if sampling_changed is not None:
+            sampling_changed.set()
         if os.name == "nt" and not settings.paused and (restoring or policy_changed):
             # 이전 버전이 경로를 별도 저장하지 않은 작업도 설정 복원 후 첫 조회부터 연결한다.
             from backend.window_detector import recorded_original_path
@@ -308,6 +314,8 @@ def create_app(
 
     def schedule_document(record_id, path):
         """큐에 넣기 전에 확인한 파일 식별자를 보존한다."""
+        if not path:
+            return None
         store = get_store()
         record = store.get_record(record_id)
         if (record is None or policy.collection_paused or policy.is_blocked(record.application, record.process_name)
@@ -316,19 +324,24 @@ def create_app(
         revision = store.capture_revision(record_id, path)
         if revision is None:
             return None
-        if os.name == "nt":
-            from backend.window_detector import verified_local_file
-
-            if not verified_local_file(path, policy):
-                return None
         try:
-            version = file_version(os.stat(path))
-        except OSError:
-            return None
+            version = observed_version(path)
+        except (OSError, ValueError):
+            # 이동·삭제한 원본도 조회 실패로 처리해 기존 본문이 계속 검색되지 않게 한다.
+            version = None
         task = asyncio.create_task(collect_document(record_id, path, policy_generation, version, revision))
         extraction_tasks.add(task)
         task.add_done_callback(extraction_tasks.discard)
         return task
+
+    def observed_version(path):
+        """예약 전과 저장 직전에 동일한 로컬 파일인지 검사한다. 네트워크 경로는 열지 않는다."""
+        if os.name == "nt":
+            from backend.window_detector import verified_local_file
+
+            if not verified_local_file(path, policy):
+                raise ValueError("Unverified document")
+        return file_version(os.stat(path))
 
     async def collect_document(record_id, path, generation, version, revision):
         """추출은 별도 스레드에서 하고 저장 직전 정책·작업·원본을 다시 대조한다."""
@@ -337,6 +350,7 @@ def create_app(
         def allowed():
             record = store.get_record(record_id)
             return (record and record.original_file_path == path and generation == policy_generation
+                    and store.capture_revision(record_id, path) == revision
                     and not policy.collection_paused
                     and not policy.is_blocked(record.application, record.process_name))
 
@@ -344,15 +358,23 @@ def create_app(
             async with extraction_slot:
                 if not allowed():
                     return
+                text = None
                 try:
-                    text = await asyncio.to_thread(extract_observed_document, path, version)
-                except OSError:
-                    # 편집기 잠금 등 일시적인 읽기 실패는 동일 파일에 한해 한 번 재시도한다.
-                    await asyncio.sleep(1)
-                    if not allowed():
-                        return
-                    text = await asyncio.to_thread(extract_observed_document, path, version)
-                if not allowed() or policy.contains_sensitive_data(text):
+                    if version is not None:
+                        try:
+                            text = await asyncio.to_thread(extract_observed_document, path, version)
+                        except OSError:
+                            # 편집기 잠금 등 일시적인 읽기 실패는 동일 파일에 한해 한 번 재시도한다.
+                            await asyncio.sleep(1)
+                            if not allowed() or observed_version(path) != version:
+                                raise ValueError("Document changed during retry") from None
+                            text = await asyncio.to_thread(extract_observed_document, path, version)
+                        # 핸들을 닫고 PDF·DOCX를 해석하는 동안 다른 파일로 바뀌었을 수도 있다.
+                        if not text.strip() or policy.contains_sensitive_data(text) or observed_version(path) != version:
+                            text = None
+                except (OSError, ValueError):
+                    text = None
+                if not allowed():
                     return
                 old_copies = store.refresh_document(record_id, path, revision, text, datetime.now(timezone.utc).isoformat())
                 remove_managed_document_files(old_copies)
@@ -368,11 +390,14 @@ def create_app(
         if activity.collection_status == "collecting" and activity.record_id:
             path = activity.window.original_file_path
             record_id = int(activity.record_id)
-            if path and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
-                current_document = (record_id, path)
-            elif path is None and last_document_record and last_document_record[0] == record_id:
-                # 같은 작업에서 경로를 잠시 확인하지 못해도 문서 전환으로 처리하지 않는다.
+            if last_document_record and last_document_record[0] == record_id and last_document_record[1]:
+                # 창의 자동 감지가 끊기더라도 이 작업에서 확인한 원본과 사용자의 수동 선택을 유지한다.
                 current_document = last_document_record
+            elif path and Path(path).suffix.lower() in SUPPORTED_EXTENSIONS:
+                current_document = (record_id, path)
+            else:
+                # 자동 감지 경로가 없어도 전경에 있는 동안 선택한 파일을 이 작업에 한해 추적한다.
+                current_document = (record_id, None)
         if last_document_record != current_document:
             # 이전 창에서 마지막으로 저장한 수정분과 새로 들어간 창의 본문을 각각 그 작업에 연결한다.
             if last_document_record and not policy.collection_paused:
@@ -396,26 +421,50 @@ def create_app(
 
     async def collect_loop():
         """동일 이벤트 루프에서 설정 변경과 직렬화하여 변경 완료 후 옛 정책으로 쓰지 않는다."""
+        # 앱을 재시작할 때 이전 이벤트 루프에 연결된 대기 객체를 재사용하지 않는다.
+        nonlocal sampling_changed
+        sampling_changed = asyncio.Event()
         restore_failed = False
+        loop = asyncio.get_running_loop()
+        next_regular = loop.time()
         while True:
+            regular = loop.time() >= next_regular
             try:
-                sample_activity()
-                restore_failed = False
+                if regular or collector.needs_sample():
+                    sample_activity()
+                    restore_failed = False
             except RuntimeError:
                 # 설정 적용 오류 뒤에도 루프는 유지하되 복원이 성공하기 전에는 수집하지 않는다.
                 if not restore_failed:
                     logger.warning("Privacy settings unavailable; collection remains paused")
                 restore_failed = True
-            await asyncio.sleep(collection_interval)
+            # 복사 기록을 켰을 때만 100ms 간격으로 변경 번호를 확인한다. 평소 창/DB 수집은
+            # 기존 주기를 지키고, 중간에 복사가 발생해도 정규 수집 시각을 뒤로 밀지 않는다.
+            if regular:
+                next_regular = loop.time() + collection_interval
+            delay = max(0, next_regular - loop.time())
+            if collector.watching_changes:
+                delay = min(delay, 0.1)
+            sampling_changed.clear()
+            try:
+                async with asyncio.timeout(delay):
+                    await sampling_changed.wait()
+            except TimeoutError:
+                pass
 
     @asynccontextmanager
     async def lifespan(app):
         """서버 시작 시 수집을 예약하고 종료 시 타이머와 마지막 기록을 정리한다."""
         ensure_settings()
+        # 지난 실행에서 다른 프로그램이 열고 있던 관리 사본을 다시 정리한다.
+        retry_copy_cleanup()
+        cleanup_task = asyncio.create_task(retry_locked_copies())
         task = asyncio.create_task(collect_loop()) if collection_interval is not None else None
         try:
             yield
         finally:
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
             if task is not None:
                 task.cancel()
                 try:
@@ -481,11 +530,14 @@ def create_app(
             "web_pages": pages,
         }
 
-    def check_browser_collection(browser: str, url: str) -> tuple[str, str]:
+    def check_browser_collection(browser: str, url: str,
+                                 source: BrowserSourceRequest | None = None) -> tuple[str, str]:
         """작업 ID가 없는 확장도 실제 브라우저 종류와 URL의 수집 정책을 따른다."""
         application, process = (("Google Chrome", "chrome.exe") if browser == "chrome"
                                 else ("Microsoft Edge", "msedge.exe"))
         if policy.is_blocked(application, process) or policy.is_blocked_url(url):
+            if source and policy.requires_browser_confirmation(process):
+                tracker.reject_browser(process, source.record_id or source.context_id, source.pending_browser_id)
             raise HTTPException(403, detail="Browser collection is blocked")
         return application, process
 
@@ -510,21 +562,38 @@ def create_app(
         else OllamaAnswerGenerator()
     )
 
+    cleanup_needed = False
+
+    def retry_copy_cleanup() -> int:
+        """DB가 삭제를 확정한 사본만 정리한다. 원본 경로 또는 외부 입력을 삭제 명령으로 쓰지 않는다."""
+        nonlocal cleanup_needed
+        try:
+            remaining = get_store().retry_copy_cleanup(app.state.document_storage_dir)
+        except (OSError, sqlite3.Error):
+            cleanup_needed = True
+            logger.warning("Document copy cleanup pending")
+            return -1
+        cleanup_needed = remaining > 0
+        return remaining
+
+    async def retry_locked_copies():
+        """잠금 해제 후에는 별도 삭제 명령 없이 정리하며, 대기 항목이 없으면 DB를 조회하지 않는다."""
+        while True:
+            await asyncio.sleep(30)
+            if cleanup_needed:
+                retry_copy_cleanup()
+
     def remove_managed_document_files(paths: list[str]) -> None:
-        """Remove only document copies inside ContextTrace's storage folder."""
-        storage_root = app.state.document_storage_dir.resolve()
-        for raw_path in paths:
-            try:
-                candidate = Path(raw_path).resolve()
-                candidate.relative_to(storage_root)
-            except (OSError, ValueError):
-                # Never delete an original user file outside app-managed storage.
-                continue
-            try:
-                if candidate.is_file():
-                    candidate.unlink()
-            except OSError:
-                logger.warning("Unable to remove stored document copy")
+        """원본을 교체하면서 이전 사본이 사라진 경우에도 같은 정리 절차를 거친다."""
+        if paths:
+            retry_copy_cleanup()
+
+    def deletion_result(data: dict) -> dict:
+        """기록 삭제 성공과 실제 파일 삭제 대기를 분리하고 구형 응답과 호환한다."""
+        remaining = retry_copy_cleanup()
+        if remaining:
+            data["pending_copy_count"] = remaining if remaining > 0 else None
+        return {"ok": True, "data": data, "error": None}
 
     app.state.remove_managed_document_files = remove_managed_document_files
 
@@ -570,7 +639,11 @@ def create_app(
     @app.get(ACTIVITY_PATH)
     async def current_activity():
         activity = sample_activity()
-        return asdict(activity_response(activity))
+        result = asdict(activity_response(activity))
+        # 구형 클라이언트에는 승인 전 작업 ID가 없는 상태로 보인다.
+        if tracker.pending_browser_id:
+            result["data"]["pending_browser_id"] = tracker.pending_browser_id
+        return result
 
     @app.get(ACTIVITY_HISTORY_PATH)
     async def activity_history(limit: int = Query(default=50, ge=1, le=200)):
@@ -629,6 +702,8 @@ def create_app(
         else:
             materials = visible_materials(store.get_record_materials(record_id))
             materials["original_file_path"] = policy.visible_original_path(record.original_file_path)
+            if materials["original_file_path"]:
+                materials.update(store.document_refresh_status(record_id))
         primary = store.primary_materials([record_id], policy).get(record_id)
         materials["primary_material"] = asdict(primary) if primary else None
         return {"ok": True, "data": materials, "error": None}
@@ -704,6 +779,14 @@ def create_app(
         if request.headers.get("origin") is not None:
             raise HTTPException(403)
 
+    @app.post("/records/retry-copy-cleanup")
+    async def retry_deleted_copies(request: Request):
+        """선택 삭제와 달리 이미 삭제하기로 확정한 사본만 다시 처리한다."""
+        verify_delete_origin(request)
+        if request.headers.get("x-contexttrace-client") != "desktop":
+            raise HTTPException(403)
+        return deletion_result({"retried": True})
+
     @app.delete(ACTIVITY_RECORD_DELETE_PATH)
     async def delete_activity_record(request: Request, record_id: int):
         """Delete one activity and its dependent collected/indexed records."""
@@ -714,13 +797,11 @@ def create_app(
         if store is None:
             store = get_store()
             app.state.activity_store = store
-        document_paths = store.get_activity_document_paths(record_id)
         deleted = store.delete_activity_record(record_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Activity record not found")
         tracker.discard_deleted_record(record_id)
-        remove_managed_document_files(document_paths)
-        return {"ok": True, "data": {"deleted": True, "record_id": record_id}, "error": None}
+        return deletion_result({"deleted": True, "record_id": record_id})
 
     @app.delete(ALL_RECORDS_DELETE_PATH)
     async def delete_all_records(request: Request, confirm: bool = Query(default=False)):
@@ -732,11 +813,9 @@ def create_app(
         if store is None:
             store = get_store()
             app.state.activity_store = store
-        document_paths = store.get_all_document_file_paths()
         counts = store.delete_all_records()
         tracker.discard_deleted_record()
-        remove_managed_document_files(document_paths)
-        return {"ok": True, "data": {"deleted_counts": counts}, "error": None}
+        return deletion_result({"deleted_counts": counts})
 
     @app.get(SEARCH_PATH)
     async def search_records(
@@ -1077,7 +1156,8 @@ def create_app(
         previous: str | None = Form(default=None, max_length=8192),
         context_id: int | None = Form(default=None, ge=1, le=2**63 - 1),
     ):
-        """선택한 문서를 추출하고 명시된 작업에만 경로와 함께 연결한다. 경로로 파일을 읽지 않는다."""
+        """업로드된 바이트에서 본문을 추출한다. 현재 작업의 명시적 원본만 창 전환 시 재확인한다."""
+        nonlocal last_document_record
         check_collection()
         if request.headers.get("origin") is not None:
             raise HTTPException(403)
@@ -1152,6 +1232,17 @@ def create_app(
 
         stored_path: Path | None = None
         temporary_path: Path | None = None
+        revision = store.capture_revision(record_id, previous) if replace_original else None
+        if replace_original and revision is None:
+            raise HTTPException(409, detail="Original path changed")
+
+        def invalidate_manual_refresh():
+            """기존 원본과 같은 파일의 재추출만 실패 상태로 바꾼다. 다른 파일 선택 실패는 보존한다."""
+            if (replace_original and previous and PureWindowsPath(previous) == PureWindowsPath(file_path)
+                    and generation == policy_generation
+                    and not policy.collection_paused):
+                obsolete = store.refresh_document(record_id, previous, revision, None, None, manual_failure=True)
+                remove_managed_document_files(obsolete)
 
         try:
             with tempfile.NamedTemporaryFile(
@@ -1169,6 +1260,7 @@ def create_app(
 
                     total_size += len(chunk)
                     if total_size > MAX_DOCUMENT_SIZE:
+                        invalidate_manual_refresh()
                         raise HTTPException(
                             status_code=413,
                             detail="Document exceeds the 20 MiB size limit",
@@ -1177,6 +1269,8 @@ def create_app(
                     temporary_file.write(chunk)
 
             extracted_text = await asyncio.to_thread(extract_document_text, temporary_path)
+            if policy.contains_sensitive_data(extracted_text):
+                invalidate_manual_refresh()
             check_collection(extracted_text)
             check_target()
             if generation != policy_generation:
@@ -1190,6 +1284,7 @@ def create_app(
                     file_path = str(stored_path.resolve())
 
         except ValueError as exc:
+            invalidate_manual_refresh()
             raise HTTPException(
                 status_code=422,
                 detail="Unable to extract document text",
@@ -1207,10 +1302,13 @@ def create_app(
             if replace_original:
                 try:
                     document_id, obsolete = store.replace_original(record_id, previous, file_path,
-                                                                  extracted_text, captured_at)
+                                                                  extracted_text, captured_at, revision=revision)
                 except ValueError:
                     raise HTTPException(409, detail="Original path changed") from None
                 remove_managed_document_files(obsolete)
+                if os.name == "nt" and last_document_record and last_document_record[0] == record_id:
+                    # 임의의 과거 작업·표준 업로드 경로를 열지 않고 현재 전경 작업의 재선택만 반영한다.
+                    last_document_record = (record_id, file_path)
             else:
                 document_id = store.save_document_record(
                     file_path=str(stored_path.resolve()) if stored_path else file_path or original_filename,
@@ -1218,7 +1316,7 @@ def create_app(
                     captured_at=captured_at,
                     activity_record_id=record_id,
                     file_name=original_filename,
-                    stored_file_path=str(stored_path) if stored_path else None,
+                    stored_file_path=str(stored_path.resolve()) if stored_path else None,
                     original_file_path=file_path if record_id and not backend_upload else None,
                 )
         except sqlite3.IntegrityError as exc:
@@ -1295,13 +1393,10 @@ def create_app(
         if store is None:
             store = get_store()
             app.state.activity_store = store
-        path = store.get_document_file_path(document_id)
         deleted = store.delete_document_record(document_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Document not found")
-        if path:
-            remove_managed_document_files([path])
-        return {"ok": True, "data": {"deleted": True, "document_id": document_id}, "error": None}
+        return deletion_result({"deleted": True, "document_id": document_id})
 
     def require_browser_token(authorization: str | None) -> None:
         """확장 연결 확인과 출처·본문 저장에 같은 인증 검사를 적용한다."""
@@ -1360,7 +1455,7 @@ def create_app(
 
         policy = app.state.browser_privacy_policy
         check_collection()
-        check_browser_collection(payload.browser, url)
+        check_browser_collection(payload.browser, url, payload)
         try:
             sanitized_url = policy.sanitize_browser_url(url)
         except ValueError as exc:
@@ -1371,8 +1466,8 @@ def create_app(
 
         # 기록에서 차단한 주소는 쿼리·fragment가 제거된 형태다. 새 방문의 원문과
         # 실제 저장할 주소 모두 허용될 때만 동일 경로의 링크를 생성한다.
-        if sanitized_url != url and policy.is_blocked_url(sanitized_url):
-            raise HTTPException(403, detail="Browser URL is blocked")
+        if sanitized_url != url:
+            check_browser_collection(payload.browser, sanitized_url, payload)
         sanitized_title = policy.sanitize_title(page_title)
         captured_at = datetime.now(timezone.utc).isoformat()
 
@@ -1381,12 +1476,20 @@ def create_app(
         if payload.record_id is not None and payload.context_id is not None and payload.record_id != payload.context_id:
             raise HTTPException(422, detail="Conflicting context IDs")
         linked_record_id = payload.context_id if payload.context_id is not None else payload.record_id
+        if payload.pending_browser_id is not None:
+            if linked_record_id is not None:
+                raise HTTPException(422, detail="Conflicting active and pending browser IDs")
+            # 원문과 정제 주소를 모두 승인한 뒤 현재 창·최소 체류 시간을 다시 검사한다.
+            active_browser(tracker, payload.browser)
+            linked_record_id = tracker.confirm_browser(payload.pending_browser_id, sanitized_title)
+            if linked_record_id is None:
+                raise HTTPException(409, detail="Active browser activity changed")
         if payload.visit_id is not None and linked_record_id is None:
             raise HTTPException(422, detail="A visit needs an active record")
         if linked_record_id is not None:
             record_id, linked_record_id = save_linked_browser(
                 tracker, linked_record_id, payload.browser, sanitized_url, sanitized_title, captured_at,
-                payload.visit_id)
+                payload.visit_id, raw_url=url)
             captured_at = store.get_record_browser(linked_record_id).captured_at
         else:
             record_id = store.save_browser_source_record(

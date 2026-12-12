@@ -17,6 +17,7 @@ from client.document_content_client import read_record_document_content
 from client.records_client import read_recent_records
 from client.search_client import read_search_results
 from client.web_content_client import read_record_web_content
+from shared.browser import UrlBlockRule
 from shared.search import SearchRequest
 
 AUTH = {"Authorization": "Bearer example-test-token"}
@@ -57,6 +58,93 @@ def begin_visit(client):
     response = client.post("/browser/visit", headers=AUTH, json={"browser": "chrome"})
     assert response.status_code == 200
     return response.json()["data"]["visit_id"]
+
+
+@pytest.mark.parametrize(("browser", "process"), [("chrome", "chrome.exe"), ("edge", "msedge.exe")])
+@pytest.mark.parametrize("rule", [
+    {"kind": "domain", "value": "example.test"},
+    {"kind": "exact", "value": "https://sub.example.test/private"},
+    {"kind": "prefix", "value": "https://sub.example.test/pri"},
+])
+def test_url_rules_hide_unconfirmed_titles_and_skip_browser_copies(runtime, browser, process, rule):
+    """차단 응답 전후에 폴링과 복사가 일어나도 제목·본문·클립보드가 저장되지 않는다."""
+    client, state, store, _ = runtime
+    state.process, state.title, state.seq = process, "미공개회의자료", 1
+    collector = client.app.state.clipboard_collector
+    collector._stamp = lambda: (state.seq, 123)
+    collector._clipboard_reader = lambda: pytest.fail("브라우저 복사 내용 읽음")
+    status = client.put("/privacy/blocked-urls", headers=DESKTOP, json={"blocked_urls": [rule]})
+    assert status.json()["data"]["recording"]["reason"] == "blocked_url"
+    assert client.put("/privacy/clipboard", headers=DESKTOP, json={"clipboard_enabled": True}).status_code == 200
+    visit = client.post("/browser/visit", headers=AUTH, json={"browser": browser}).json()["data"]["visit_id"]
+    state.tick += 2.1
+    state.seq += 1
+    response = client.get("/activity/current")
+    assert state.title not in response.text
+    current = response.json()["data"]
+    assert current["record_id"] is None and not store.get_recent_records()
+    page = {"browser": browser, "page_title": state.title, "pending_browser_id": current["pending_browser_id"],
+            "visit_id": visit, "url": "https://sub.example.test/private?ref=1"}
+    assert client.post("/browser/source", headers=AUTH, json=page).status_code == 403
+    state.tick += 3
+    state.seq += 1
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    reopened = ActivityStore(store._db_path)
+    assert not reopened.get_recent_records()
+    assert not reopened.get_recent_browser_source_records()
+    assert not reopened.get_recent_clipboard_records()
+    assert not client.get("/records/search", params={"keyword": state.title}).json()["data"]["records"]
+
+    # 같은 제목의 허용 탭으로 전환하면 이전 표식은 폐기하고 새 방문의 체류 시간을 확인한다.
+    visit = client.post("/browser/visit", headers=AUTH, json={"browser": browser}).json()["data"]["visit_id"]
+    page.update(url="https://public.test/allowed", page_title="공개 자료", visit_id=visit)
+    assert client.post("/browser/source", headers=AUTH, json=page).status_code == 409
+    page["pending_browser_id"] = client.get("/activity/current").json()["data"]["pending_browser_id"]
+    assert client.post("/browser/source", headers=AUTH, json=page).status_code == 409
+    state.tick += 2.1
+    assert client.post("/browser/source", headers=AUTH, json={**page, "record_id": 1}).status_code == 422
+    saved = client.post("/browser/source", headers=AUTH, json=page).json()["data"]
+    assert client.post("/browser/source", headers=AUTH, json=page).status_code == 409
+    assert client.post("/browser/content", headers=AUTH, json={
+        "browser_source_id": saved["id"], "content_text": "허용된 본문",
+    }).status_code == 200
+    state.seq += 1
+    confirmed = client.get("/activity/current").json()["data"]
+    assert "pending_browser_id" not in confirmed
+    assert confirmed["record_id"] == saved["activity_record_id"]
+    assert confirmed["window"]["window_title"] == "공개 자료"
+    assert client.get("/privacy").json()["data"]["recording"]["reason"] == "allowed"
+    assert [r.window_title for r in store.get_recent_records()] == ["공개 자료"]
+    assert not store.get_recent_clipboard_records()
+
+    # 수동 연결은 방문 신호가 없어도 같은 제목의 차단 탭으로 전환된 시점에 이전 ID를 폐기한다.
+    denied = source(client, confirmed["record_id"], "https://sub.example.test/private", browser)
+    assert denied.status_code == 403
+    assert client.get("/activity/current").json()["data"]["record_id"] is None
+    assert client.post("/browser/content", headers=AUTH, json={
+        "browser_source_id": saved["id"], "content_text": "차단 탭의 뒤늦은 본문",
+    }).status_code == 409
+    assert store.get_browser_content_record(saved["id"]).content_text == "허용된 본문"
+
+
+def test_url_rule_changes_invalidate_pending_and_confirmed_browser_visits(runtime):
+    """규칙 추가·해제 시 전환 전 ID와 표식을 재사용하지 않고 해제 후 일반 수집으로 돌아간다."""
+    client, state, store, _ = runtime
+    first = client.get("/activity/current").json()["data"]["record_id"]
+    rules = {"blocked_urls": [{"kind": "domain", "value": "example.test"}]}
+    assert client.put("/privacy/blocked-urls", headers=DESKTOP, json=rules).status_code == 200
+    state.tick += 4
+    assert source(client, first, "https://public.test/allowed").status_code == 409
+    marker = client.get("/activity/current").json()["data"]["pending_browser_id"]
+    assert client.put("/privacy/blocked-urls", headers=DESKTOP, json={"blocked_urls": []}).status_code == 200
+    state.tick += 2
+    assert client.post("/browser/source", headers=AUTH, json={
+        "browser": "chrome", "url": "https://public.test/allowed", "page_title": "이전 탭",
+        "pending_browser_id": marker,
+    }).status_code == 409
+    current = client.get("/activity/current").json()["data"]
+    assert current["record_id"] and current["record_id"] != first
+    assert [r.window_title for r in store.get_recent_records()] == [state.title, state.title]
 
 
 def test_returning_to_same_window_starts_observation_before_next_poll(runtime):
@@ -323,6 +411,67 @@ def test_return_to_same_page_links_new_task_without_changing_url_path(runtime, p
     assert not client.get(f"/records/{other}/materials").json()["data"]["web_pages"]
 
 
+@pytest.mark.parametrize("selector", ["?v=", "#/viewer/"])
+def test_hidden_selectors_preserve_each_visit_and_body_after_restart(runtime, selector):
+    """주소 일부를 남기지 않아도 같은 제목·경로의 방문과 본문은 분리하고 반복 전송만 합친다."""
+    client, state, store, _ = runtime
+    base = "https://example.test/watch"
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    visits = []
+    for value, body in (("red", "첫 본문"), ("blue", "두 번째 본문")):
+        raw = base + selector + value + "&token=hidden-secret"
+        marker = begin_visit(client)
+        state.tick += 2
+        result = source(client, rid, raw, visit_id=marker).json()["data"]
+        assert result["url"] == base
+        rid, sid = result["activity_record_id"], result["id"]
+        assert source(client, rid, raw).json()["data"]["id"] == sid
+        assert client.post("/browser/content", headers=AUTH, json={
+            "browser_source_id": sid, "content_text": body,
+        }).status_code == 200
+        visits.append((rid, sid, body))
+    assert visits[0][0] != visits[1][0] and visits[0][1] != visits[1][1]
+    assert client.post("/browser/content", headers=AUTH, json={
+        "browser_source_id": visits[0][1], "content_text": "뒤늦은 본문",
+    }).status_code == 409
+    with sqlite3.connect(store._db_path) as connection:
+        dump = "\n".join(connection.iterdump())
+        assert "hidden-secret" not in dump and selector + "red" not in dump and selector + "blue" not in dump
+    with TestClient(create_app(activity_store=ActivityStore(store._db_path), collection_interval=None)) as reopened:
+        for rid, sid, body in visits:
+            page, = reopened.get(f"/records/{rid}/materials").json()["data"]["web_pages"]
+            assert page["id"] == sid and page["url"] == base and page["url_reduced"] is True
+            saved = reopened.get("/records/web-content", params={"record_id": rid, "source_id": sid})
+            assert saved.json()["data"]["content"]["text"] == body
+
+
+@pytest.mark.parametrize("url", ["https://example.test/watch", "https://www.youtube.com/watch?v=Ab-1234_deX"])
+def test_tracking_changes_do_not_duplicate_a_complete_link(runtime, url):
+    """일반 경로와 공개 영상 주소는 추적 인자가 붙어도 링크와 본문을 그대로 재사용한다."""
+    client, _, _, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    sid = source(client, rid, url).json()["data"]["id"]
+    raw = url + ("&" if "?" in url else "?") + "utm_source=test&fbclid=hidden"
+    assert source(client, rid, raw).json()["data"]["id"] == sid
+    page, = client.get(f"/records/{rid}/materials").json()["data"]["web_pages"]
+    assert page["url"] == url and "url_reduced" not in page
+
+
+def test_only_unambiguous_public_video_id_is_preserved_and_still_blockable():
+    """호스트·경로·단일 ID가 맞을 때만 영상 주소를 남기고 기존 뷰어 차단 규칙을 유지한다."""
+    viewer = "https://www.youtube.com/watch"
+    video = "?v=Ab-1234_deX"
+    policy = PrivacyPolicy()
+    assert policy.sanitize_browser_url(viewer + video + "&token=secret#time") == viewer + video
+    for invalid in ("?v=red", video + "&%76=second", video + "&V=second", video + ";other", "?v=12345678901x"):
+        assert policy.sanitize_browser_url(viewer + invalid) == viewer
+    for other in ("https://www.youtube.com.test/watch", "http://youtube.com/watch",
+                  "https://youtube.com:8000/watch", "https://youtube.com/other"):
+        assert policy.sanitize_browser_url(other + video) == other
+    policy.blocked_urls = [UrlBlockRule("exact", viewer)]
+    assert policy.visible_browser_url("chrome", viewer + video) is None
+
+
 ARTICLE_VIEWER = "https://www.gameple.co.kr/news/articleView.html"
 
 
@@ -365,6 +514,19 @@ def test_article_identity_is_retained_after_navigation_body_capture_and_restart(
                       ARTICLE_VIEWER.replace(".kr/", ".kr:8080/"),
                       ARTICLE_VIEWER.replace("articleView", "other")):
         assert PrivacyPolicy().sanitize_browser_url(unrelated + "?idxno=123456") == unrelated
+
+
+def test_ambiguous_article_does_not_get_replaced_by_the_next_article(runtime):
+    """번호가 여러 개였던 방문은 주소만 저장됐더라도 다음 방문의 기사로 바꾸지 않는다."""
+    client, state, store, _ = runtime
+    rid = client.get("/activity/current").json()["data"]["record_id"]
+    ambiguous = ARTICLE_VIEWER + "?idxno=123&idxno=456"
+    sid = source(client, rid, ambiguous).json()["data"]["id"]
+    marker = begin_visit(client)
+    state.tick += 2
+    later = source(client, rid, ARTICLE_VIEWER + "?idxno=789", visit_id=marker).json()["data"]
+    assert later["activity_record_id"] != rid and later["id"] != sid
+    assert store.get_browser_source_record(sid).url == ARTICLE_VIEWER
 
 
 def test_live_bare_article_viewer_can_only_be_completed_before_a_body_is_attached(runtime):

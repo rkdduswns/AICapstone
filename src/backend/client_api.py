@@ -29,6 +29,7 @@ from shared.privacy import (
     PrivacyState,
     RecordingStatus,
 )
+from shared.records import reserved_windows_path
 
 
 class BrowserUrlCorrection(BaseModel):
@@ -107,6 +108,9 @@ def install_client_routes(app: FastAPI) -> None:
             "self_excluded": "self_excluded", "collecting": "allowed", "paused": "paused", "blocked": "blocked_program",
             "no_active_window": "no_active_window", "unsupported": "unsupported", "error": "error",
         }[activity.collection_status]
+        if app.state.activity_tracker.pending_browser_id:
+            # 주소 확인 전에는 제목이 보이지 않고 작업도 저장되지 않는다.
+            reason = "blocked_url"
         return asdict(PrivacyResponse(PrivacyState(
             PrivacySettings(policy.collection_paused, sorted(policy.blocked_applications),
                             app.state.clipboard_enabled, list(policy.blocked_urls)),
@@ -177,7 +181,7 @@ def install_client_routes(app: FastAPI) -> None:
         if not isinstance(path, str) or not 0 < len(path) <= 8192:
             raise HTTPException(422)
         location = PureWindowsPath(path)
-        if (not location.is_absolute() or not location.name or location.is_reserved()
+        if (not location.is_absolute() or not location.name or reserved_windows_path(location)
                 or path.replace("/", chr(92)).startswith((r"\\?", r"\\."))
                 or any(ord(c) < 32 for c in path)
                 or any(part == ".." or part.endswith((".", " ")) or any(c in '<>:"|?*' for c in part)

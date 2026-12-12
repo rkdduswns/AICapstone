@@ -50,6 +50,8 @@ def display_label(text: str) -> QLabel:
 class ConnectionPopup(QFrame):
     """검색창과 관리 화면에서 같은 서버 확인 결과를 독립적으로 펼친다."""
 
+    opening = Signal()
+
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent, Qt.WindowType.Popup)
         self.anchor: QPushButton | None = None
@@ -76,6 +78,7 @@ class ConnectionPopup(QFrame):
             return
         self.anchor = button
         button.setIcon(button.style().standardIcon(QStyle.StandardPixmap.SP_ArrowUp))
+        self.opening.emit()
         self._place()
         self.show()
 
@@ -177,6 +180,13 @@ class MainWindow(QWidget):
         model_controls = QHBoxLayout()
         self.model_button = QPushButton("AI 모델 확인")
         self.model_status = display_label("확인 전")
+        self.model_summary = display_label("")
+        self.connection_settings = QPushButton("AI 모델 및 브라우저 설정")
+        connection_layout.addWidget(self.model_summary)
+        connection_layout.addWidget(display_label("브라우저 수집 범위는 확장에서 확인하세요."))
+        connection_layout.addWidget(self.connection_settings)
+        self.connection_settings.hide()
+        self.connection_popup.opening.connect(self._refresh_model_summary)
         model_controls.addWidget(self.model_button)
         model_controls.addWidget(self.model_status, 1)
         current_layout.addLayout(model_controls)
@@ -223,11 +233,18 @@ class MainWindow(QWidget):
         """일반 작업 상태 갱신과 독립적으로 누른 시점에만 답변 모델을 확인한다."""
         self.model_button.setEnabled(False)
         self.model_status.setText("Ollama 확인 중…")
+        self._refresh_model_summary()
         self.model_client.check()
+
+    def _refresh_model_summary(self) -> None:
+        """기존 AI 확인 결과만 짧게 공유해 서버 상태 팝업을 열 때 자동 설치를 시작하지 않는다."""
+        text = self.model_status.text()
+        self.model_summary.setText("AI 모델  ·  " + (text if len(text) <= 56 else text[:55] + "…"))
 
     def _show_model_status(self, message: str) -> None:
         """확인한 상태를 표시한 뒤 다시 점검할 수 있게 한다."""
         self.model_status.setText(message)
+        self._refresh_model_summary()
         self.model_button.setEnabled(True)
 
     def _record_menu(self, view, pos):

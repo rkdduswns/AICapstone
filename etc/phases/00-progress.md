@@ -1,5 +1,11 @@
 # Phase 전체 진행 체크리스트
 
+## 2026-12-12 PR #33 실사용 오류 수정
+
+Phase 14 진행 중 · `feat/desktop-background-ux` · 점검 기준 `9a7c1df`. URL 차단, 변경된 근거, 문서 재추출 실패, 잠긴 사본 삭제, 같은 제목의 웹 방문 분리를 검증했다. 클립보드 수집과 기록·본문 검색 화면도 보완했다. [Phase 14](phase014.md) · [재현 조건과 결과](../../docs/reports/pr33-real-use.md)
+
+## 이전 통합 이력
+
 Phase 1~11 Client 선행 기록은 **2026-10-15 (KST)**의 main `d9c47d1be5469085728e18dc9d53e2de0625459b`를 기준으로 했다.
 **2026-10-26 (KST)** 통합 기록은 main `7c307987182c629965da63824b60d36e41db4036`과 `feat/client-backend-integration`의 실제 HTTP·SQLite 검증을 기준으로 한다.
 브라우저 수동 캡처·명시적 문서 연결과 저장 본문 조회를 추가했다. Windows 실제 수동 검증·자동 탭/파일 감지·검색은 미완료다. [통합 보고서](../../docs/reports/client-backend-integration.md)를 따른다.

@@ -54,6 +54,20 @@ def test_materials_open_only_attached_targets(app, monkeypatch):
     material.close()
 
 
+def test_incomplete_web_links_show_one_warning_and_keep_body_actions(app):
+    """축약한 주소에는 원문 열기 한계를 안내하고 저장 본문 링크를 그대로 둔다."""
+    material = MaterialLinks()
+    page = dict(context_id=4, page_title="자료", url="https://example.test/watch",
+                id=1, browser="chrome", has_content=True)
+    material.show_materials(4, None, web_pages=[page])
+    assert "다른 페이지" not in material.toPlainText()
+    page["url_reduced"] = True
+    material.show_materials(4, None, web_pages=[page, {**page, "id": 2}])
+    assert material.toPlainText().count("다른 페이지") == 1
+    assert material.toPlainText().count("저장 본문 보기") == 2
+    material.close()
+
+
 def test_recent_source_actions_follow_selection(app, monkeypatch):
     """선택한 작업에 해당하는 파일·URL 버튼만 활성화하고 행 교체 후에는 이전 자료를 열지 않는다."""
     widget = RecentRecordsWidget(8765)

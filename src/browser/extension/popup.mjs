@@ -131,13 +131,28 @@ const allBodies = document.getElementById("all-bodies");
 const site = document.getElementById("site");
 const bodySite = document.getElementById("body-site");
 const siteStatus = document.getElementById("site-status");
+const scopeStatus = document.getElementById("scope-status");
+const stopAll = document.getElementById("stop-all");
 const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
 const url = tab?.url && !tab.incognito && /^https?:\/\//i.test(tab.url) ? new URL(tab.url) : null;
 const tabsPermission = {permissions: ["tabs"]};
 let access;
+const readSites = () => chrome.storage.local.get({
+  autoSites: [], bodySites: [], excludedSites: [], bodyExcludedSites: [], allUrls: false, globalBody: false,
+});
 async function renderSites() {
   // 설정 탭에서도 전역 선택 상태를 표시한다.
   access = await automaticSiteAccess(chrome, url);
+  // 전체 기본값만 끄는 경우에도 유지하는 개별 허용 설정을 함께 표시한다.
+  const {autoSites, bodySites, excludedSites, bodyExcludedSites, allUrls, globalBody} = await readSites();
+  const individual = new Set(autoSites.filter(origin => !excludedSites.includes(origin)));
+  const bodies = new Set(bodySites.filter(origin => !excludedSites.includes(origin) && !bodyExcludedSites.includes(origin)));
+  const defaults = access.allBodies ? "URL·본문" : access.allSites ? "URL만" : "꺼짐";
+  scopeStatus.textContent = `전체 기본값 ${defaults} / 개별 허용 설정 URL ${individual.size}곳, 본문 ${bodies.size}곳`;
+  if (!access.allSites && [...bodies].some(origin => !individual.has(origin))) {
+    scopeStatus.textContent += " (본문은 URL을 허용한 곳에서만 저장)";
+  }
+  stopAll.disabled = !(access.allSites || allUrls || globalBody || autoSites.length || bodySites.length);
   siteStatus.hidden = !url;
   if (url) {
     const state = !paired ? "강써치 연결 필요" : access.missingHost ? "브라우저 사이트 접근 권한 필요" :
@@ -145,9 +160,11 @@ async function renderSites() {
       "URL·본문 자동 저장 꺼짐";
     siteStatus.textContent = "현재 사이트 · " + state;
   }
-  allSites.textContent = access.allSites ? "모든 사이트 URL 자동 연결 끄기" : "모든 사이트 URL 자동 연결 켜기";
+  allSites.textContent = access.allSites ? (individual.size ? "URL 기본값 끄기 (개별 허용 유지)" :
+    "모든 사이트 URL 자동 연결 끄기") : "모든 사이트 URL 자동 연결 켜기";
   allSites.disabled = !access.allSites && !paired;
-  allBodies.textContent = access.allBodies ? "모든 사이트 본문 자동 저장 끄기" : "모든 사이트 본문 자동 저장 켜기";
+  allBodies.textContent = access.allBodies ? (bodies.size ? "본문 기본값 끄기 (개별 허용 유지)" :
+    "모든 사이트 본문 자동 저장 끄기") : "모든 사이트 본문 자동 저장 켜기";
   allBodies.disabled = !access.allBodies && !paired;
   site.textContent = !url ? "일반 웹페이지에서 사이트 설정 가능" :
     access.enabled ? "이 사이트 자동 연결 끄기" : "이 사이트 자동 연결 켜기";
@@ -159,6 +176,29 @@ async function renderSites() {
 }
 await renderSites();
 if (!paired) status.textContent = "직접 연결하려면 연결 키를 선택하거나 토큰을 입력하고 저장해 주세요.";
+
+// 허용 목록을 비우되 차단 예외와 연결 키는 보존한다. 권한 회수에 실패해도 수집은 먼저 중지한다.
+stopAll.addEventListener("click", async () => {
+  stopAll.disabled = true;
+  let stopped = false;
+  try {
+    await saveScope({allUrls: false, globalBody: false, autoSites: [], bodySites: []});
+    stopped = true;
+    // 이전에 허용했다가 제외한 호스트의 선택 권한도 반납한다. 로컬 서버 통신은 유지한다.
+    const granted = await chrome.permissions.getAll();
+    const permissions = granted.permissions.filter(value => value === "tabs");
+    const origins = granted.origins.filter(origin => /^https?:\/\//.test(origin) && origin !== "http://127.0.0.1/*");
+    if ((permissions.length || origins.length) && !await chrome.permissions.remove({permissions, origins})) {
+      throw new Error();
+    }
+    status.textContent = "개별 허용을 포함해 웹페이지 자동 저장을 모두 껐습니다.";
+  } catch {
+    status.textContent = stopped ? "웹페이지 자동 저장은 껐습니다. 남은 사이트 권한은 확장 관리에서 확인해 주세요." :
+      "설정을 저장하지 못했습니다. 전체 수집을 멈추려면 강써치에서 기록을 일시정지하세요.";
+  } finally {
+    await renderSites();
+  }
+});
 
 allSites.addEventListener("click", async () => {
   if (access.allSites) {
@@ -172,7 +212,7 @@ allSites.addEventListener("click", async () => {
     await saveScope({allUrls: true});
   }
   await renderSites();
-  status.textContent = access.allSites ? "전경 탭의 URL 자동 연결을 켰습니다." : "모든 사이트 URL 자동 연결을 껐습니다.";
+  status.textContent = access.allSites ? "전경 탭의 URL 자동 연결을 켰습니다." : "URL 기본값을 껐습니다. " + scopeStatus.textContent;
 });
 async function disableGlobalBody() {
   const {globalBody} = await chrome.storage.local.get("globalBody");
@@ -191,12 +231,12 @@ allBodies.addEventListener("click", async () => {
     await saveScope({allUrls: true, globalBody: true});
   }
   await renderSites();
-  status.textContent = access.allBodies ? "허용한 전경 웹페이지의 URL과 본문을 자동 저장합니다." : "모든 사이트 본문 자동 저장을 껐습니다.";
+  status.textContent = access.allBodies ? "허용한 전경 웹페이지의 URL과 본문을 자동 저장합니다." :
+    "본문 기본값을 껐습니다. " + scopeStatus.textContent;
 });
 if (url) {
   const {origin} = url;
   const origins = [url.protocol + "//" + url.hostname + "/*"];
-  const readSites = () => chrome.storage.local.get({autoSites: [], bodySites: [], excludedSites: [], bodyExcludedSites: []});
   site.addEventListener("click", async () => {
     if (!access.enabled && !access.allSites && !await chrome.permissions.request({origins})) return;
     const {autoSites, bodySites, excludedSites} = await readSites();

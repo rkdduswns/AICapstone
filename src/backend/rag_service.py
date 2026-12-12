@@ -3,6 +3,7 @@
 
 import math
 import re
+from dataclasses import replace
 from pathlib import PureWindowsPath
 from typing import Protocol
 
@@ -18,6 +19,7 @@ from shared.rag import (
     RAGRequest,
     RAGResults,
 )
+from shared.search_data import DocumentChunk
 
 
 class AnswerGenerationError(RuntimeError):
@@ -87,9 +89,30 @@ class RAGService:
 
         raise ValueError("Search hit has no supported source")
 
+    def _allowed(self, passage: DocumentChunk) -> bool:
+        """모델 호출 직전과 응답 직전에 원문 전체와 출처를 현재 보호 규칙에 대조한다."""
+        source = passage.source
+        policy = self.privacy_policy
+        if not all(isinstance(value, str) and value.strip()
+                   for value in (source.application, source.process_name, passage.text)):
+            return False
+        if policy.is_blocked(source.application, source.process_name) or policy.contains_sensitive_data(passage.text):
+            return False
+        original = source.original_file_path
+        if original is not None and (not isinstance(original, str) or policy.contains_sensitive_data(original)):
+            return False
+        if source.kind == "web" and source.browser and source.document is None:
+            # 이전 형식의 원본 URL과 현재 표시할 URL을 모두 최신 차단 규칙과 대조한다.
+            return policy.visible_browser_url(source.browser.browser, source.browser.url) is not None
+        if source.kind == "document" and source.document and source.browser is None:
+            path = source.document.file_path
+            return isinstance(path, str) and bool(path.strip()) and not policy.contains_sensitive_data(path)
+        return False
+
     def _select_evidence(
         self,
         hits: list[dict],
+        passages: dict[str, DocumentChunk],
         limit: int,
     ) -> list[RAGEvidence]:
         """Load full passages, remove duplicates, and recheck privacy."""
@@ -149,10 +172,10 @@ class RAGService:
                 if self.privacy_policy.contains_sensitive_data(file_path):
                     file_path = None
 
-            passage = self.store.get_answer_passage(chunk_id)
-            if passage is None:
+            passage = passages.get(chunk_id)
+            if passage is None or not self._allowed(passage):
                 continue
-            full_text, upload_name = passage
+            full_text, upload_name = passage.text, passage.citation_title
             if source_kind == "document" and upload_name is not None:
                 # 관리 복사본의 무작위 이름 대신, 같은 문서 ID에서 확인한 단일 파일명만 인용한다.
                 name = PureWindowsPath(upload_name) if isinstance(upload_name, str) else None
@@ -164,19 +187,14 @@ class RAGService:
                 else:
                     title = "저장된 문서"
 
-            if not isinstance(full_text, str) or not full_text.strip():
-                continue
-
-            # Recheck the complete passage immediately before generation.
-            if self.privacy_policy.contains_sensitive_data(full_text):
-                continue
-
             record = hit["record"]
-
-            if self.privacy_policy.is_blocked(
-                record.application,
-                record.process_name,
-            ):
+            # 검색과 조각 조회 사이에 다른 작업으로 재연결된 후보는 인용하지 않는다.
+            if (passage.context_id != hit.get("context_id")
+                    or passage.chunk_index != hit.get("chunk_index")
+                    or passage.source.kind != source_kind
+                    or passage.source.captured_at != hit["source"].captured_at
+                    or passage.source.application != record.application
+                    or passage.source.process_name != record.process_name):
                 continue
 
             safe_title = self.privacy_policy.sanitize_title(title)
@@ -232,7 +250,7 @@ class RAGService:
         return selected
 
     def answer(self, request: RAGRequest) -> RAGResults:
-        """검색 근거만 모델에 전달하고 생성 중 삭제·차단된 근거를 최종 응답에서 제외한다."""
+        """모델에 보낸 자료 하나라도 달라지면 그 자료를 사용했을 수 있는 답변 전체를 폐기한다."""
         if not isinstance(request.query, str):
             raise ValueError("query must be a string")
 
@@ -288,10 +306,8 @@ class RAGService:
             privacy_policy=self.privacy_policy,
         )
 
-        evidence = self._select_evidence(
-            hits,
-            limit=request.limit,
-        )
+        passages = self.store.get_answer_passages([hit["chunk_id"] for hit in hits])
+        evidence = self._select_evidence(hits, passages, limit=request.limit)
 
         if not evidence:
             return RAGResults(
@@ -302,7 +318,7 @@ class RAGService:
             )
 
         try:
-            generated = self.answer_generator.generate(query, evidence)
+            generated = self.answer_generator.generate(query, list(evidence))
         except AnswerGenerationError:
             raise
         except (RuntimeError, OSError) as exc:
@@ -339,45 +355,30 @@ class RAGService:
         if re.search(r"https?://", answer_text, re.IGNORECASE):
             raise AnswerGenerationError("generated answer must not contain URLs")
 
-        # A generated answer without evidence references is not trustworthy.
+        # 인용하지 않은 입력도 답변에 섞일 수 있다. 근거 부족 시 열람할 원문에도 같은 기준을 적용한다.
+        current = self.store.get_answer_passages([item.id for item in evidence])
+        if any(current.get(item.id) != passages[item.id] or not self._allowed(passages[item.id])
+               for item in evidence):
+            return RAGResults(request, "근거가 변경되어 답변을 표시할 수 없습니다. 다시 검색해 주세요.", [], True)
+
+        # 모델에 전달하지 않은 작업 ID와 시각은 정책 검사를 거친 검색 결과에서만 보완한다.
+        sources = {hit["chunk_id"]: hit["source"] for hit in hits}
+        related = [
+            replace(item, context_id=current[item.id].context_id,
+                    source=sources[item.id], captured_at=sources[item.id].captured_at)
+            for item in evidence
+        ]
         if not cited_ids:
             return RAGResults(
                 request=request,
-                answer="Ollama가 검색된 본문에서 답변에 인용할 근거를 찾지 못했습니다.",
-                evidence=[],
+                answer="Ollama가 검색된 본문에서 답을 확인하지 못했습니다. 관련 본문을 직접 확인해 보세요.",
+                evidence=related,
                 insufficient_evidence=True,
             )
 
-        cited_evidence = [
-            item for item in evidence if item.id in cited_ids
-        ]
-
-        # LLM에는 기존의 최소 근거만 전달하고 HTTP 표시 단계에서만 실제 시각 스냅샷을 붙인다.
-        from dataclasses import replace
-
-        enriched = []
-        provenance_reader = getattr(self.store, "get_chunk_provenance", None)
-        for item in cited_evidence:
-            provenance = provenance_reader(item.id) if provenance_reader else None
-            if provenance_reader and provenance is None:
-                continue
-            if provenance is not None:
-                context_id, source = provenance
-                if self.privacy_policy.is_blocked(source.application, source.process_name):
-                    continue
-                if source.document is not None and self.privacy_policy.contains_sensitive_data(source.document.file_path):
-                    continue
-                item = replace(item, context_id=context_id, source=source, captured_at=source.captured_at)
-            enriched.append(item)
-        cited_evidence = enriched
-        # 모델은 인용하지 않은 근거의 내용도 사용할 수 있다. 차단된 입력이 하나라도
-        # 있으면 인용만 제거해서는 안 되므로 생성된 답변 전체를 폐기한다.
-        if (not cited_evidence or any(item.url is not None and self.privacy_policy.is_blocked_url(item.url)
-                                      for item in evidence)):
-            return RAGResults(request, "근거가 변경되어 답변을 표시할 수 없습니다. 다시 검색해 주세요.", [], True)
         return RAGResults(
             request=request,
             answer=answer_text,
-            evidence=cited_evidence,
+            evidence=[item for item in related if item.id in cited_ids],
             insufficient_evidence=False,
         )

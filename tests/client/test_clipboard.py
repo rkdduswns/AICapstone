@@ -204,6 +204,8 @@ def test_lazy_detail_display_refresh_and_empty(app, window, server):
     wait_for(app, lambda: clipboard.loaded)
     assert "없습니다" in clipboard.status.text() and clipboard.text.toPlainText() == ""
     assert "개인정보 설정에서 클립보드 기록을 켠 뒤" in clipboard.status.text()
+    assert "2초" in clipboard.status.text()
+    assert "URL 차단" in clipboard.text.placeholderText()
 
 
 def test_selection_change_cancels_old_response_and_encodes_id(app, window, server):

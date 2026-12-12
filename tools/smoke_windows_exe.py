@@ -150,6 +150,7 @@ def main() -> None:
                     checks["chromium_redirect_spa_revisit_and_reopen"] = True
                     verify_onboarding(work, port, output / "browser-extension")
                     checks["chromium_installer_pairing_and_cross_site_body"] = True
+                    checks["chromium_distinct_visits_and_url_blocking"] = True
                 docx = io.BytesIO()
                 document = Document()
                 document.add_paragraph("강써치 DOCX smoke")

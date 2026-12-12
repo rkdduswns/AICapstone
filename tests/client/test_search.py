@@ -338,6 +338,38 @@ def test_custom_dates_oldest_order_selection_and_special_query(app, window, serv
     assert RECORDS[0].browser.url in widget.detail.toPlainText()
 
 
+def test_empty_title_opens_related_body_once_with_applied_filters(app, window, server, monkeypatch):
+    """빈 제목에서 보낸 본문 요청은 이미 확정한 날짜와 필터를 그대로 사용한다."""
+    widget = open_search(app, window)
+    body_requests = []
+    monkeypatch.setattr(widget.semantic.client, "search", body_requests.append)
+    widget.results.tabBar().moveTab(1, 0)
+    widget.keyword.setText("없는 검색어")
+    widget.process_name.setText(" WINWORD.EXE ")
+    widget.source.setCurrentIndex(widget.source.findData("docx"))
+    widget.period.setCurrentIndex(1)
+    run_search(app, widget)
+    assert widget.find_body.isVisible() and not body_requests
+    title = server[1]["requests"][-1]
+    widget.find_body.click()
+    assert widget.results.currentWidget() is widget.semantic
+    assert len(body_requests) == 1
+    body = body_requests[0]
+    assert body.query == "없는 검색어" and body.process_name == "winword.exe"
+    assert body.source_type == "docx"
+    assert body.active_from == title["active_from"][0] and body.active_before == title["active_before"][0]
+    widget.results.setCurrentWidget(widget.record_results)
+    widget.find_body.click()
+    assert len(body_requests) == 1 and len(server[1]["requests"]) == 1
+    widget.results.setCurrentWidget(widget.record_results)
+    widget.process_name.clear()
+    assert not widget.find_body.isVisible()
+    widget.keyword.clear()
+    widget.process_name.setText("missing.exe")
+    run_search(app, widget)
+    assert not widget.find_body.isVisible()
+
+
 def test_bad_date_range_does_not_request(app, window, server):
     """역전된 날짜 입력을 폼에서 안내하고 네트워크로 보내지 않는다."""
     widget = open_search(app, window)

@@ -78,6 +78,19 @@ def article_viewer_without_id(url: str) -> str | None:
     return parts._replace(query="", fragment="").geturl() if article_query(parts) else None
 
 
+def public_page_query(parts: SplitResult) -> str:
+    """일반 검색어나 추적 인자 대신 지정된 호스트·경로의 공개 식별자 하나만 보존한다."""
+    if (parts.scheme == "https" and parts.port in {None, 443}
+            and parts.hostname in {"youtube.com", "www.youtube.com", "m.youtube.com"}
+            and parts.path == "/watch" and ";" not in parts.query):
+        # 중복 키와 인코딩된 변형을 함께 검사해 어떤 영상인지 모호한 주소는 제외한다.
+        ids = [item for item in parts.query.split("&")
+               if unquote_plus(item.partition("=")[0]).casefold() == "v"]
+        if len(ids) == 1 and re.fullmatch(r"v=[a-zA-Z0-9_-]{11}", ids[0]):
+            return ids[0]
+    return article_query(parts)
+
+
 def is_legacy_article_viewer(url: str) -> bool:
     """기사 번호가 빠진 과거 주소만 수동 복구 대상으로 표시한다."""
     try:

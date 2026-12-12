@@ -59,6 +59,7 @@ class MaterialLinks(QTextBrowser):
     """현재 작업의 자료만 링크로 표시하고 HTML처럼 보이는 제목도 원문으로 보존한다."""
 
     body_requested = Signal(str, object, object)
+    retry_requested = Signal()
     url_restored = Signal()
 
     def __init__(self, parent=None, *, port=DEFAULT_PORT):
@@ -68,6 +69,7 @@ class MaterialLinks(QTextBrowser):
         self.targets = {}
         self.body_targets = {}
         self.repair_targets = {}
+        self.retry_target = None
         self.pending_repair = None
         self.repair_client = JsonRequest(port, self)
         self.repair_client.received.connect(self._repair_received)
@@ -75,11 +77,21 @@ class MaterialLinks(QTextBrowser):
         self.document().contentsChanged.connect(self.targets.clear)
         self.document().contentsChanged.connect(self.body_targets.clear)
         self.document().contentsChanged.connect(self.repair_targets.clear)
+        self.document().contentsChanged.connect(self._clear_retry)
         self.anchorClicked.connect(self._open)
 
-    def show_materials(self, record_id, original, documents=(), web_pages=(), *, primary=None, detailed=False):
+    def _clear_retry(self):
+        """기록을 바꾸거나 연결을 끊으면 앞 작업의 원본 선택 링크도 폐기한다."""
+        self.retry_target = None
+
+    def show_materials(self, record_id, original, documents=None, web_pages=(), *, primary=None,
+                       detailed=False, refresh_failed=False, last_success=None):
         """대표 출처를 먼저 놓고, 같은 주소·경로의 수집 정보는 해당 자료 아래에 모은다."""
         self.clear()
+        # 응답을 기다리는 중에는 경로만 보고 본문이 없다고 판단하지 않는다.
+        loaded = documents is not None
+        if not loaded:
+            documents = ()
         if not isinstance(documents, (list, tuple)) or not isinstance(web_pages, (list, tuple)):
             raise ValueError("잘못된 자료 목록입니다.")
         for row in (*documents, *web_pages):
@@ -122,11 +134,28 @@ class MaterialLinks(QTextBrowser):
 
         if primary:
             add(primary.kind, primary.value, "연결 자료 1 · " + ("원본 파일" if primary.kind == "file" else "웹"))
+        retry_target = None
         if original:
-            add("file", original, "원본 파일")
+            status = None
+            if refresh_failed:
+                status = "본문 갱신 실패 · 검색과 AI 답변에서 제외"
+                if last_success:
+                    status += " · 마지막 성공 " + format_timestamp(last_success)
+                status += " · 파일을 다시 선택해 주세요."
+            elif loaded and not any(
+                PureWindowsPath(doc.get("original_file_path") or doc["file_path"]) == PureWindowsPath(original)
+                for doc in documents
+            ):
+                status = "경로만 저장됨"
+            lines = add("file", original, "원본 파일", status)
+            if refresh_failed and str(record_id).isascii() and str(record_id).isdecimal() and 0 < int(record_id) < 2**63:
+                retry_target = QUrl(f"gangsearch://retry-document/{record_id}")
+                lines.append(f'<a href="{retry_target.toString()}">원본 다시 읽기…</a>')
         for row in documents:
             path = row.get("original_file_path") or row["file_path"]
-            note = format_timestamp(row["captured_at"]) if detailed else None
+            note = "본문 저장됨"
+            if detailed:
+                note += " · " + format_timestamp(row["captured_at"])
             add("file", path, f"문서 · {row['file_name']}", note)
         for row in web_pages:
             browser = {"chrome": "Chrome", "edge": "Edge"}.get(row.get("browser"), "웹")
@@ -153,6 +182,10 @@ class MaterialLinks(QTextBrowser):
                         action = QUrl(f"gangsearch://web-content/{row['context_id']}/{source_id}")
                         body_targets[action] = (str(record_id), source_id, page)
                         status = f'<a href="{action.toString()}">저장 본문 보기</a>'
+            # 같은 경로의 다른 페이지를 열 수도 있으므로 본문과 주소의 차이를 알린다.
+            warning = "주소 일부를 저장하지 않아 원문과 다른 페이지가 열릴 수 있습니다."
+            if row.get("url_reduced") is True and warning not in lines:
+                lines.append(warning)
             note = " · ".join(value for value in (escape(captured), status) if value)
             if note and note not in lines:
                 lines.append(note)
@@ -160,6 +193,7 @@ class MaterialLinks(QTextBrowser):
         self.targets.update(targets)
         self.body_targets.update(body_targets)
         self.repair_targets.update(repair_targets)
+        self.retry_target = retry_target
         return tuple(dict.fromkeys(urls))
 
     def cancel_url_repair(self):
@@ -220,6 +254,9 @@ class MaterialLinks(QTextBrowser):
 
     def _open(self, url):
         """선택이 바뀌거나 규칙이 갱신된 뒤에는 이전 화면의 링크를 열지 않는다."""
+        if self.retry_target is not None and url == self.retry_target:
+            self.retry_requested.emit()
+            return
         if url in self.repair_targets:
             self._repair_url(url)
             return
