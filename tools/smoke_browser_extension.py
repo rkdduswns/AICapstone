@@ -101,12 +101,12 @@ def prepare_extension(extension_source: Path, extension: Path, *, all_hosts=Fals
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
 
-def launch_profile(playwright, profile, extension, headless):
+def launch_profile(playwright, profile, extension, headless, *extra_args):
     # 설치 마법사가 사용자에게 표시하는 것과 똑같이 긴 정규 경로를 Chromium에 전달한다.
     extension = extension.resolve()
     return playwright.chromium.launch_persistent_context(
         str(profile), channel="chromium", headless=headless,
-        args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}",
+        args=[*extra_args, f"--disable-extensions-except={extension}", f"--load-extension={extension}",
               "--no-proxy-server", "--host-resolver-rules=MAP www.gameple.co.kr 127.0.0.1"],
     )
 
@@ -274,7 +274,29 @@ def verify_distinct_visits(client, page, worker, desktop):
         client.put(path, headers=desktop, json={"blocked_urls": []}).raise_for_status()
 
 
-def verify_onboarding(work, port, extension_source, *, headless=False):
+def verify_extension_manager(setup, base, extension_id):
+    """별도 탭에서 미등록 확장 안내와 등록된 확장의 실제 관리 화면 전환을 확인한다."""
+    original = setup.url
+    tab = setup.context.new_page()
+    try:
+        # 다른 경로의 확장이 설치돼 있어도 안내를 가로채거나 기존 연결을 바꾸면 안 된다.
+        other = "a" * 32 if extension_id != "a" * 32 else "b" * 32
+        tab.goto(f"{base}/browser/setup?extension={other}&manager=chrome")
+        assert tab.locator("#address").input_value() == "chrome://extensions/"
+        assert tab.locator("#copy").is_visible()
+        assert not tab.locator('meta[http-equiv="refresh" i]').count()
+
+        # 주소창에 직접 입력하지 않고 통합 설정의 로컬 주소에서 시작해야 한다.
+        tab.goto(f"{base}/browser/setup?extension={extension_id}&manager=chrome", wait_until="commit")
+        tab.wait_for_url("chrome://extensions/", timeout=15000)
+        tab.locator("extensions-manager").wait_for(state="attached", timeout=15000)
+        assert not setup.is_closed() and setup.url == original
+    finally:
+        tab.close()
+        setup.bring_to_front()
+
+
+def verify_onboarding(work, port, extension_source, *, headless=False, check_manager=False):
     """새 프로필에서 설치 마법사 연결·권한 적용부터 서로 다른 사이트의 본문 수집까지 확인한다."""
     from client.onboarding import unpacked_extension_id
 
@@ -283,7 +305,10 @@ def verify_onboarding(work, port, extension_source, *, headless=False):
     base = f"http://127.0.0.1:{port}"
     desktop = {"X-ContextTrace-Client": "desktop"}
     with sync_playwright() as playwright, httpx.Client(base_url=base, trust_env=False) as client:
-        context = launch_profile(playwright, work / "onboarding-profile", extension, headless)
+        # 소스 회귀 검사만 공백이 있는 프로필을 지정해 설치본의 전경 창 추적은 그대로 유지한다.
+        profile = work / "onboarding-profile"
+        extra = ["--profile-directory=Profile 1"] if check_manager else []
+        context = launch_profile(playwright, profile, extension, headless, *extra)
         try:
             worker = (context.service_workers or [context.wait_for_event("serviceworker")])[0]
             page = initial_tab(context, worker)
@@ -309,6 +334,10 @@ def verify_onboarding(work, port, extension_source, *, headless=False):
                 state = client.get("/browser/setup/status", headers=desktop).json()["data"]["state"]
                 raise AssertionError(f"Browser onboarding failed. Desktop status was {state}") from None
             assert client.get("/browser/setup/status", headers=desktop).json()["data"]["state"] == "complete"
+            if check_manager:
+                assert (profile / "Profile 1").is_dir()
+                verify_extension_manager(page, base, extension_id)
+                print("Chromium verified the extension manager and preserved the setup tab in Profile 1.")
             assert client.get("/privacy").json()["data"]["settings"]["paused"] is True
             client.put("/privacy/paused", headers=desktop, json={"paused": False}).raise_for_status()
             fixtures = {"https://setup-first.example.test/notes": "첫 설정 시험의 본문입니다.",
@@ -378,7 +407,8 @@ def main() -> None:
         try:
             verify_extension(work, listener.getsockname()[1], key_file, ROOT / "src/browser/extension",
                              switch_detector, headless=True)
-            verify_onboarding(work, listener.getsockname()[1], ROOT / "src/browser/extension", headless=True)
+            verify_onboarding(work, listener.getsockname()[1], ROOT / "src/browser/extension",
+                              headless=True, check_manager=True)
             print("Chromium verified final URL, live DOM, application switch, return visit, and reopen target.")
         finally:
             server.should_exit = True

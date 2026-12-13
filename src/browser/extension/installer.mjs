@@ -39,9 +39,16 @@ export async function openInstallerTab(api, sender) {
   if (sender.id !== api.runtime.id || sender.frameId !== 0 || sender.tab?.incognito ||
       !Number.isInteger(sender.tab?.id) || sender.tab.url !== sender.url) return;
   const setup = setupLanding(sender.url, api.runtime.id);
-  if (!setup) return;
+  // 관리 요청은 이 확장 ID에 해당하는 로컬 안내 탭만 허용한다. 임의 주소는 받지 않는다.
+  const manager = /^http:\/\/127\.0\.0\.1(?::([1-9]\d{0,4}))?\/browser\/setup\?extension=([a-p]{32})&manager=(chrome|edge)$/.exec(sender.url);
+  if (!setup && (!manager || manager[2] !== api.runtime.id || Number(manager[1] || 80) > 65535)) return;
   const tab = await api.tabs.get(sender.tab.id);
   if (tab.incognito || tab.url !== sender.url || (tab.pendingUrl && tab.pendingUrl !== tab.url)) return;
+  if (manager) {
+    // 전환에 실패하면 안내 페이지가 그대로 남아 주소를 복사할 수 있다.
+    await api.tabs.update(tab.id, {url: manager[3] === "edge" ? "edge://extensions/" : "chrome://extensions/"});
+    return false; // 연결 탭 전환으로 처리하지 않는다.
+  }
   await api.tabs.update(tab.id, {url: api.runtime.getURL("onboarding.html") + "#" + setup.port + "/" + setup.code});
   return true;
 }

@@ -89,8 +89,9 @@ def test_installer_sets_privacy_model_and_confirms_browser(app, live_backend, tm
     port, _, _ = live_backend
     settings = QSettings(str(tmp_path / "setup.ini"), QSettings.Format.IniFormat)
     opened, models = [], []
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr("client.onboarding.open_setup_browser",
-                        lambda browser, link: opened.append((browser, urlsplit(link))) or True)
+                        lambda browser, link, profile: opened.append((browser, urlsplit(link))) or True)
     dialog = SetupDialog(port, settings)
     dialog.model_choice.connect(models.append)
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as api:
@@ -122,6 +123,57 @@ def test_installer_sets_privacy_model_and_confirms_browser(app, live_backend, tm
             assert settings.value("complete", False, type=bool) is allowed
         assert opened[0][1].fragment != opened[1][1].fragment
         assert set(settings.allKeys()) == {"browser", "ollama", "complete"}
+    dialog.close()
+
+
+def test_manager_and_setup_keep_selected_profile_and_pending_grant(app, live_backend, tmp_path, monkeypatch):
+    """다른 창에서 마지막 사용 프로필을 바꿔도 마법사에서 선택한 프로필과 연결 탭을 유지한다."""
+    import json
+
+    port, _, _ = live_backend
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    root = tmp_path / "Google/Chrome/User Data"
+    cache = {"Default": {"name": "개인"}, "Profile 2": {"name": "작업"}, "Profile 5": {"name": "개인"}}
+    for folder in cache:
+        (root / folder).mkdir(parents=True)
+        (root / folder / "Preferences").write_text("{}")
+
+    def last_used(folder):
+        profile = {"info_cache": cache, "last_used": folder}
+        (root / "Local State").write_text(json.dumps({"profile": profile}), encoding="utf-8")
+
+    last_used("Profile 2")
+    opened = []
+    monkeypatch.setattr("client.onboarding.open_setup_browser",
+                        lambda browser, link, profile: opened.append((browser, urlsplit(link), profile)) or True)
+    settings = QSettings(str(tmp_path / "setup.ini"), QSettings.Format.IniFormat)
+    dialog = SetupDialog(port, settings)
+    dialog.show()
+    wait_for(app, lambda: dialog.mode == "ready")
+    assert dialog.profile.count() == 0
+    dialog.web.setCurrentIndex(1)
+    assert dialog.profile.currentData() == "Profile 2"
+    assert dialog.profile.count() == 3 and dialog.profile.isVisible()
+    dialog.browser.setCurrentText("Edge")
+    assert dialog.profile.currentData() is None and not dialog.profile.isVisible()
+    dialog.browser.setCurrentText("Chrome")
+    dialog.profile.setCurrentIndex(dialog.profile.findData("Profile 5"))
+    dialog.web.setCurrentIndex(2)
+    dialog.apply_button.click()
+    wait_for(app, lambda: dialog.mode == "browser")
+    assert not dialog.profile.isEnabled() and dialog.manage_button.isEnabled()
+    last_used("Default")
+    dialog.manage_button.click()
+    assert [row[2] for row in opened] == ["Profile 5", "Profile 5"]
+    (_, setup, _), (browser, manager, _) = opened
+    assert browser == "Chrome" and setup.fragment and not manager.fragment
+    assert manager.netloc == setup.netloc and manager.path == setup.path == "/browser/setup"
+    assert parse_qs(manager.query) == {**parse_qs(setup.query), "manager": ["chrome"]}
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as api:
+        assert "chrome://extensions/" in api.get(manager.geturl()).raise_for_status().text
+        status = api.get("/browser/setup/status", headers={"X-ContextTrace-Client": "desktop"})
+        assert status.json()["data"]["state"] == "waiting"
+    assert dialog.mode == "browser" and dialog.poll.isActive()
     dialog.close()
 
 

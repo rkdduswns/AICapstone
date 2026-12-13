@@ -46,10 +46,42 @@ def unpacked_extension_id(directory: Path) -> str:
     return digits.translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
 
 
-def open_setup_browser(browser: str, address: str) -> bool:
-    """선택한 브라우저를 개별 인자로 실행해 설정 페이지와 확장 관리가 같은 브라우저에서 열린다."""
+def browser_profiles(browser: str) -> dict[str, str]:
+    """설정 중에만 로컬 프로필 표시 이름과 폴더를 조회하고 마지막 사용 항목부터 나열한다."""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return {}
+    vendor = {"Chrome": "Google/Chrome", "Edge": "Microsoft/Edge"}[browser]
+    root = Path(local) / vendor / "User Data"
+    try:
+        profile = json.loads((root / "Local State").read_bytes())["profile"]
+        entries = profile["info_cache"]
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return {}
+    if not isinstance(entries, dict):
+        return {}
+    result = {}
+    for folder in sorted(entries, key=lambda key: key != profile.get("last_used")):
+        # 표시 이름·메일 주소는 실행 인자로 넘기지 않는다. 삭제된 프로필도 새로 만들지 않는다.
+        if not re.fullmatch(r"Default|Profile [0-9]+", folder) or not (root / folder / "Preferences").is_file():
+            continue
+        entry = entries[folder]
+        if not isinstance(entry, dict) or entry.get("is_omitted_from_profile_list"):
+            continue
+        name = entry.get("name")
+        result[folder] = name.strip() if isinstance(name, str) and name.strip() else folder
+    return result
+
+
+def open_setup_browser(browser: str, address: str, profile: str | None = None) -> bool:
+    """지정한 프로필이 사라진 경우 다른 계정으로 연결 코드를 보내지 않는다."""
     import winreg
 
+    arguments = [address]
+    if profile is not None:
+        if profile not in browser_profiles(browser):
+            return False
+        arguments.insert(0, f"--profile-directory={profile}")
     exe, subpath = {
         "Chrome": ("chrome.exe", "Google/Chrome/Application"),
         "Edge": ("msedge.exe", "Microsoft/Edge/Application"),
@@ -66,7 +98,7 @@ def open_setup_browser(browser: str, address: str) -> bool:
             candidates.append(Path(directory) / subpath / exe)
     for path in candidates:
         if path.is_absolute() and path.name.casefold() == exe and path.is_file():
-            if QProcess.startDetached(str(path), [address])[0]:
+            if QProcess.startDetached(str(path), arguments)[0]:
                 return True
     return False
 
@@ -97,8 +129,18 @@ class SetupDialog(QDialog):
         self.browser = QComboBox()
         self.browser.addItems(["Chrome", "Edge"])
         self.browser.setCurrentText(settings.value("browser", "Chrome"))
-        for control in (self.activity, self.clipboard, self.model, QLabel("브라우저 수집 범위"), self.web, self.browser):
+        for control in (self.activity, self.clipboard, self.model, QLabel("브라우저 수집 범위"), self.web):
             form.addWidget(control)
+        browser_row = QHBoxLayout()
+        browser_row.addWidget(self.browser)
+        self.profile = QComboBox()
+        self.profile.setAccessibleName("브라우저 프로필")
+        self.profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.profile.setMinimumContentsLength(12)
+        self.profile.hide()
+        browser_row.addWidget(self.profile, 1)
+        form.addLayout(browser_row)
+        self.browser.currentTextChanged.connect(self._load_profiles)
         self.browser.setEnabled(False)
         self.web.currentIndexChanged.connect(lambda i: self.browser.setEnabled(i != 0))
         self.web.currentIndexChanged.connect(self._web_choice_changed)
@@ -107,16 +149,17 @@ class SetupDialog(QDialog):
         layout.addWidget(self.choices)
         self.extension_help = QGroupBox("확장을 처음 등록하거나 설치 폴더가 바뀐 경우")
         help_layout = QVBoxLayout(self.extension_help)
-        help_label = QLabel("‘선택한 설정 적용’을 눌러 연결 탭을 먼저 여세요. 그런 다음 확장 관리에서 개발자 모드를 켜고 "
-                            "‘압축해제된 확장 프로그램 로드’에 복사한 폴더 경로를 지정하세요. "
+        help_label = QLabel("브라우저와 프로필을 확인하고 ‘선택한 설정 적용’을 누르세요. 연결 탭을 열어 둔 채 "
+                            "‘확장 관리’를 누르면 같은 프로필에서 관리 화면 또는 설치 안내가 열립니다. "
                             "ZIP 버전의 확장이 따로 등록돼 있으면 이전 확장을 꺼 주세요.")
         help_label.setWordWrap(True)
         help_layout.addWidget(help_label)
         row = QHBoxLayout()
-        manage, copy = QPushButton("확장 관리"), QPushButton("확장 폴더 경로 복사")
-        manage.clicked.connect(self._open_manager)
+        self.manage_button = QPushButton("확장 관리")
+        copy = QPushButton("확장 폴더 경로 복사")
+        self.manage_button.clicked.connect(self._open_manager)
         copy.clicked.connect(lambda: QApplication.clipboard().setText(str(extension_folder())))
-        row.addWidget(manage)
+        row.addWidget(self.manage_button)
         row.addWidget(copy)
         help_layout.addLayout(row)
         layout.addWidget(self.extension_help)
@@ -148,6 +191,7 @@ class SetupDialog(QDialog):
         """매번 현재 DB의 설정을 확인한 뒤에만 선택할 수 있게 한다."""
         super().showEvent(event)
         if self.mode == "closed":
+            self._load_profiles()
             self.saved = None
             self.mode = "load"
             self._busy(True)
@@ -161,8 +205,19 @@ class SetupDialog(QDialog):
 
     def _web_choice_changed(self, choice):
         """웹 연결을 명시적으로 켜면 그 페이지가 속할 작업도 기록한다."""
+        if not choice or not self.profile.count():
+            self._load_profiles()
         if choice in (1, 2):
             self.activity.setChecked(True)
+
+    def _load_profiles(self):
+        """브라우저 변경 시 목록을 갱신하고 연결 중에는 두 탭에서 같은 선택을 사용한다."""
+        self.profile.clear()
+        if self.web.currentIndex():
+            for folder, name in browser_profiles(self.browser.currentText()).items():
+                label = name if name == folder else f"{name} ({folder})"
+                self.profile.addItem(label, folder)
+        self.profile.setVisible(self.profile.count() > 1)
 
     def _activity_choice_changed(self, enabled):
         """작업 기록을 끈 경우 그 작업에 새로 붙일 브라우저·복사 항목 선택도 거둔다."""
@@ -172,10 +227,13 @@ class SetupDialog(QDialog):
                 self.web.setCurrentIndex(0)
 
     def _open_manager(self):
-        """설정 중인 브라우저의 확장 관리 화면을 연다."""
+        """내부 주소를 외부 실행 인자로 쓰지 않고 같은 프로필의 별도 탭에서 관리를 요청한다."""
         browser = self.browser.currentText()
-        if not open_setup_browser(browser, ("chrome" if browser == "Chrome" else "edge") + "://extensions"):
-            self.status.setText(f"{browser} 설치 경로를 확인해 주세요.")
+        extension_id = unpacked_extension_id(extension_folder())
+        address = f"http://127.0.0.1:{self.port}/browser/setup?extension={extension_id}&manager={browser.lower()}"
+        if not open_setup_browser(browser, address, self.profile.currentData()):
+            self.status.setText(f"{browser} 설치 경로와 프로필을 확인해 주세요. 연결 탭이 있는 창의 새 탭에서 "
+                                f"{browser.lower()}://extensions/ 주소를 직접 열 수도 있습니다.")
 
     def _busy(self, busy):
         self.choices.setEnabled(not busy)
@@ -252,8 +310,9 @@ class SetupDialog(QDialog):
                     raise ValueError
                 extension_id = unpacked_extension_id(extension_folder())
                 address = f"http://127.0.0.1:{self.port}/browser/setup?extension={extension_id}#{code}"
-                if not open_setup_browser(self.browser.currentText(), address):
-                    self._problem("선택한 브라우저를 실행할 수 없습니다. 설치 경로를 확인한 뒤 다시 적용해 주세요.")
+                if not open_setup_browser(self.browser.currentText(), address, self.profile.currentData()):
+                    self._problem("선택한 브라우저를 열 수 없습니다. 설치 경로와 프로필을 확인한 뒤 다시 적용해 주세요.")
+                    self._load_profiles()
                     return
                 self.status.setText("브라우저에 열린 강써치 연결 화면에서 선택한 권한을 승인해 주세요.")
                 self.mode = "browser"

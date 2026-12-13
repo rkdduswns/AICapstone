@@ -42,6 +42,41 @@ def status(client):
     return response.json()["data"]["state"]
 
 
+@pytest.mark.parametrize("browser", ["chrome", "edge"])
+def test_manager_guide_is_independent_of_pairing(client, browser):
+    """설치 전에도 선택한 브라우저의 주소만 보여 주고 다른 탭의 연결 시도는 유지한다."""
+    url = f"{BASE}?extension={OPTIONS['extension_id']}&manager={browser}"
+    first = client.get(url)
+    assert first.status_code == 200 and status(client) == "idle"
+    code = start(client)
+    guide = client.get(url)
+    assert guide.status_code == 200 and "refresh" not in guide.text
+    assert TOKEN not in guide.text and code not in guide.text and OPTIONS["extension_id"] not in guide.text
+    assert f'value="{browser}://extensions/"' in guide.text
+    assert "Ctrl+L" in guide.text and "Ctrl+V" in guide.text and "Enter" in guide.text
+    assert 'id="copy"' in guide.text and "Ctrl+C" in guide.text and "확장 폴더 경로 복사" in guide.text
+    assert guide.headers["Cache-Control"] == "no-store" and guide.headers["Referrer-Policy"] == "no-referrer"
+    policy = guide.headers["Content-Security-Policy"]
+    assert "default-src 'none'" in policy and "frame-ancestors 'none'" in policy and "unsafe-inline" not in policy
+    nonce = re.search(r'<script nonce="([a-zA-Z0-9_-]+)">', guide.text)[1]
+    assert f"script-src 'nonce-{nonce}'" in policy and nonce not in first.text
+    assert status(client) == "waiting" and "refresh" in client.get(BASE).text
+    assert client.post(BASE + "/claim", headers=EXTENSION, json={"code": code}).status_code == 200
+    assert client.get(url).status_code == 200 and status(client) == "claimed"
+
+
+@pytest.mark.parametrize("query", [
+    "manager=chrome", "extension=bad&manager=edge", "extension={id}&manager=safari",
+    "extension={id}&manager=chrome&manager=edge", "extension={id}&manager=chrome&extra=yes",
+    "extension={id}&manager=chrome%22%3E%3Cscript%3E", "manager=chrome&extension={id}",
+])
+def test_manager_guide_only_recognizes_the_desktop_query(client, query):
+    """비정상 쿼리는 스크립트가 없는 기존 연결 안내로 처리한다."""
+    response = client.get(BASE + "?" + query.format(id=OPTIONS["extension_id"]))
+    assert "<script" not in response.text and "://extensions/" not in response.text
+    assert status(client) == "idle"
+
+
 @pytest.mark.parametrize("granted,expected", [(True, "complete"), (False, "denied")])
 def test_setup_binds_grant_to_one_extension_and_preserves_legacy_connection(client, granted, expected):
     """본문 선택 시 URL도 요청하고, 같은 확장의 동일한 완료 재전송만 허용한다."""

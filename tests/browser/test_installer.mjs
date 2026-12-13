@@ -42,6 +42,36 @@ test("설치 코드는 일치하는 loopback 설치 페이지의 최상위 탭�
   assert.deepEqual(updates, [[7, {url: destination + "#18765/" + code}]]);
 });
 
+test("확장 관리는 연결 코드를 사용하지 않고 같은 프로필의 안내 탭만 전환한다", async () => {
+  const bridge = await readFile(new URL("../../src/browser/extension/installer-bridge.js", import.meta.url), "utf8");
+  const base = landing.split("#")[0] + "&manager=";
+  const updates = [], messages = [];
+  const tab = {id: 9, active: true};
+  const api = {runtime: {id: extensionId, sendMessage: async m => messages.push(m.type)},
+    tabs: {get: async () => tab, update: async (...args) => updates.push(args)}};
+  for (const address of [base + "chrome", base + "edge", base + "other", base + "chrome#" + code,
+    base + "chrome&redirect=other", base.replace(extensionId, "b".repeat(32)) + "chrome",
+    base.replace("127.0.0.1", "example.test") + "chrome", base.replace("127.0.0.1", "user@127.0.0.1") + "chrome"]) {
+    tab.url = address;
+    assert.equal(setupLanding(address, extensionId), undefined);
+    const sender = {id: extensionId, frameId: 0, tab: {...tab}, url: address};
+    for (const top of [true, false]) {
+      const window = {};
+      window.top = top ? window : {};
+      runInNewContext(bridge, {window, location: new URL(address), chrome: api});
+    }
+    for (const overrides of [{frameId: 1}, {id: "other"}, {tab: {...tab, incognito: true}}]) {
+      await openInstallerTab(api, {...sender, ...overrides});
+    }
+    tab.pendingUrl = "https://other.test/";
+    await openInstallerTab(api, sender);
+    delete tab.pendingUrl;
+    await openInstallerTab(api, sender);
+  }
+  assert.deepEqual(messages, ["open-installer-setup", "open-installer-setup"]);
+  assert.deepEqual(updates, [[9, {url: "chrome://extensions/"}], [9, {url: "edge://extensions/"}]]);
+});
+
 test("설치 적용 버튼과 브라우저 권한 승인 뒤에만 키·수집 범위를 저장하고 결과 재전송을 지원한다", async t => {
   let choice, accepted, grants, fields, writes, requests, removed, completed, reportOffline;
   let revoked = false, replacedAfterCheck = false, hostGranted = true, tabsGranted = true;

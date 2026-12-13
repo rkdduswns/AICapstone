@@ -39,6 +39,7 @@ URL을 자동 실행하지 않고, 제목의 HTML 모양 문자열도 원문 그
 |---|---|
 | `POST /browser/setup/start` | 데스크톱이 설치 폴더의 `extension_id`와 선택한 `collect_urls`·`collect_body`를 보낸다. 10분간 유효한 1회용 코드를 발급하고 직전 요청을 무효화한다. |
 | `GET /browser/setup` | 선택한 브라우저에 여는 로컬 안내 페이지. 코드는 주소의 fragment로 전달되며 안내 HTML에는 키가 없다. |
+| `GET /browser/setup?extension={id}&manager=chrome` | 같은 프로필에 별도로 여는 확장 관리 안내다. Edge는 `manager=edge`를 사용한다. 코드 발급·교환이나 권한 변경 없이 해당 ID의 확장 0.4.4 이상이 이 탭을 관리 화면으로 전환한다. 전환되지 않으면 주소를 복사할 수 있다. |
 | `POST /browser/setup/claim` | 등록한 확장의 Origin과 코드가 일치하면 해당 확장에만 로컬 연결 키, 수집 범위, 완료 확인용 영수증을 전달한다. |
 | `POST /browser/setup/check` | 확장이 브라우저 설정을 저장하기 직전에 자신의 영수증으로 연결 요청이 아직 유효한지 검사한다. 진행 중이면 `claimed`를 반환하며 만료 시간은 연장하지 않는다. |
 | `POST /browser/setup/complete` | 같은 확장이 브라우저에서 권한을 받은 결과와 영수증을 보낸다. |

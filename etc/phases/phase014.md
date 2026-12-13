@@ -89,3 +89,9 @@
 PR #33의 `feat/desktop-background-ux`에서 확장 0.4.3과 클라이언트를 수정했다. `test_automatic_dwell.mjs`로 포커스 중복, 최종 주소 확인 지연, 창 이탈과 사이트 제외를 검증했다. 모의 탭과 실제 로컬 서버를 연결해 중복 알림이 있는 3초·5초 재방문에서 URL과 본문을 확인했다. 로딩 후 최종 주소를 확인한 시간이 2초 미만이면 전송하지 않는다.
 
 클립보드 수집은 Windows에서 수동 확인했다. 최근 기록과 작업 상세의 복사 탭에서 새로고침 버튼을 제거하고, `test_clipboard.py`로 선택 유지와 조회 실패 후 재진입을 확인했다. `test_citation_highlights.py`와 `test_compact_search.py`로 단독 인용 문장과 공동 인용 번호의 강조 범위를 구분해 검증했다. 두 자료로 만든 로컬 AI 답변에서도 근거 선택에 따라 해당 번호만 강조되는 것을 확인했다.
+
+## 2026-12-13 프로필별 확장 관리
+
+PR #33의 `feat/desktop-background-ux`에서 통합 설정의 연결 탭과 확장 관리 탭에 같은 프로필을 지정한다. 확장 0.4.4가 활성 상태면 별도 안내 탭만 관리 화면으로 전환한다. 처음 설치하거나 확장이 꺼진 경우에는 해당 탭에서 관리 주소를 복사해 이동한다. [Windows 사용 방법](../../docs/dev/windows-exe.md)
+
+`test_setup_profiles.py`와 `test_live_backend.py`에서 선택 유지, 프로필 삭제, 공백이 포함된 실행 인자와 연결 대기를 확인했다. `test_browser_setup.py`와 `test_installer.mjs`에서 수동 안내와 확장 ID, 탭 전환 조건을 검증했다. `smoke_browser_extension.py`에 실제 관리 화면 진입과 원래 연결 탭 유지를 확인하는 검사를 추가했다.
