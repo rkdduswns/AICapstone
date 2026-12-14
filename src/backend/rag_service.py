@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import PureWindowsPath
 from typing import Protocol
 
-from backend.activity_store import ActivityStore
+from backend.activity_store import ActivityStore, answer_passage_key
 from backend.embedding import EmbeddingService
 from backend.privacy import PrivacyPolicy
 from shared.rag import (
@@ -58,11 +58,6 @@ class RAGService:
         self.privacy_policy = privacy_policy
 
     @staticmethod
-    def _normalize_text(text: str) -> str:
-        """Normalize whitespace for exact duplicate detection."""
-        return re.sub(r"\s+", " ", text).strip().casefold()
-
-    @staticmethod
     def _source_details(
         hit: dict,
     ) -> tuple[str, str, str | None, str | None]:
@@ -109,13 +104,21 @@ class RAGService:
             return isinstance(path, str) and bool(path.strip()) and not policy.contains_sensitive_data(path)
         return False
 
+    @staticmethod
+    def _answer_terms(query: str) -> frozenset[str]:
+        """같은 말의 반복은 한 번만 세고, 한글은 조사 차이를 줄이기 위해 앞 세 음절을 비교한다."""
+        return frozenset(
+            word[:3] if re.fullmatch("[가-힣]+", word) else word
+            for word in re.findall(r"[^\W_]{3,}", query.casefold())
+        )
+
     def _select_evidence(
         self,
         hits: list[dict],
         passages: dict[str, DocumentChunk],
         limit: int,
     ) -> list[RAGEvidence]:
-        """Load full passages, remove duplicates, and recheck privacy."""
+        """원문과 보호 정책을 확인한 후보끼리만 비교한 뒤 모델에 보낼 수를 제한한다."""
         selected: list[RAGEvidence] = []
         seen_chunks: set[str] = set()
         seen_content: set[tuple[str, str]] = set()
@@ -202,17 +205,8 @@ class RAGService:
             if not isinstance(safe_title, str) or not safe_title.strip():
                 continue
 
-            source_identity = (
-                url
-                or file_path
-                or str(record.id)
-            )
-
-            normalized = self._normalize_text(full_text)
-            duplicate_key = (
-                source_identity.casefold(),
-                normalized,
-            )
+            # 후보 조회 뒤 원문을 다시 읽으므로 모델에 보내기 직전에도 같은 기준으로 확인한다.
+            duplicate_key = answer_passage_key(record, full_text)
 
             if duplicate_key in seen_content:
                 continue
@@ -304,6 +298,7 @@ class RAGService:
             sort="relevance",
             limit=20,
             privacy_policy=self.privacy_policy,
+            answer_terms=self._answer_terms(query),
         )
 
         passages = self.store.get_answer_passages([hit["chunk_id"] for hit in hits])
@@ -371,7 +366,7 @@ class RAGService:
         if not cited_ids:
             return RAGResults(
                 request=request,
-                answer="Ollama가 검색된 본문에서 답을 확인하지 못했습니다. 관련 본문을 직접 확인해 보세요.",
+                answer="Ollama가 검색된 본문에서 답을 확인하지 못했습니다. 검색 후보는 질문과 무관할 수 있습니다.",
                 evidence=related,
                 insufficient_evidence=True,
             )

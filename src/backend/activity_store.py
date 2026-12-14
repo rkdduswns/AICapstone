@@ -59,6 +59,18 @@ def _standalone_window_title(metadata_json: str | None, page_title: str) -> str:
     return page_title
 
 
+def answer_passage_key(record: ContextRecord, text: str) -> tuple[str, str]:
+    """AI 후보는 같은 출처에서 공백만 달라진 전체 조각을 한 번만 사용한다."""
+    # URL 경로와 본문의 대소문자는 의미가 다를 수 있어 Windows 파일 경로만 통일한다.
+    if record.browser is not None:
+        source = record.browser.url
+    elif record.document is not None:
+        source = record.document.file_path.casefold()
+    else:
+        source = str(record.id)
+    return source, " ".join(text.split())
+
+
 class ActivityStore(ActivityDeletionMixin):
     """Persist activity, clipboard, browser, and document records."""
 
@@ -2671,14 +2683,9 @@ class ActivityStore(ActivityDeletionMixin):
         sort: str = "relevance",
         limit: int = 20,
         privacy_policy=None,
+        answer_terms: frozenset[str] | None = None,
     ) -> tuple[list[dict], bool]:
-        """Rank indexed passages by cosine similarity and restore source metadata.
-
-        Cosine similarity is computed from stored vectors. Filtering is applied
-        before ranking; tie-breaking is
-        deterministic. Only metadata snapshots and bounded text previews leave
-        this method, never full source documents.
-        """
+        """필터를 통과한 조각을 정렬하고 AI 요청만 중복을 제외한 뒤 개수 제한을 적용한다."""
         if not isinstance(query_vector, list) or len(query_vector) != 384:
             raise ValueError("query_vector must contain 384 values")
         query_values = []
@@ -2701,7 +2708,7 @@ class ActivityStore(ActivityDeletionMixin):
             raise ValueError("active_from must be earlier than active_before")
 
         connection = self._connect()
-        ranked: list[tuple[dict, float, datetime]] = []
+        ranked: list[tuple[dict, float, datetime, str]] = []
         try:
             rows = connection.execute(
                 """
@@ -2859,7 +2866,11 @@ class ActivityStore(ActivityDeletionMixin):
                             metadata.get("original_file_path"),
                         ),
                     }
-                    ranked.append((hit, score, instant))
+                    # AI 질문에서만 근소한 유사도 차이를 본문 일치로 보완한다. 반환 점수는 그대로 둔다.
+                    if answer_terms:
+                        text = row["chunk_text"].casefold()
+                        score += min(3, sum(term in text for term in answer_terms)) * 0.01
+                    ranked.append((hit, score, instant, row["chunk_text"]))
                 except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                     # A malformed legacy snapshot must not break other search hits.
                     continue
@@ -2872,8 +2883,22 @@ class ActivityStore(ActivityDeletionMixin):
         else:
             ranked.sort(key=lambda item: item[0]["chunk_id"])
             ranked.sort(key=lambda item: item[1], reverse=True)
-        has_more = len(ranked) > limit
-        return [item[0] for item in ranked[:limit]], has_more
+        if answer_terms is None:
+            # 일반 본문 검색에는 같은 페이지의 방문별 작업과 연결 정보를 모두 유지한다.
+            return [item[0] for item in ranked[:limit]], len(ranked) > limit
+
+        # 600자 미리보기 뒤에만 차이가 있어도 별도 근거다. 원문은 밖으로 반환하지 않는다.
+        seen: set[tuple[str, str]] = set()
+        hits: list[dict] = []
+        for hit, _, _, text in ranked:
+            key = answer_passage_key(hit["record"], text)
+            if key in seen:
+                continue
+            if len(hits) == limit:
+                return hits, True
+            seen.add(key)
+            hits.append(hit)
+        return hits, False
 
     def get_search_chunk_text(self, chunk_id: str) -> str | None:
         """기존 본문 조회는 같은 근거에서 텍스트만 반환한다."""
