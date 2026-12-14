@@ -11,6 +11,42 @@ import httpx
 import pytest
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="The desktop owns workers via Windows events.")
+def test_installer_worker_pauses_new_store_before_serving_and_keeps_pause_on_restart(tmp_path):
+    from desktop.launcher import worker_command
+    from desktop.windows_control import WindowsStopSignal
+
+    path = tmp_path / "activity.db"
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    for first_install in (True, False):
+        signal_handle = WindowsStopSignal()
+        process = None
+        try:
+            command = worker_command(port, signal_handle.name, path, pause_new_database=first_install)
+            process = subprocess.Popen(command, env={**os.environ, "USERPROFILE": str(tmp_path)},
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+            deadline = time.monotonic() + 15
+            while not signal_handle.is_ready() and time.monotonic() < deadline:
+                assert process.poll() is None
+                time.sleep(0.1)
+            assert signal_handle.is_ready()
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+                assert client.get("/privacy").json()["data"]["settings"]["paused"]
+                assert client.get("/activity/current").json()["data"]["collection_status"] == "paused"
+        finally:
+            signal_handle.request_stop()
+            if process is not None:
+                try:
+                    process.wait(timeout=10)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            signal_handle.close()
+
+
 def run_backend(*args):
     """자식의 한글 오류 로그도 같은 UTF-8로 쓰고 읽어 PC 기본 코드 페이지와 분리한다."""
     return subprocess.run(

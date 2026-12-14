@@ -6,10 +6,19 @@ import os
 import secrets
 from pathlib import Path
 
+from shared.browser import browser_token_path
 
-def browser_token_path() -> Path:
-    """Return the per-user browser credential path."""
-    return Path.home() / ".contexttrace" / "browser-token"
+
+def startup_browser_token(db_path: Path | None = None) -> str:
+    """실행 시 기존 환경 설정(빈 값 포함)을 우선하고, 기본 설치에는 지속되는 연결 키를 제공한다."""
+    for key in ("GANGSEARCH_BROWSER_TOKEN", "CONTEXTTRACE_BROWSER_TOKEN"):
+        if key in os.environ:
+            return os.environ[key]
+    try:
+        return load_or_create_browser_token(browser_token_path(db_path))
+    except (OSError, RuntimeError, UnicodeError):
+        # 키를 읽을 수 없어도 로컬 작업 기록은 계속하며 브라우저 쓰기는 거부한다.
+        return ""
 
 
 def load_or_create_browser_token(path: str | Path | None = None) -> str:

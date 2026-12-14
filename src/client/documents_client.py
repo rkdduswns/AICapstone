@@ -1,6 +1,7 @@
 """명시적으로 선택한 문서를 Backend에 전송하고 저장된 문서 목록을 조회한다."""
 
 import json
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QFile, QIODevice, QObject, QUrl, Signal
@@ -53,6 +54,7 @@ class DocumentsClient(JsonRequest):
         super().__init__(port, parent)
         self.operation = "list"
         self.expected_record_id: str | None = None
+        self.expected_original_path: str | None = None
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
@@ -63,7 +65,8 @@ class DocumentsClient(JsonRequest):
             self.timer.setInterval(3000)
             self.get(f"{DOCUMENTS_PATH}?limit={DOCUMENT_LIST_LIMIT}")
 
-    def upload(self, path: str, record_id: str | None = None, source_path: str | None = None) -> None:
+    def upload(self, path: str, record_id: str | None = None, source_path: str | None = None,
+               *, replace_original: bool = False, previous: str | None = None) -> None:
         """사용자가 고른 파일 하나만 읽으며 문서 추출과 저장은 Backend에 맡긴다."""
         if self.reply is not None:
             return
@@ -72,9 +75,10 @@ class DocumentsClient(JsonRequest):
                 or any(c in '\r\n"' for c in name)):
             self.documents_failed.emit("PDF 또는 DOCX 파일을 선택해 주세요.")
             return
-        if record_id is not None:
+        auto_link = record_id is None and (sys.platform == "win32" or source_path is not None)
+        if record_id is not None or auto_link:
             try:
-                if not record_id.isascii() or not record_id.isdecimal() or int(record_id) < 1:
+                if record_id is not None and (not record_id.isascii() or not record_id.isdecimal() or int(record_id) < 1):
                     raise ValueError("Invalid record ID")
                 source_path = source_path or str(Path(path).absolute())
                 read_document({"file_path": source_path, "file_type": Path(name).suffix.lower()[1:]})
@@ -95,8 +99,14 @@ class DocumentsClient(JsonRequest):
         part.setRawHeader(b"Content-Disposition", f'form-data; name="file"; filename="{name}"'.encode())
         part.setBodyDevice(source)
         multipart.append(part)
-        if record_id is not None:
-            for key, value in (("context_id", record_id), ("original_file_path", source_path)):
+        if record_id is not None or auto_link:
+            target = ("auto_link", "true") if auto_link else ("context_id", record_id)
+            fields = [target, ("original_file_path", source_path)]
+            if replace_original:
+                fields.append(("replace_original", "true"))
+                if previous:
+                    fields.append(("previous", previous))
+            for key, value in fields:
                 field = QHttpPart()
                 field.setRawHeader(b"Content-Disposition", f'form-data; name="{key}"'.encode())
                 field.setBody(value.encode())
@@ -108,6 +118,8 @@ class DocumentsClient(JsonRequest):
                              QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
         self.operation = "upload"
         self.expected_record_id = record_id
+        self.expected_original_path = source_path if replace_original else None
+        self.auto_path = source_path if auto_link else None
         self.timed_out = False
         self.reply = self.manager.post(request, multipart)
         multipart.setParent(self.reply)
@@ -124,7 +136,14 @@ class DocumentsClient(JsonRequest):
             data = body.get("data")
             if self.operation == "upload":
                 result = read_imported_document(data)
-                if ("context_id" in data or "activity_record_id" in data) and result.record_id != self.expected_record_id:
+                # 구형 서버의 문서 저장 성공만으로 선택한 작업의 원본까지 교체됐다고 표시하지 않는다.
+                if self.expected_original_path is not None and (
+                    result.record_id != self.expected_record_id or result.file_path != self.expected_original_path
+                ):
+                    raise ValueError("Original file replacement was not confirmed")
+                if ("context_id" in data or "activity_record_id" in data) and result.record_id != self.expected_record_id and not (
+                    getattr(self, "auto_path", None) and result.file_path == self.auto_path
+                ):
                     raise ValueError("Linked record does not match upload request")
             else:
                 rows = data.get("documents") if isinstance(data, dict) else None
@@ -150,6 +169,7 @@ class DocumentsClient(JsonRequest):
                     if self.operation == "upload" else "문서 목록 조회가 거부됐습니다."
                 ),
                 404: "기능 준비 중 — Backend가 문서 가져오기를 지원하지 않습니다.",
+                409: "작업의 원본이 이미 바뀌었습니다. 새로고침 후 다시 선택해 주세요.",
                 413: "20 MiB 이하의 문서를 선택해 주세요.",
                 415: "PDF 또는 DOCX 파일만 지원합니다.",
                 422: "문서에서 텍스트를 추출할 수 없습니다. 파일 내용과 암호 설정을 확인해 주세요.",

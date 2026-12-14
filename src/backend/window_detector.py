@@ -1,7 +1,10 @@
 """Windows의 현재 활성 창 정보를 수집하는 모듈."""
 
 import ctypes
+import re
 from ctypes import wintypes
+
+from shared.records import reserved_windows_path
 
 # 프로세스 정보 조회에 필요한 Windows API 접근 권한
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -173,3 +176,117 @@ def normalize_app_name(process_name: str) -> str:
         return normalized_name
 
     return process_name
+
+def is_gangsearch_window(handle: int) -> bool:
+    """원본 Qt 창과 그 소유 대화상자를 식별하며 다른 Python 앱은 제외하지 않는다."""
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    user32.GetPropW.restype = wintypes.HANDLE
+    owner = user32.GetAncestor(handle, 3) or handle  # GA_ROOTOWNER
+    return bool(user32.GetPropW(owner, "GangSearch.Desktop.Window"))
+
+
+def _title_path(process, title):
+    """지원 앱의 저장된 제목에서 전체 경로 후보 하나만 분리한다."""
+    if process == "adobe premiere pro.exe":
+        # 한글/영문판 모두 앱 제목 뒤에 열린 프로젝트의 절대 경로와 미저장 표시(*)를 붙인다.
+        project = re.fullmatch(r"(?:.*? - )?([A-Za-z]:[\\/].+?\.prproj)\s*\*?\s*", title, re.IGNORECASE)
+        return project.group(1) if project else None
+    viewers = {
+        "winword.exe": ("Word",), "excel.exe": ("Excel",), "powerpnt.exe": ("PowerPoint",),
+        "acrord32.exe": ("Adobe Acrobat Reader",), "acrobat.exe": ("Adobe Acrobat",),
+        "sumatrapdf.exe": ("SumatraPDF",), "notepad.exe": ("Notepad", "메모장"),
+        "hwp.exe": ("한글", "한컴오피스 한글"),
+    }
+    if process not in viewers:
+        return None
+    for name in viewers[process]:
+        if title.endswith(" - " + name):
+            return title.removesuffix(" - " + name)
+    return title
+
+
+def _active_document_path(process: str, handle: int) -> str | None:
+    """실행 중인 편집기의 활성 문서 창이 Windows 전경 HWND와 일치할 때만 경로를 읽는다."""
+    applications = {"winword.exe": "Word.Application", "excel.exe": "Excel.Application",
+                    "powerpnt.exe": "PowerPoint.Application", "hwp.exe": "HWPFrame.HwpObject"}
+    if process not in applications:
+        return None
+    try:
+        from win32com.client import Dispatch, GetActiveObject
+
+        if process == "hwp.exe":
+            # 한글은 열린 인스턴스를 !HwpObject.<버전>.<번호>라는 이름으로 등록한다.
+            # 다른 문서의 본문이나 경로를 읽기 전에 같은 HWND인지 확인한다.
+            import pythoncom
+
+            running = pythoncom.GetRunningObjectTable()
+            context = pythoncom.CreateBindCtx(0)
+            for moniker in running.EnumRunning():
+                if not moniker.GetDisplayName(context, None).startswith("!HwpObject."):
+                    continue
+                instance = running.GetObject(moniker).QueryInterface(pythoncom.IID_IDispatch)
+                window = Dispatch(instance).XHwpWindows.Active_XHwpWindow
+                if window.WindowHandle == handle:
+                    document = window.XHwpDocuments.Active_XHwpDocument
+                    return str(document.FullName) if document.Path else None
+            return None
+        app = GetActiveObject(applications[process])
+        window = app.ActiveWindow
+        if window.Hwnd != handle:
+            return None
+        if process == "powerpnt.exe":
+            document = window.Presentation
+        elif process == "excel.exe":
+            document = window.ActiveSheet.Parent
+        else:
+            document = window.Document
+        return str(document.FullName) if document.Path else None
+    except Exception:
+        # COM 미등록·다른 인스턴스·모달 창 등에서는 앱을 새로 실행하지 않는다.
+        return None
+
+
+def get_original_path(handle: int, process_name: str, title: str, policy) -> str | None:
+    """현재 창의 경로를 얻은 뒤 같은 창이 계속 활성인지 확인한다."""
+    process = process_name.casefold()
+    candidate = _title_path(process, title)
+    if candidate is None:
+        return None
+    candidate = _active_document_path(process, handle) or candidate
+    if get_active_window_handle() == handle and get_window_title(handle) == title:
+        return verified_local_file(candidate, policy)
+    return None
+
+
+def recorded_original_path(process_name: str, window_title: str, policy):
+    """기록 재방문 시 당시 제목에 남은 전체 경로만 재확인한다."""
+    candidate = _title_path(process_name.casefold(), window_title)
+    if candidate and "[REDACTED]" not in window_title and not policy.contains_sensitive_data(window_title):
+        return verified_local_file(candidate, policy)
+    return None
+
+
+def verified_local_file(candidate, policy):
+    """민감 경로·네트워크·재분석 지점을 제외하고 정확한 로컬 파일만 허용한다."""
+    from pathlib import Path
+
+    if policy.contains_sensitive_data(candidate):
+        return None
+    path = Path(candidate)
+    if (not path.is_absolute() or len(path.drive) != 2 or ".." in path.parts
+            or any(part.endswith((".", " ")) or any(c in '<>:"|?*' for c in part)
+                   for part in path.parts[1:]) or reserved_windows_path(path)):
+        return None
+    try:
+        # 이동식·네트워크 드라이브 및 파일 시스템 재분석 지점은 자동으로 열지 않는다.
+        if kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor)) != 3:
+            return None
+        if any(p.lstat().st_file_attributes & 0x400 for p in (*reversed(path.parents), path)):
+            return None
+        if path.is_file():
+            return str(path)
+    except OSError:
+        pass
+    return None

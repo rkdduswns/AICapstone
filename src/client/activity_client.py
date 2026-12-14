@@ -21,7 +21,7 @@ def read_activity(payload: bytes) -> CurrentActivity:
             or type(data.get("api_version")) is not int or data["api_version"] != API_VERSION):
         raise ValueError("Incompatible service")
     status = data.get("collection_status")
-    if status not in ("collecting", "no_active_window", "unsupported", "error", "paused", "blocked"):
+    if status not in ("collecting", "self_excluded", "no_active_window", "unsupported", "error", "paused", "blocked"):
         raise ValueError("Invalid collection status")
     if "window" not in data:
         raise ValueError("Missing window field")
@@ -31,7 +31,10 @@ def read_activity(payload: bytes) -> CurrentActivity:
             or not record_id.isdecimal() or record_id.startswith("0")):
         raise ValueError("Invalid activity record ID")
     timing = read_timing(data.get("timing"))
-    if status != "collecting":
+    # 직전 작업은 표시 전용이므로 현재 출처 연결용 ID를 받을 수 없다.
+    if status == "self_excluded" and record_id is not None:
+        raise ValueError("Unexpected active record for excluded window")
+    if status != "collecting" and not (status == "self_excluded" and window is not None):
         if window is not None or record_id is not None:
             raise ValueError("Unexpected window for collection status")
         if timing is not None:

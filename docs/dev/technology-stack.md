@@ -12,7 +12,7 @@
 | Client GUI | PySide6 / Qt Widgets | >=6.8,<7 | 소형 검색창·관리 화면·답변/근거 미리보기 |
 | Client 비동기 처리 | QtCore Signal, QTimer | PySide6 포함 | UI 이벤트, 폴링, timeout, 상태 전환 |
 | Client HTTP | QtNetwork QNetworkAccessManager | PySide6 포함 | 비동기 조회·설정 변경·문서 업로드, 응답 취소 |
-| Backend API | FastAPI | >=0.115,<1 | 상태·현재 작업·최근 기록·보호 설정·복사 텍스트·웹/문서 저장·본문 조회 |
+| Backend API | FastAPI | >=0.165.2,<1 | 상태·현재 작업·최근 기록·보호 설정·복사 텍스트·웹/문서 저장·본문 조회 |
 | Backend 실행 | Uvicorn | >=0.30,<1 | 로컬 ASGI 서버 실행 |
 | Backend 간접 의존성 | Starlette | FastAPI가 관리 | HTTP 예외·미들웨어·테스트 기반 |
 | Windows 수집 | ctypes / Win32 API | Python 표준 라이브러리 | 활성 창·프로세스·클립보드 읽기, 자동 입력 기반 회귀 검증 |

@@ -81,10 +81,19 @@ class UrlRulesWidget(QWidget):
         self._kind_changed()
         self._controls()
 
-    def show_rules(self, rules: list[UrlBlockRule] | None, operation: str) -> None:
+    def show_rules(self, rules: list[UrlBlockRule] | None, operation: str, added: UrlBlockRule | None = None) -> None:
         """확인된 서버 목록을 수신한다. 다른 설정을 바꿀 때 URL 초안은 덮어쓰지 않는다."""
+        previous = set(self.applied)
         self.applied = list(rules or [])
-        if not self.dirty or operation == "urls":
+        if self.dirty and (added or operation == "url-add-read"):
+            # 기존 초안의 추가·제거만 새 서버 목록에 옮겨 우클릭으로 적용한 규칙도 유지한다.
+            draft = set(self.draft)
+            merged = (set(self.applied) - (previous - draft)) | (draft - previous)
+            if added:
+                merged.add(added)
+            self.draft = sorted(merged, key=lambda rule: (rule.kind, rule.value))
+            self._render()
+        elif not self.dirty or operation == "urls":
             self.draft = list(rules or [])
             self._render()
         self.dirty = self.draft != self.applied
@@ -143,7 +152,12 @@ class UrlRulesWidget(QWidget):
             if self.value.text().strip():
                 self.validation.setText("입력 중인 주소를 목록에 추가하거나 지운 뒤 적용해 주세요.")
                 return
-            self.apply_requested.emit(list(self.draft))
+            try:
+                rules = normalize_rules(self.draft)
+            except ValueError as error:
+                self.validation.setText(str(error))
+                return
+            self.apply_requested.emit(rules)
 
     def _draft_changed(self) -> None:
         """초안 변경 뒤 서버와의 차이·표·버튼을 함께 갱신한다."""

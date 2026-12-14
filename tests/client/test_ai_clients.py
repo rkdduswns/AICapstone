@@ -6,7 +6,7 @@ from dataclasses import asdict
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from client.ai_clients import RAGClient, source_chunk
+from client.ai_clients import ModelStatusClient, RAGClient, source_chunk
 from shared.document import LocalDocument
 from shared.protocol import API_VERSION, SERVICE_NAME
 from shared.search_data import SourceMetadata
@@ -18,6 +18,37 @@ def app():
     instance = QApplication.instance() or QApplication([])
     instance.setQuitOnLastWindowClosed(False)
     return instance
+
+
+@pytest.mark.parametrize(("status", "model", "expected"), [
+    ("ready", "qwen2.5:3b", "qwen2.5:3b 사용 가능"),
+    ("missing", "qwen2.5:3b", "qwen2.5:3b 미설치"),
+    ("unreachable", "qwen2.5:3b", "Ollama에 연결할 수 없습니다"),
+    ("unknown", None, "준비 상태를 확인할 수 없습니다"),
+    ("ready", None, "응답을 읽을 수 없습니다"),
+])
+def test_model_status_distinguishes_readiness(app, status, model, expected):
+    """Ollama 확인 결과와 불완전한 응답을 각각 올바른 안내로 변환한다."""
+    client = ModelStatusClient(8765)
+    messages = []
+    client.result.connect(messages.append)
+    response = {"service": SERVICE_NAME, "api_version": API_VERSION, "status": status, "model": model}
+    client._received(json.dumps({"ok": True, "error": None, "data": response}).encode())
+    assert len(messages) == 1 and expected in messages[0]
+    client.close()
+
+
+@pytest.mark.parametrize(("reason", "status", "expected"), [
+    ("http", 404, "지원하지 않습니다"), ("timeout", 0, "시간이 초과"), ("network", 0, "Backend 연결"),
+])
+def test_model_status_errors_refer_to_backend_or_timeout(app, reason, status, expected):
+    """통신 실패와 미지원 서버를 모델 미설치로 표시하지 않는다."""
+    client = ModelStatusClient(8765)
+    messages = []
+    client.result.connect(messages.append)
+    client._failed(reason, status)
+    assert len(messages) == 1 and expected in messages[0]
+    client.close()
 
 
 def evidence():
@@ -52,6 +83,22 @@ def test_malformed_evidence_is_never_completed_with_placeholder_metadata(change)
         source_chunk(row)
 
 
+@pytest.mark.parametrize(("status", "hint"), [
+    (404, "지원하지 않습니다"), (424, "답변 모델을 찾지 못했습니다"),
+    (502, "Ollama에서 답변을 받지 못했습니다"), (503, "setup_ollama_windows.ps1"),
+])
+def test_answer_error_explains_missing_endpoint_or_model_setup(app, status, hint):
+    """구형 서버와 모델 실행 실패에서 사용자가 확인할 대상을 구분한다."""
+    client = RAGClient(8765)
+    failures = []
+    client.answer_failed.connect(lambda _, message: failures.append(message))
+    client._failed("http", status)
+    assert len(failures) == 1 and hint in failures[0]
+    if status in (424, 502, 503):
+        assert "현재 작업·연결" in failures[0]
+    client.close()
+
+
 def test_answer_confirms_query_and_preserves_actual_source_times(app, monkeypatch):
     """POST 조건을 확인하고 확보 시각을 작업 열람 시각으로 바꾸지 않는다."""
     client = RAGClient(8765)
@@ -74,6 +121,21 @@ def test_answer_confirms_query_and_preserves_actual_source_times(app, monkeypatc
     client._received(json.dumps({"ok": True, "error": None, "data": data}).encode())
     assert len(answers) == 1 and len(failures) == 1
     client.close()
+
+
+def test_document_citation_shows_upload_name_without_backend_storage_path():
+    """관리 복사본의 내부 경로를 원본 파일명이나 열람 위치로 표시하지 않는다."""
+    from client.search_presentation import chunk_metadata, chunk_source
+
+    row = evidence()
+    row["title"] = "촬영 계획서.docx"
+    row["source"]["original_file_path"] = None
+    row["source"]["document"]["file_path"] = row["file_path"] = r"C:\managed\7e9d0fb6.docx"
+    chunk = source_chunk(row)
+    assert chunk_source(chunk) == ("촬영 계획서.docx", "DOCX", "")
+    detail = chunk_metadata(chunk)
+    assert "촬영 계획서.docx" in detail and "원본 경로 미확인" in detail
+    assert "7e9d0fb6" not in detail
 
 
 def test_backend_basic_rag_does_not_invent_original_path_or_capture_time():

@@ -31,6 +31,10 @@ def read_record_clipboard(payload: bytes, record_id: str) -> RecordClipboard:
     rows = data.get("entries")
     if not isinstance(rows, list) or len(rows) > CLIPBOARD_ENTRIES_LIMIT:
         raise ValueError("Invalid clipboard list")
+    cursor = data.get("next_cursor")
+    if cursor is not None and (not isinstance(cursor, str) or not cursor.strip()
+                               or not rows or not data["has_more"]):
+        raise ValueError("Invalid clipboard cursor")
     entries, identifiers = [], set()
     for row in rows:
         if not isinstance(row, dict):
@@ -46,7 +50,7 @@ def read_record_clipboard(payload: bytes, record_id: str) -> RecordClipboard:
         entries.append(ClipboardEntry(identifier, row["copied_at"], value))
     entries.sort(key=lambda entry: entry.id)
     entries.sort(key=lambda entry: parse_timestamp(entry.copied_at), reverse=True)
-    return RecordClipboard(record_id, entries, data["has_more"])
+    return RecordClipboard(record_id, entries, data["has_more"], next_cursor=cursor)
 
 
 class ClipboardClient(JsonRequest):
@@ -62,12 +66,15 @@ class ClipboardClient(JsonRequest):
         self.received.connect(self._received)
         self.failed.connect(self._failed)
 
-    def fetch(self, record_id: str) -> None:
-        """작업 ID를 쿼리 값으로 인코딩해 경로나 추가 파라미터로 해석하지 않는다."""
+    def fetch(self, record_id: str, cursor: str | None = None) -> None:
+        """작업 ID와 서버가 준 다음 페이지 위치를 각각 쿼리 값으로 인코딩한다."""
         self.close()
         self.record_id = record_id
-        self.get(f"{RECORD_CLIPBOARD_PATH}?record_id={quote(record_id, safe='')}"
-                 f"&limit={CLIPBOARD_ENTRIES_LIMIT}")
+        path = (f"{RECORD_CLIPBOARD_PATH}?record_id={quote(record_id, safe='')}"
+                f"&limit={CLIPBOARD_ENTRIES_LIMIT}")
+        if cursor is not None:
+            path += f"&cursor={quote(cursor, safe='')}"
+        self.get(path)
 
     def _received(self, payload: bytes) -> None:
         """불완전하거나 다른 작업의 항목은 일부라도 표시하지 않는다."""
@@ -81,15 +88,15 @@ class ClipboardClient(JsonRequest):
         self.entries_received.emit(result)
 
     def _failed(self, reason: str, status: int) -> None:
-        """본문 대신 공개 가능한 실패 사유만 알리고 수동 새로고침으로 복구한다."""
+        """복사 내용이나 응답 본문을 제외한 실패 사유만 전달한다."""
         if reason == "http" and status == 404:
-            message = "조회 불가 — 기능 미지원 또는 삭제된 기록입니다. 최근 기록을 새로고침해 주세요."
+            message = "조회 불가 — 기능 미지원 또는 삭제된 기록입니다."
         else:
             message = {
-                "timeout": "복사 텍스트 조회 시간 초과 — 다시 확인해 주세요.",
+                "timeout": "복사 텍스트 조회 시간 초과로 요청을 중단했습니다.",
                 "http": "복사 텍스트 조회 실패 — 서버 오류입니다.",
-                "network": "연결 안 됨 — Backend 실행 후 다시 확인해 주세요.",
-                "content_type": "호환되지 않는 복사 텍스트 응답 — 다시 확인해 주세요.",
+                "network": "서버 연결을 확인해 주세요.",
+                "content_type": "호환되지 않는 복사 텍스트 응답입니다.",
             }[reason]
         self.entries_failed.emit(message)
 

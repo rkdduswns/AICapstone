@@ -1,14 +1,18 @@
 
 """Tests for document upload and listing endpoints."""
 
+import os
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from docx import Document
 from fastapi.testclient import TestClient
 
 import backend.app as app_module
 from backend.activity_store import ActivityStore
+from backend.activity_tracker import ActivityTracker
 from backend.app import create_app
 from backend.document_extractor import MAX_DOCUMENT_SIZE
 from shared.activity import ActiveWindow
@@ -18,6 +22,9 @@ class FakeEmbeddingService:
     """Deterministic embedding service for API tests."""
 
     model_name = "test-embedding-model"
+
+    def embed_query(self, query, privacy_policy=None):
+        return [0.1] * 384
 
     def split_passage(
         self,
@@ -454,3 +461,122 @@ def test_upload_document_accepts_existing_activity_record(tmp_path):
     assert response.status_code == 201
     assert response.json()["ok"] is True
     assert response.json()["data"]["search_source_id"] is not None
+
+
+def observe_file(tmp_path, path, *, manual=False):
+    """창 전환·시계만 대체해 실제 파일 재추출과 SQLite 색인을 확인한다."""
+    state = SimpleNamespace(handle=2, tick=0)
+    detector = SimpleNamespace(
+        get_active_window_handle=lambda: state.handle, get_process_id=lambda _: 33,
+        get_process_name=lambda _: "winword.exe" if path.suffix == ".docx" else "AcroRd32.exe",
+        normalize_app_name=lambda name: name, get_window_title=lambda _: path.name,
+        get_original_path=lambda *_: None if manual else str(path),
+    )
+    store = ActivityStore(tmp_path / "activity.db")
+    tracker = ActivityTracker(detector=detector, clock=lambda: state.tick, store=store)
+    client = TestClient(create_app(
+        activity_tracker=tracker, activity_store=store, collection_interval=None,
+        clipboard_reader=lambda: None, document_storage_dir=tmp_path / "copies",
+        embedding_service=FakeEmbeddingService(),
+    ))
+    return client, state, store
+
+
+def semantic_hits(client):
+    """조회 전에 진행 중인 파일 추출을 마치고 새 검색 색인까지 검사한다."""
+    response = client.post("/records/semantic-search", json={"query": "meeting"})
+    assert response.status_code == 200, response.text
+    return [hit["preview"] for hit in response.json()["data"]["hits"]]
+
+
+@pytest.mark.parametrize("case", ["blank_pdf", "blank_docx", "corrupt", "sensitive", "missing", "race"])
+def test_failed_document_refresh_clears_stale_evidence(tmp_path, monkeypatch, case):
+    """최신 추출 실패 뒤에도 경로와 성공 시각은 유지하고 과거 본문·근거·벡터는 지운다."""
+    path = tmp_path / ("memo.pdf" if case == "blank_pdf" else "memo.docx")
+    create = create_pdf if path.suffix == ".pdf" else create_docx
+    path.write_bytes(create("original meeting"))
+    client, state, store = observe_file(tmp_path, path)
+    with client:
+        client.get("/activity/current")
+        state.tick = 2
+        record_id = int(client.get("/activity/current").json()["data"]["record_id"])
+        assert semantic_hits(client) == ["original meeting"]
+        captured_at = store.get_record_document(record_id).captured_at
+        if case == "missing":
+            path.unlink()
+        elif case == "corrupt":
+            path.write_bytes(b"broken")
+        elif case == "race":
+            extract = app_module.extract_observed_document
+
+            def changing_file(filename, version):
+                text = extract(filename, version)
+                path.write_bytes(b"broken after parsing")
+                return text
+
+            monkeypatch.setattr(app_module, "extract_observed_document", changing_file)
+        else:
+            path.write_bytes(create("test@example.test" if case == "sensitive" else ""))
+        state.handle, state.tick = 0, 4
+        client.get("/activity/current")
+        assert semantic_hits(client) == []
+        data = client.get("/records/document-content", params={"record_id": record_id}).json()["data"]
+        assert data["content"] is None and data["document_refresh_failed"] is True
+        assert data["document_last_success_at"] == captured_at
+        materials = client.get(f"/records/{record_id}/materials").json()["data"]
+        assert materials["document_refresh_failed"] is True
+        assert materials["original_file_path"] == str(path)
+    reopened = ActivityStore(tmp_path / "activity.db")
+    assert reopened.get_record_document(record_id) is None
+    assert reopened.document_refresh_status(record_id)["document_last_success_at"] == captured_at
+    connection = reopened._connect()
+    try:
+        for table in ("search_sources", "search_chunks", "semantic_embeddings"):
+            assert connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="수동 원본 경로는 Windows 절대 경로만 허용한다.")
+def test_manual_original_refresh_and_recovery(tmp_path):
+    """창 감지가 경로를 못 줘도 직접 연결한 문서를 다시 읽고 늦은 이전 추출을 무시한다."""
+    path = tmp_path / "manual.docx"
+    path.write_bytes(create_docx("old meeting"))
+    client, state, store = observe_file(tmp_path, path, manual=True)
+    with client:
+        client.get("/activity/current")
+        state.tick = 2
+        record_id = int(client.get("/activity/current").json()["data"]["record_id"])
+        data = {"context_id": str(record_id), "original_file_path": str(path), "replace_original": "true"}
+
+        def attach():
+            return client.post("/documents", headers={"X-ContextTrace-Client": "desktop"},
+                               data=data, files={"file": (path.name, path.read_bytes())})
+
+        assert attach().status_code == 201
+        assert semantic_hits(client) == ["old meeting"]
+        path.write_bytes(create_docx("new meeting"))
+        state.handle, state.tick = 0, 4
+        client.get("/activity/current")
+        assert semantic_hits(client) == ["new meeting"]
+        revision = store.capture_revision(record_id, str(path))
+        data["previous"] = str(path)
+        other = tmp_path / "different.docx"
+        response = client.post("/documents", headers={"X-ContextTrace-Client": "desktop"},
+                               data={**data, "original_file_path": str(other)},
+                               files={"file": (other.name, create_docx(""))})
+        assert response.status_code == 422
+        assert semantic_hits(client) == ["new meeting"]
+        assert not store.document_refresh_status(record_id)
+        path.write_bytes(create_docx(""))
+        assert attach().status_code == 422
+        last_success = store.document_refresh_status(record_id)["document_last_success_at"]
+        assert last_success and attach().status_code == 422
+        assert store.document_refresh_status(record_id)["document_last_success_at"] == last_success
+        store.refresh_document(record_id, str(path), revision, "stale meeting", "2026-12-01T00:00:00Z")
+        assert not semantic_hits(client)
+        assert store.document_refresh_status(record_id)["document_refresh_failed"] is True
+        path.write_bytes(create_docx("restored meeting"))
+        assert attach().status_code == 201
+        assert semantic_hits(client) == ["restored meeting"]
+        assert not store.document_refresh_status(record_id)

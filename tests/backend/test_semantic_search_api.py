@@ -5,9 +5,11 @@ from fastapi.testclient import TestClient
 from backend.activity_store import ActivityStore
 from backend.app import create_app
 from backend.privacy import PrivacyPolicy
+from backend.rag_service import RAGService
 from shared.activity import ActiveWindow
-from shared.browser import BrowserPage
+from shared.browser import BrowserPage, UrlBlockRule
 from shared.document import LocalDocument
+from shared.rag import RAGAnswer, RAGRequest
 from shared.search_data import DocumentChunk, SourceMetadata
 
 MODEL_NAME = "intfloat/multilingual-e5-small"
@@ -100,6 +102,7 @@ def _add_web(
     text: str,
     vector: list[float],
     captured_at: str = "2026-11-10T11:00:00+00:00",
+    url: str = "https://example.com/research",
 ) -> int:
     context_id = _activity(
         store,
@@ -109,7 +112,7 @@ def _add_web(
     )
     browser_source_id = store.save_browser_source_record(
         browser="chrome",
-        url="https://example.com/research",
+        url=url,
         page_title="Research article",
         captured_at=captured_at,
     )
@@ -125,7 +128,7 @@ def _add_web(
         browser=BrowserPage(
             browser="chrome",
             page_title="Research article",
-            url="https://example.com/research",
+            url=url,
         ),
     )
     chunk = DocumentChunk(
@@ -245,6 +248,81 @@ def test_semantic_search_returns_web_url_for_web_source(tmp_path):
     assert hit["record"]["id"] == "web-1"
     assert hit["context_id"] == "1"
     assert hit["record"]["browser"]["url"] == "https://example.com/research"
+
+
+def test_rag_prefers_close_hits_with_terms_beyond_preview(tmp_path):
+    """일반 검색의 순위는 보존하고 AI 질의는 첫 20개 밖의 질문 조건까지 비교한다."""
+    store = ActivityStore(tmp_path / "answer.db")
+    embedding = FakeEmbeddingService()
+    for i in range(20):
+        _add_web(store, text=f"관련 없는 짧은 문구 {i}", vector=embedding.vector)
+    text = "공통 안내 " * 105 + "개인용 핫스팟을 꺼야 합니다."
+    target = _add_web(store, text=text, vector=[0.985, (1 - 0.985**2)**0.5] + [0.0] * 382)
+    # 한 단어의 반복으로 유사도 차이가 큰 문서가 역전되지 않아야 한다.
+    _add_web(store, text="개인용 핫스팟 " * 20, vector=[0.8, 0.6] + [0.0] * 382)
+    hits, more = store.search_semantic_chunks(embedding.vector)
+    assert more and all(hit["similarity"] == 1.0 for hit in hits)
+
+    class CiteTop:
+        """모델에 전달된 첫 조각을 그대로 인용한다."""
+
+        def generate(self, query, evidence):
+            return RAGAnswer("조건 확인", [evidence[0].id])
+
+    service = RAGService(store, embedding, CiteTop(), PrivacyPolicy())
+    result = service.answer(RAGRequest("개인용 핫스팟도 켜도 되나요?", limit=1))
+    assert result.evidence[0].id == f"web-chunk-{target}"
+    assert abs(result.evidence[0].similarity - 0.985) < 1e-6
+
+
+def test_rag_deduplicates_before_cutoff_without_losing_distinct_sources_or_visits(tmp_path):
+    """재방문이 상위 20건을 채워도 AI는 다른 출처와 미리보기 뒤에서 달라진 본문을 찾는다."""
+    store = ActivityStore(tmp_path / "dedup.db")
+    embedding = FakeEmbeddingService()
+    prefix = "공통 안내 " * 105
+    original = prefix + "원래 내용"
+    for i in range(20):
+        _add_web(store, text=original if i % 2 == 0 else prefix + "원래   내용",
+                 vector=embedding.vector, captured_at=f"2026-11-10T11:00:{i:02}+00:00")
+    lower = [0.8, 0.6] + [0.0] * 382
+    # 같은 주소에서 바뀐 본문과 대소문자가 다른 URL의 원본은 모두 별개다.
+    updated = _add_web(store, text=prefix + "변경된 내용", vector=lower)
+    other = _add_web(store, text=original, vector=lower, url="https://example.com/Research")
+    hits, more = store.search_semantic_chunks(embedding.vector)
+    assert more and len({hit["context_id"] for hit in hits}) == 20
+    assert all(hit["similarity"] == 1.0 for hit in hits)
+
+    class CiteAll:
+        """실제 로컬 모델에 접속하지 않고 전달받은 각 근거를 그대로 인용한다."""
+
+        def generate(self, query, evidence):
+            return RAGAnswer("내용 확인", [item.id for item in evidence])
+
+    service = RAGService(store, embedding, CiteAll(), PrivacyPolicy())
+    result = service.answer(RAGRequest("공통 안내"))
+    assert [item.id for item in result.evidence] == [
+        "web-chunk-1", f"web-chunk-{updated}", f"web-chunk-{other}",
+    ]
+    assert result.evidence[1].text.endswith("변경된 내용")
+
+
+def test_semantic_search_excludes_urls_blocked_after_capture(tmp_path):
+    """이미 색인된 웹 본문도 URL 규칙 적용 후 의미 검색과 RAG 후보에서 제외한다."""
+    store = ActivityStore(tmp_path / "blocked-web.db")
+    _add_web(
+        store,
+        text="A relevant article that was captured before the URL was blocked",
+        vector=[1.0] + [0.0] * 383,
+    )
+    policy = PrivacyPolicy(blocked_urls=[UrlBlockRule("domain", "example.com")])
+
+    response = _client(store, FakeEmbeddingService(), policy).post(
+        "/records/semantic-search",
+        json={"query": "relevant article", "source_type": "web"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["hits"] == []
 
 
 def test_semantic_search_excludes_unrelated_similarity(tmp_path):

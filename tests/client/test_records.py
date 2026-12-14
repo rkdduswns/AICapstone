@@ -126,7 +126,7 @@ def open_records(app, window):
     window.check()
     wait_for(app, lambda: window.button.isEnabled())
     window.tabs.setCurrentWidget(window.recent)
-    wait_for(app, lambda: window.recent.button.isEnabled())
+    wait_for(app, lambda: window.recent.loaded)
 
 
 @pytest.mark.parametrize("browser", ["chrome", "edge"])
@@ -238,8 +238,8 @@ def test_timezone_sort_and_empty_title():
     assert records[2].active_duration_ms == 0
 
 
-def test_lazy_load_and_health_gate(app, window, fake_server):
-    """연결 확인 전이나 호환성 실패 시 조회하지 않고 탭 최초 진입 시만 요청한다."""
+def test_tab_refresh_and_health_gate(app, window, fake_server):
+    """연결 확인 전이나 호환성 실패 시 조회하지 않고 탭에 들어갈 때마다 요청한다."""
     settings = fake_server[1]
     assert not window.recent.button.isEnabled()
     window.recent.refresh()
@@ -259,7 +259,7 @@ def test_lazy_load_and_health_gate(app, window, fake_server):
     assert settings["paths"].count(PATH) == 1
     window.tabs.setCurrentIndex(0)
     window.tabs.setCurrentWidget(window.recent)
-    assert settings["paths"].count(PATH) == 1
+    wait_for(app, lambda: settings["paths"].count(PATH) == 2)
 
 
 def test_records_display_refresh_replace_and_empty(app, window, fake_server):
@@ -269,7 +269,7 @@ def test_records_display_refresh_replace_and_empty(app, window, fake_server):
     assert recent.table.rowCount() == 2
     assert recent.table.item(0, 0).text() == "Visual Studio Code"
     assert recent.table.item(0, 3).text() == "00:01:05"
-    assert "재방문: 2회" in recent.detail.toPlainText()
+    assert "재방문" not in recent.detail.toPlainText()
     assert recent.table.editTriggers() == QAbstractItemView.EditTrigger.NoEditTriggers
     recent.table.selectRow(1)
     body = deepcopy(GOOD)

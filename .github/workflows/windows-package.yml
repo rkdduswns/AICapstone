@@ -1,18 +1,47 @@
 name: Windows EXE package
 on:
   pull_request:
-    branches: [main]
+    branches: [chore/repository-layout, main]
   workflow_dispatch:
+    inputs:
+      verify_ollama_install:
+        description: Verify first-run Ollama installation and model download on a fresh VM
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   package:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
           ref: '${{ github.event.pull_request.head.sha || github.sha }}'
+          fetch-depth: 0
+      - name: Check whether the Ollama startup path changed
+        id: ollama_changes
+        env:
+          PREVIOUS_HEAD: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          MANUAL: ${{ inputs.verify_ollama_install }}
+        run: |
+          $verify = $env:MANUAL -eq 'true'
+          if ($env:PR_BASE) {
+            $base = $env:PR_BASE
+            if ($env:PREVIOUS_HEAD) {
+              git cat-file -e "$($env:PREVIOUS_HEAD)^{commit}" 2>$null
+              if ($LASTEXITCODE -eq 0) { $base = $env:PREVIOUS_HEAD }
+            }
+            $setupPaths = @('src/desktop', 'src/client/__main__.py', 'src/client/onboarding.py',
+              'tools/setup_ollama_windows.ps1', 'tools/build_windows.py', 'tools/windows_installer.iss',
+              'tools/verify_windows_installer.py', 'tools/verify_ollama_startup.ps1',
+              'tools/verify_packaged_answer.py', '.github/workflows/windows-package.yml')
+            $paths = git diff --name-only $base HEAD -- @setupPaths
+            if ($LASTEXITCODE -ne 0) { throw 'Could not compare startup paths' }
+            $verify = [bool]$paths
+          }
+          "verify=$($verify.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -22,13 +51,53 @@ jobs:
       - run: python -m ruff check src tests tools
       - name: Build two standalone executables
         run: python tools/build_windows.py
-      - name: Run packaged programs without source imports
-        run: python tools/smoke_windows_exe.py
+      - name: Build the per-user Windows installer
+        run: |
+          $inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6'
+          if (-not ((Test-Path -LiteralPath "$inno\ISCC.exe") -and (Test-Path -LiteralPath "$inno\Languages\Korean.isl"))) {
+            choco upgrade innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -notin 0,3010) { throw "Inno Setup installation failed: $LASTEXITCODE" }
+          }
+          python tools/build_windows_installer.py
+      - name: Check source and packaged setup scripts in Windows PowerShell
+        shell: powershell
+        env:
+          PACKAGED_SETUP_SCRIPT: dist/강써치-Windows-x64/setup_ollama_windows.ps1
+        run: |
+          foreach ($script in @('tools/setup_windows.ps1', $env:PACKAGED_SETUP_SCRIPT)) {
+            $errorsFound = $null
+            $tokens = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errorsFound)
+            if ($errorsFound) { throw ($errorsFound -join [Environment]::NewLine) }
+          }
+      - name: Install isolated Chromium for extension verification
+        run: |
+          python -m pip install "playwright==1.58.0" "psutil>=6,<8"
+          python -m playwright install chromium --no-shell
+      - name: Verify install, upgrade, Chromium onboarding, clipboard and uninstall
+        env:
+          SETUP_SMOKE_RUNNER: ${{ runner.environment }}
+          CLIPBOARD_SMOKE_RUNNER: ${{ runner.environment }}
+          BROWSER_SMOKE_RUNNER: ${{ runner.environment }}
+        run: python tools/verify_windows_installer.py --verify-packaged-app
+      - name: Verify normal Client installs Ollama once on a fresh Windows VM
+        if: steps.ollama_changes.outputs.verify == 'true'
+        timeout-minutes: 24
+        env:
+          OLLAMA_TEST_RUNNER: ${{ runner.environment }}
+        run: ./tools/verify_ollama_startup.ps1
       - name: Save verified package
         uses: actions/upload-artifact@v4
         with:
           name: 강써치-Windows-x64
           path: dist/강써치-Windows-x64.zip
+          compression-level: 0
+          retention-days: 30
+      - name: Save verified Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: 강써치-Windows-설치
+          path: dist/강써치-설치.exe
           compression-level: 0
           retention-days: 30
       - name: Save packaging diagnostics
@@ -39,4 +108,5 @@ jobs:
           path: |
             build/*/강써치-*/warn-*.txt
             build/package-smoke.json
+            build/ollama-startup.json
           if-no-files-found: ignore

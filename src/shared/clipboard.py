@@ -28,6 +28,8 @@ class RecordClipboard:
     has_more: bool
     service: str = SERVICE_NAME
     api_version: int = API_VERSION
+    # 구형 서버는 이 값을 생략하고 최근 한 페이지만 제공한다.
+    next_cursor: str | None = None
 
 
 @dataclass(frozen=True)

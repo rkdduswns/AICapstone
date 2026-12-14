@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 
 @pytest.fixture(autouse=True)
-def cleanup_qt_windows():
+def cleanup_qt_windows(tab_settings):
     """이전 창의 지연 정리가 다음 테스트의 Qt 콜백 도중 실행되지 않도록 경계를 둔다.
 
     close만 호출한 테스트의 숨은 창도 삭제한다. 실제 창 종료/요청 취소 동작은

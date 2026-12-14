@@ -7,4 +7,6 @@ recursive-include src/browser/contexttrace/extension *.js manifest.json
 include src/browser/contexttrace/native_host/native_host.py
 include src/browser/contexttrace/native_host/native_host.cmd
 include tools/setup_chrome.ps1
+include tools/setup_windows.ps1
+include tools/setup_ollama_windows.ps1
 include docs/dev/contexttrace-browser.md

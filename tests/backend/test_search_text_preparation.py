@@ -40,12 +40,15 @@ def capture_runtime(tmp_path):
         normalize_app_name=lambda name: "Google Chrome",
         get_window_title=lambda handle: "가상 작업",
     )
+    tick = 0
     app = create_app(
-        activity_tracker=ActivityTracker(detector=detector, store=store),
+        activity_tracker=ActivityTracker(detector=detector, store=store, clock=lambda: tick),
         activity_store=store, browser_token="test-search-preparation-token",
         collection_interval=None, clipboard_reader=lambda: None,
     )
     with TestClient(app) as client:
+        assert client.get("/activity/current").json()["data"]["record_id"] is None
+        tick = 2
         response = client.get("/activity/current")
         assert response.status_code == 200
         yield db_path, store, client, int(response.json()["data"]["record_id"])

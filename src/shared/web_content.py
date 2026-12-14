@@ -28,6 +28,8 @@ class RecordWebContent:
     content: WebContent | None
     service: str = SERVICE_NAME
     api_version: int = API_VERSION
+    # 연결 자료를 선택한 조회에서 같은 주소·제목의 다른 수집 건과 구분한다.
+    source_id: int | None = None
 
 
 @dataclass(frozen=True)

@@ -6,11 +6,27 @@
 <link rel="stylesheet" href="popup.css">
 <body>
   <h1>현재 페이지 연결</h1>
-  <p>버튼을 누르면 현재 페이지의 제목·URL·본문을 활성 작업에 연결합니다.</p>
+  <p>자동 연결을 켜면 2초 이상 본 탭의 주소와 제목이 해당 작업의 첫 번째 자료로 저장됩니다.</p>
+  <p id="wizard-hint" hidden>강써치 메뉴에서 ‘통합 설정’을 열고 ‘선택한 설정 적용’을 누르면 이 브라우저를 연결할 수 있습니다.</p>
+  <button id="resume-setup" hidden>통합 설정으로 연결</button>
   <label>Backend 포트 <input id="port" type="number" min="1" max="65535" value="8765"></label>
   <label>연결 토큰 <input id="token" type="password" autocomplete="off"></label>
-  <button id="save">연결 설정 저장</button>
-  <button id="capture">이 페이지를 작업에 연결</button>
+  <a id="open-key" href="popup.html?setup" target="_blank" rel="noopener">연결 키 파일 선택</a>
+  <label id="key-picker" hidden>연결 키 파일 선택 <input id="key-file" type="file"></label>
+  <button id="save">연결 확인 및 저장</button>
+  <p id="scope-status" role="status" aria-live="polite"></p>
+  <button id="stop-all" disabled>개별 허용까지 모두 끄기</button>
+  <button id="all-sites" disabled>모든 사이트 URL 자동 연결 켜기</button>
+  <button id="all-bodies" disabled>모든 사이트 본문 자동 저장 켜기</button>
+  <p id="site-status" role="status" aria-live="polite" hidden></p>
+  <button id="site" disabled>사이트 확인 중</button>
+  <button id="body-site" disabled>이 사이트 본문 자동 저장 켜기</button>
+  <p id="setup-hint" hidden>본문 저장을 켜면 전경 탭에 표시된 글을 작업에 연결합니다. 사이트별로 본문 저장을 끌 수 있습니다.</p>
+  <details><summary>출처 연결 옵션</summary>
+    <button id="link">현재 탭 URL 연결</button>
+    <button id="capture">현재 페이지 본문까지 연결</button>
+  </details>
+  <p id="automatic-status" role="status" aria-live="polite"></p>
   <p id="status" role="status" aria-live="polite"></p>
   <script type="module" src="popup.mjs"></script>
 </body>

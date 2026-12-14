@@ -14,7 +14,7 @@ BLOCKED_URLS_PATH = "/privacy/blocked-urls"
 MAX_BLOCKED_PROCESSES = 100
 RecordingReason = Literal[
     "allowed", "paused", "blocked_program", "sensitive_content",
-    "no_active_window", "unsupported", "error", "blocked_url",
+    "no_active_window", "unsupported", "error", "blocked_url", "self_excluded",
 ]
 
 

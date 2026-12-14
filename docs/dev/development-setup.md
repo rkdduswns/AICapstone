@@ -1,6 +1,6 @@
 # 개발 환경
 
-2026-11-27 통합 브랜치의 실제 검색·RAG·세션/삭제 및 모델 설치는 [Phase 11–14 실행 안내](phase11-14-api-integration.md)를 따른다. 이 버전의 ZIP은 CPU 추론 런타임과 E5 모델을 포함한다. 폴더 전체를 추출하고 models 폴더를 두 EXE 옆에 둔다. 생성 답변을 사용하려면 별도로 Ollama를 설치·실행하고 `ollama pull qwen2.5:3b`로 생성 모델을 준비한다.
+현재 통합 소스의 검색·답변·작업 삭제 및 자동 설치는 [Phase 11–14 실행 안내](phase11-14-api-integration.md)를 따른다. Windows 소스 실행은 `tools/setup_windows.ps1` 한 번으로 Python 가상환경·패키지·E5·Ollama·기본 생성 모델을 준비한다. Chrome 확장과 Native Messaging만 수동 연결한다.
 
 Python 설치 없이 실행하려면 [Windows EXE 안내](windows-exe.md)를 따른다.
 
@@ -17,7 +17,7 @@ Python 3.11 이상과 Git을 준비한다. 기존 프로젝트의 Python 최소 
 ```powershell
 git clone https://github.com/rkdduswns/AICapstone.git
 cd AICapstone
-git switch client_dev
+git switch feat/desktop-background-ux
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 .\.venv\Scripts\python.exe -m pip check
@@ -30,7 +30,20 @@ py -3.11 -m venv .venv
 확인 당시 `main`의 `7c30798`에는 소형 창과 PR #16 연결 후속 변경이 모두 들어 있지 않다.
 이후 실제 `main` 반영과 별도 Backend 적용 여부는 [브랜치 통합 기준](branch-integration.md)을 확인한다.
 가상환경 활성화 없이 해당 Python을 직접 사용하므로 PowerShell 실행 정책 변경이 필요 없다.
-이미 clone했다면 작업 중인 변경을 저장하고 `git fetch origin`, `git switch client_dev`, `git pull --ff-only origin client_dev`로 갱신한다.
+이미 clone했다면 작업 중인 변경을 저장하고 `git fetch origin`, `git switch feat/desktop-background-ux`, `git pull --ff-only origin feat/desktop-background-ux`로 갱신한다.
+
+### Windows 첫 실행 자동 준비
+
+저장소를 받은 뒤 프로젝트 루트에서 다음 명령을 실행한다.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\setup_windows.ps1
+```
+
+기존 `.venv`가 있으면 재사용한다. Python 환경과 `.[dev,ml]` 의존성을 준비하고 E5 모델의 실제 추론을 확인한 뒤,
+Ollama가 없으면 공식 설치 흐름으로 설치하고 `qwen2.5:3b` 모델을 준비한다. 마지막에 Client를 실행하며
+Windows Client가 Backend를 자동 시작한다. Ollama 모델 다운로드에는 인터넷 연결과 디스크 공간이 필요하다.
+Chrome 확장·Native Messaging은 이 자동 준비 범위에서 제외한다.
 
 ## 다른 개발 환경에서 공통 코드 확인
 

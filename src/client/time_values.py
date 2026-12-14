@@ -4,8 +4,8 @@ from shared.time_values import parse_timestamp as parse_timestamp
 
 
 def format_timestamp(value: str) -> str:
-    """PC 현지 시각과 UTC 오프셋을 함께 표시한다."""
-    return parse_timestamp(value).astimezone().isoformat(sep=" ", timespec="seconds")
+    """저장된 시각을 PC 현지 날짜와 시·분으로 표시한다."""
+    return parse_timestamp(value).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
 def format_duration(milliseconds: int) -> str:

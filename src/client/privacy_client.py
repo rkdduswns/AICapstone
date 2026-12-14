@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from client.json_request import JsonRequest
 from client.url_values import normalize_rules, read_url_rules
 from shared.browser import UrlBlockRule
+from shared.browser_values import url_rules_etag
 from shared.privacy import (
     BLOCKED_PROCESSES_PATH,
     BLOCKED_URLS_PATH,
@@ -63,7 +64,7 @@ def read_privacy(payload: bytes) -> PrivacyState:
     allowed, reason = recording.get("allowed"), recording.get("reason")
     if type(allowed) is not bool or reason not in (
         "allowed", "paused", "blocked_program", "sensitive_content",
-        "no_active_window", "unsupported", "error", "blocked_url",
+        "no_active_window", "unsupported", "error", "blocked_url", "self_excluded",
     ):
         raise ValueError("Invalid recording status")
     if allowed != (reason == "allowed") or paused != (reason == "paused"):
@@ -108,6 +109,15 @@ class PrivacyClient(JsonRequest):
             self.operation, self.expected = "read", None
             self.get(PRIVACY_PATH)
 
+    def read_before_url_add(self) -> None:
+        """전체 목록을 교체하는 API이므로 우클릭 직전 다른 곳에서 추가한 규칙도 다시 읽는다."""
+        if self.active and self.operation == "read":
+            self.close()
+            self.poll_timer.stop()
+            self.operation, self.expected = "url-add-read", None
+            self.changing.emit()
+            self.get(PRIVACY_PATH)
+
     def set_paused(self, paused: bool) -> None:
         """토글 명령 대신 목표값을 보내 재시도/중복 전달로 반전되지 않게 한다."""
         self._change("pause", PAUSED_PATH, {"paused": paused})
@@ -121,12 +131,13 @@ class PrivacyClient(JsonRequest):
         """클립보드 기록 목표값만 보내며 전체 일시정지나 차단 목록을 변경하지 않는다."""
         self._change("clipboard", CLIPBOARD_SETTING_PATH, {"clipboard_enabled": enabled})
 
-    def set_blocked_urls(self, rules: list[UrlBlockRule]) -> None:
+    def set_blocked_urls(self, rules: list[UrlBlockRule], *, previous: list[UrlBlockRule] | None = None) -> None:
         """URL 규칙만 전송한다. 빈 목록은 전체 해제이고 다른 개인정보 설정은 유지한다."""
         self._change("urls", BLOCKED_URLS_PATH,
-                     {"blocked_urls": [asdict(rule) for rule in normalize_rules(rules)]})
+                     {"blocked_urls": [asdict(rule) for rule in normalize_rules(rules)]},
+                     if_match=url_rules_etag(previous) if previous is not None else None)
 
-    def _change(self, operation: str, path: str, value: dict) -> None:
+    def _change(self, operation: str, path: str, value: dict, *, if_match: str | None = None) -> None:
         """진행 중 조회는 취소하되 진행 중 쓰기는 중복 실행하지 않는다."""
         if not self.active or (self.reply is not None and self.operation != "read"):
             return
@@ -134,7 +145,7 @@ class PrivacyClient(JsonRequest):
         self.close()
         self.operation, self.expected = operation, value
         self.changing.emit()
-        self.put(path, json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        self.put(path, json.dumps(value, ensure_ascii=False).encode("utf-8"), if_match=if_match)
 
     def _received(self, payload: bytes) -> None:
         """HTTP 성공만으로 완료하지 않고 변경한 필드가 응답에 반영됐는지도 확인한다."""
@@ -152,14 +163,16 @@ class PrivacyClient(JsonRequest):
         operation = self.operation
         self.operation, self.expected = "read", None
         self.state_received.emit(state, operation)
-        if self.active:
+        if self.active and self.reply is None:
             self.poll_timer.start()
 
     def _failed(self, reason: str, status: int) -> None:
         """쓰기는 재전송하지 않고 조회로 실제 적용 여부를 다시 확인한다."""
-        writing = self.operation != "read"
+        writing = self.operation not in {"read", "url-add-read"}
         self.operation, self.expected = "read", None
-        if reason == "http" and status in (404, 405):
+        if reason == "http" and status == 412:
+            message = "차단 목록이 바뀌었습니다. 최신 목록을 확인한 뒤 다시 시도해 주세요."
+        elif reason == "http" and status in (404, 405):
             message = "기능 준비 중 — Backend가 개인정보 설정을 지원하지 않습니다."
         else:
             message = {
