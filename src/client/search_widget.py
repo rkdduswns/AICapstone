@@ -3,11 +3,12 @@
 from dataclasses import asdict
 from datetime import date
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QSize, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDateEdit,
+    QDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -23,9 +24,12 @@ from PySide6.QtWidgets import (
 )
 
 from client.ordered_tabs import OrderedTabs
+from client.record_details import RecordDetailsDialog
 from client.search_client import SearchClient, local_date_range, read_search_request
+from client.search_presentation import chunk_detail, valid_record_id
 from client.semantic_search_widget import SemanticSearchInput, SemanticSearchWidget
 from client.time_values import format_duration, format_timestamp
+from client.window_geometry import fit_window
 from shared.records import ContextRecord
 from shared.search import MAX_SEARCH_KEYWORD, MAX_SEARCH_PROCESS, SearchRequest, SearchResults
 from shared.semantic_search import MAX_SEMANTIC_QUERY_LENGTH
@@ -39,6 +43,7 @@ class SearchWidget(QWidget):
         super().__init__(parent)
         self.connected = False
         self.records: list[ContextRecord] = []
+        self._title_loaded = False
         self.client = SearchClient(port, self)
         self.client.results_received.connect(self._show_results)
         self.client.search_failed.connect(self._show_error)
@@ -83,10 +88,14 @@ class SearchWidget(QWidget):
         layout.addLayout(form)
         actions = QHBoxLayout()
         self.button = QPushButton("제목 검색")
+        self.find_title = QPushButton("제목에서 찾기")
+        self.find_title.setToolTip("본문 없이 제목과 URL만 저장한 기록도 같은 조건으로 찾습니다.")
+        self.find_title.hide()
         self.cancel_button = QPushButton("취소")
         self.button.setEnabled(False)
         self.cancel_button.setEnabled(False)
         actions.addWidget(self.button)
+        actions.addWidget(self.find_title)
         actions.addWidget(self.cancel_button)
         layout.addLayout(actions)
         self.status = self._label("대기 — Backend 연결을 확인해 주세요.")
@@ -131,6 +140,7 @@ class SearchWidget(QWidget):
         self.results.page_changed.connect(self._load_semantic)
         # 탭 순서가 달라도 제출한 조건을 그대로 쓰고 이미 연 결과는 다시 요청하지 않는다.
         self.find_body.clicked.connect(lambda: self.results.setCurrentWidget(self.semantic))
+        self.find_title.clicked.connect(self._find_title)
         self.semantic.client.results_received.connect(self._update_cancel)
         self.semantic.client.results_failed.connect(self._update_cancel)
         self.button.clicked.connect(self.search)
@@ -145,6 +155,10 @@ class SearchWidget(QWidget):
         self.first_date.dateChanged.connect(self._filters_changed)
         self.last_date.dateChanged.connect(self._filters_changed)
         self.table.itemSelectionChanged.connect(self._show_selection)
+        self.table.cellDoubleClicked.connect(self._open_record)
+        self.semantic.table.cellDoubleClicked.connect(self._open_body)
+        for table in (self.table, self.semantic.table):
+            table.setToolTip("결과를 더블클릭하면 상세 정보를 볼 수 있습니다.")
 
     @staticmethod
     def _label(text: str) -> QLabel:
@@ -159,22 +173,31 @@ class SearchWidget(QWidget):
         """관련 본문을 볼 때만 모델을 호출하고 제출 당시의 조건을 사용한다."""
         body_tab = self.results.currentWidget() is self.semantic
         self.button.setText("본문 검색" if body_tab else "제목 검색")
+        self.find_title.setVisible(body_tab)
         if body_tab and self.semantic_request is not None:
             request, self.semantic_request = self.semantic_request, None
             self.semantic.submit(request)
-            self._update_cancel()
+        self._update_cancel()
+
+    def _find_title(self) -> None:
+        """같은 조건의 제목 결과가 있으면 복원하고 본문만 조회한 경우에만 제목 검색을 요청한다."""
+        self.results.setCurrentWidget(self.record_results)
+        if not self._title_loaded:
+            self.search()
 
     def _update_cancel(self, *_args) -> None:
         """두 검색 중 하나라도 응답 대기 중이면 취소할 수 있다."""
         pending = self.client.reply is not None or self.semantic.client.reply is not None
         self.cancel_button.setEnabled(pending)
         self.button.setEnabled(self.connected and not pending)
+        self.find_title.setEnabled(self.button.isEnabled() and
+                                   0 < len(self.keyword.text().strip()) <= MAX_SEARCH_KEYWORD)
 
     def _reset_semantic(self):
         """검색 조건이 바뀌면 이전 본문 결과와 보류 중인 요청을 함께 버린다."""
         self.semantic_request = None
         self.semantic.set_connected(self.connected)
-        self.semantic.status.setText("저장된 웹 페이지, PDF, DOCX 본문에서 찾습니다.")
+        self.semantic.status.setText("저장된 본문에서 의미가 비슷한 내용을 찾습니다.")
 
     def _period_changed(self, index: int) -> None:
         """날짜 선택일 때만 날짜 입력을 열고 기존 검색 상태를 지운다."""
@@ -188,11 +211,12 @@ class SearchWidget(QWidget):
         self._clear_results()
         self.status.setText("조건 변경됨 — 제목 검색을 눌러 주세요." if self.connected
                             else "대기 — Backend 연결을 확인해 주세요.")
-        self.button.setEnabled(self.connected)
-        self.cancel_button.setEnabled(False)
+        self._update_cancel()
 
     def set_connected(self, connected: bool) -> None:
         """재연결에서도 입력 초안은 유지하며 이전 서버의 검색 결과를 폐기한다."""
+        for dialog in self.findChildren(QDialog, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            dialog.close()
         self.connected = connected
         self._filters_changed()
 
@@ -271,12 +295,12 @@ class SearchWidget(QWidget):
         self._clear_results()
         self.status.setText("검색을 취소했습니다.")
         self.semantic.status.setText("검색을 취소했습니다.")
-        self.button.setEnabled(self.connected)
-        self.cancel_button.setEnabled(False)
+        self._update_cancel()
 
     def _clear_results(self) -> None:
         """목록과 상세를 같이 지워 서로 다른 검색 결과가 섞이지 않게 한다."""
         self.records = []
+        self._title_loaded = False
         self.table.setRowCount(0)
         self.detail.clear()
         self.find_body.hide()
@@ -299,6 +323,7 @@ class SearchWidget(QWidget):
     def _show_results(self, results: SearchResults) -> None:
         """서버가 확인한 조건을 표시하고 결과 순서를 그대로 유지한다."""
         self.records = results.records
+        self._title_loaded = True
         self.table.setRowCount(len(self.records))
         for row, record in enumerate(self.records):
             title, source = self._source(record)
@@ -330,7 +355,10 @@ class SearchWidget(QWidget):
         if not 0 <= row < len(self.records):
             self.detail.clear()
             return
-        record = self.records[row]
+        self.detail.setPlainText(self._record_text(self.records[row]))
+
+    def _record_text(self, record: ContextRecord) -> str:
+        """선택 미리보기와 독립 웹 출처의 읽기 전용 상세에 같은 원문을 표시한다."""
         title, source = self._source(record)
         # 구형 검색 응답의 web-ID는 웹 출처 번호이며 시각 역시 수집 시각이다.
         if record.browser and record.id.startswith("web-") and record.id[4:].isdecimal():
@@ -341,9 +369,49 @@ class SearchWidget(QWidget):
                       f"마지막 활성: {format_timestamp(record.last_active_at)}\n"
                       f"활성 시간: {format_duration(record.active_duration_ms)}")
             identifier = f"기록 ID: {record.id}"
-        self.detail.setPlainText(
+        return (
             f"제목: {title}\n{source}\n프로그램: {record.application} · {record.process_name}\n"
             f"{timing}\n창 제목: {record.window_title or '(제목 없음)'}\n{identifier}")
+
+    def _open_record(self, row: int, _column: int) -> None:
+        """제목 검색 결과가 가리키는 작업을 최근 기록과 동일한 상세 창으로 연다."""
+        if not self.connected or not 0 <= row < len(self.records):
+            return
+        record = self.records[row]
+        if not valid_record_id(record.id):
+            self._open_source(self._record_text(record))
+            return
+        RecordDetailsDialog.for_record(self.client.port, record, self).open()
+
+    def _open_body(self, row: int, _column: int) -> None:
+        """본문 조각 자체의 번호 대신 연결이 확인된 작업의 ID로만 자료를 조회한다."""
+        chunk = self.semantic.chunk_at(row)
+        if not self.connected or chunk is None:
+            return
+        if not valid_record_id(chunk.context_id):
+            self._open_source(chunk_detail(chunk))
+            return
+        source = chunk.source
+        dialog = RecordDetailsDialog(
+            self.client.port, chunk.context_id, chunk_detail(chunk), self,
+            original_path=source.original_file_path, browser=source.browser, document=source.document,
+        )
+        dialog.open()
+
+    def _open_source(self, text: str) -> None:
+        """연결 작업이 없는 웹 출처도 별도 조회 없이 선택한 자료를 크게 읽고 복사할 수 있다."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("강써치 — 검색 결과 상세")
+        dialog.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(self._label("연결된 작업이 없어 저장된 출처 정보만 표시합니다."))
+        info = QPlainTextEdit()
+        info.setReadOnly(True)
+        info.setPlainText(text)
+        layout.addWidget(info)
+        fit_window(dialog, QSize(780, 600))
+        dialog.open()
 
     def _show_error(self, message: str) -> None:
         """실패한 검색의 이전 결과를 지우고 같은 입력으로 수동 재검색을 허용한다."""

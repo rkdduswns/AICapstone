@@ -58,6 +58,7 @@ class SemanticSearchWidget(QWidget):
             self.client.results_received.connect(self._show_results)
             self.client.results_failed.connect(self._show_error)
         self._chunks: list[DocumentChunk] = []
+        self._submitted_query = ""
         layout = QVBoxLayout(self)
         inputs = QWidget()
         form = QFormLayout(inputs)
@@ -95,6 +96,7 @@ class SemanticSearchWidget(QWidget):
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
+        self.status.setToolTip("검색어가 그대로 포함되지 않아도 의미가 비슷한 본문이 표시됩니다.")
         result_controls = QHBoxLayout()
         self.result_order = QComboBox()
         self.result_order.setAccessibleName("결과 정렬")
@@ -152,6 +154,7 @@ class SemanticSearchWidget(QWidget):
     def _clear(self) -> None:
         """목록의 데이터와 선택 상세를 함께 지운다."""
         self._chunks = []
+        self._submitted_query = ""
         self.result_order.setEnabled(False)
         self.table.setRowCount(0)
         self.detail.clear()
@@ -187,6 +190,7 @@ class SemanticSearchWidget(QWidget):
     def submit(self, request: SemanticSearchInput) -> None:
         """공통 검색 폼에서 제출한 조건으로 관련 본문만 조회한다."""
         self._clear()
+        self._submitted_query = request.query.strip().casefold()
         if self.client is not None:
             self.status.setText("의미 검색 중 · 모델을 불러오는 동안 기다려 주세요.")
             self.client.search(request)
@@ -246,13 +250,25 @@ class SemanticSearchWidget(QWidget):
             self.table.selectRow(selected_row)
         if rows[selected_row][0] != selected_rank:
             self._show_selection()
-        self.status.setText(f"검색 결과 {len(rows)}건 · {self.result_order.currentText()}")
+        message = f"의미 검색 {len(rows)}건 · {self.result_order.currentText()}"
+        # 서버의 미리보기 뒤에는 일치하는 내용이 있을 수 있으므로 원문 전체에 대해 단정하지 않는다.
+        term = self._submitted_query
+        if term and len(term.split()) == 1 and not any(term in hit.text.casefold() for hit in self._chunks):
+            message += " · 미리보기에 검색어 없음"
+        self.status.setText(message)
+
+    def chunk_at(self, row: int) -> DocumentChunk | None:
+        """정렬 전 순위를 따라가 선택·차단·상세 열기에 같은 본문을 사용한다."""
+        if not 0 <= row < self.table.rowCount():
+            return None
+        item = self.table.item(row, 0)
+        rank = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if type(rank) is not int or not 0 <= rank < len(self._chunks):
+            return None
+        return self._chunks[rank]
 
     def _show_selection(self) -> None:
         """선택한 조각의 원본 주소, 작업·확보 시각, 본문을 일반 텍스트로 표시한다."""
         selected = self.table.selectedItems()
-        if not selected:
-            self.detail.clear()
-            return
-        rank = self.table.item(selected[0].row(), 0).data(Qt.ItemDataRole.UserRole)
-        self.detail.setPlainText(chunk_detail(self._chunks[rank]))
+        chunk = self.chunk_at(selected[0].row()) if selected else None
+        self.detail.setPlainText(chunk_detail(chunk) if chunk else "")

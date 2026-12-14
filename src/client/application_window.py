@@ -141,7 +141,9 @@ class ApplicationWindow(QWidget):
             return
         recent = self.management.recent
         dialog = RecordDetailsDialog(recent.client.port, chunk.context_id,
-                                     "답변 근거의 출처 정보\n" + chunk_metadata(chunk), recent)
+                                     "선택한 출처 정보\n" + chunk_metadata(chunk), recent,
+                                     original_path=chunk.source.original_file_path,
+                                     browser=chunk.source.browser, document=chunk.source.document)
         self.management.search_invalidated.connect(dialog.reject)
         dialog.open()
 

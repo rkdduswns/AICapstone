@@ -176,6 +176,18 @@ def test_editing_draft_and_filters_clears_previous_results(app, hits):
         assert widget.detail.toPlainText() == ""
 
 
+def test_short_term_missing_from_previews_is_marked_without_discarding_hits(app, hits):
+    """정확히 일치하지 않는 의미 검색 결과는 한계를 알리고 선택 가능한 상태로 남긴다."""
+    widget = SemanticSearchWidget(lambda _: hits)
+    widget.query.setText("가상의보도자료제목")
+    widget.search()
+    assert "미리보기에 검색어 없음" in widget.status.text()
+    assert widget.table.rowCount() == len(hits)
+    widget.query.setText(hits[0].text.split()[0])
+    widget.search()
+    assert "미리보기에 검색어 없음" not in widget.status.text()
+
+
 def test_empty_result_and_provider_error_are_distinct(app):
     """빈 결과와 공급자 오류를 구분하며 오류 원문을 표시하지 않는다."""
     sensitive_error = "가상 오류 원문 (https://example.com/private)"

@@ -1,5 +1,9 @@
 # Phase 전체 진행 체크리스트
 
+## 2026-12-14 PR #33 검색과 작업 상세
+
+Phase 11~14 진행 중 · `feat/desktop-background-ux` · 기준 `64279b8`. 검색에서 작업 상세 열기와 제목 검색 전환을 검증했다. AI 검색 후보의 중복과 표시를 개선했다. 복합 질문에서 원문의 금지 조건을 반대로 답하는 현상은 남아 있다. [검증 범위](phase014.md) · [검색 사용법](../../docs/dev/desktop-background.md)
+
 ## 2026-12-12 PR #33 실사용 오류 수정
 
 Phase 14 진행 중 · `feat/desktop-background-ux` · 점검 기준 `9a7c1df`. URL 차단, 변경된 근거, 문서 재추출 실패, 잠긴 사본 삭제, 같은 제목의 웹 방문 분리를 검증했다. 클립보드 수집과 기록·본문 검색 화면도 보완했다. [Phase 14](phase014.md) · [재현 조건과 결과](../../docs/reports/pr33-real-use.md)

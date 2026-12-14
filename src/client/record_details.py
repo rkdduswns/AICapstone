@@ -1,6 +1,8 @@
 """목록에서 연 작업 하나의 정보와 저장된 자료를 독립된 창에 표시한다."""
 
 import json
+from dataclasses import replace
+from pathlib import PureWindowsPath
 from urllib.parse import quote
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
@@ -18,10 +20,52 @@ from client.material_links import MaterialLinks
 from client.ordered_tabs import OrderedTabs
 from client.original_file import OriginalFileEditor
 from client.records_client import read_primary_material
-from client.time_values import format_timestamp
+from client.time_values import format_duration, format_timestamp
 from client.web_content_client import WebContentClient
 from client.window_geometry import fit_window
+from shared.browser_values import normalize_http_url
 
+
+def record_summary(record):
+    """첫 번째 자료를 맨 위에 두고 같은 위치를 반복하지 않으면서 수집 당시 정보도 표시한다."""
+    lines, seen = [], set()
+
+    def add_location(kind, value, label):
+        key = (kind, PureWindowsPath(value) if kind == "file" else normalize_http_url(value))
+        if key not in seen:
+            seen.add(key)
+            lines.append(f"{label}{value}")
+
+    primary = record.primary_material
+    if primary:
+        add_location(primary.kind, primary.value, "연결 자료 1 · ")
+    if record.original_file_path:
+        add_location("file", record.original_file_path, "원본 파일 · ")
+    if lines:
+        lines.append("")
+    lines.extend((
+        f"프로그램: {record.application} · 프로세스: {record.process_name}",
+        f"시작: {format_timestamp(record.started_at)}",
+        f"마지막 활성: {format_timestamp(record.last_active_at)}",
+        f"활성 시간: {format_duration(record.active_duration_ms)}",
+        f"창 제목: {record.window_title or '(제목 없음)'}",
+    ))
+    if record.browser:
+        page = record.browser
+        name = "Google Chrome" if page.browser == "chrome" else "Microsoft Edge"
+        lines.extend((f"브라우저: {name}", f"페이지 제목: {page.page_title or '(제목 없음)'}"))
+        if page.url:
+            add_location("web", page.url, "URL: ")
+        else:
+            lines.append("URL: 없음 (새 탭·내부 페이지 등)")
+    else:
+        lines.append("브라우저 출처: 없음 / 서버 미제공")
+    if record.document:
+        lines.append(f"문서 유형: {record.document.file_type.upper()}")
+        add_location("file", record.document.file_path, "본문 추출 당시 경로: ")
+    else:
+        lines.append("파일 출처: 없음 / 서버 미제공")
+    return "\n".join(lines)
 
 def data_object(payload):
     """작업 목록·연결 자료 API의 성공 응답을 읽는다."""
@@ -36,6 +80,16 @@ class RecordDetailsDialog(QDialog):
     """더블클릭한 ID에 고정하고 목록 갱신과 독립적으로 필요한 탭만 조회한다."""
 
     materials_changed = Signal()
+
+    @classmethod
+    def for_record(cls, port, record, parent):
+        """최근 기록과 제목 검색에서 동일한 작업 정보와 최신 연결 상태를 보여준다."""
+        def summary(primary, path):
+            """목록의 선택이 바뀌어도 이 창을 연 작업의 정보만 갱신한다."""
+            return record_summary(replace(record, primary_material=primary, original_file_path=path))
+
+        return cls(port, record.id, summary, parent, original_path=record.original_file_path,
+                   browser=record.browser, document=record.document, primary=record.primary_material)
 
     def __init__(self, port, record_id, summary, parent, *, original_path=None, browser=None, document=None, primary=None):
         super().__init__(parent)

@@ -326,12 +326,19 @@ def test_insufficient_with_verified_body_opens_selected_record(shell, monkeypatc
     search.submit()
     search.receive_result(search._pending_id, CompactAnswer("insufficient", evidence=(chunk,)))
     assert search.evidence_button.isVisible() and not search.related_button.isVisible()
+    assert search.evidence_button.text() == "검색 후보 보기"
     search.evidence_button.click()
+    assert search.detail_heading.text() == "인용 없음"
+    assert search.evidence_heading.text() == "검색 후보 1개"
+    assert search.source_details.toPlainText().startswith("검색 후보 1\n")
+    assert "[1]" not in search.source_summary.text()
     assert not search.answer_section.isVisible() and search.evidence_text.isVisible()
     assert search.evidence_text.toPlainText() == chunk.text
     assert search.record_button.isVisible()
     search.record_button.click()
     assert opened == ["48"]
+    QTest.mouseDClick(search.source_summary, Qt.MouseButton.LeftButton)
+    assert opened == ["48", "48"]
     search.query.setText("새 검색")
     assert not search.record_button.isVisible()
     search.submit()

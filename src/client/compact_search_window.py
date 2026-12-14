@@ -38,7 +38,13 @@ from PySide6.QtWidgets import (
 from client.basic_search_source import BasicSource
 from client.citation_highlights import citation_spans
 from client.icons import apply_menu_icon
-from client.search_presentation import RESULT_ORDERS, chunk_metadata, chunk_source, ordered_chunks
+from client.search_presentation import (
+    RESULT_ORDERS,
+    chunk_metadata,
+    chunk_source,
+    ordered_chunks,
+    valid_record_id,
+)
 from client.theme import apply_client_style, set_role
 from client.time_values import format_timestamp
 from client.window_geometry import fit_window
@@ -67,6 +73,16 @@ def _plain_label(text: str = "") -> QLabel:
 
 class _SourceSummary(QLabel):
     """긴 제목도 두 줄의 개요 안에 두고 원문은 툴팁과 출처 정보에서 제공한다."""
+
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        """제목만 더블클릭 대상으로 삼아 본문에서 단어를 선택하는 동작을 보존한다."""
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def __init__(self) -> None:
         """제목과 유형·열람 시각을 각각 한 줄로 제한한다."""
@@ -158,7 +174,8 @@ class CompactSearchWindow(QWidget):
         self.shortcuts = _plain_label("제목 검색 Alt+F   AI 질문 Enter")
         self.shortcuts.setAlignment(Qt.AlignmentFlag.AlignCenter)
         set_role(self.shortcuts, "muted")
-        self.evidence_button = QPushButton("관련 본문 보기")
+        self.evidence_button = QPushButton("검색 후보 보기")
+        self.evidence_button.setToolTip("AI가 답을 확인하지 못한 검색 결과를 직접 살펴봅니다.")
         self.related_button = QPushButton("관련 본문 찾기")
         self.related_button.setToolTip("이 질문으로 저장된 웹 페이지와 PDF, DOCX 본문을 검색합니다.")
         self.menu_button = QPushButton()
@@ -326,6 +343,8 @@ class CompactSearchWindow(QWidget):
         self.detail_button.clicked.connect(self._show_detail)
         self.evidence_button.clicked.connect(self._show_detail)
         self.record_button.clicked.connect(self.open_record_action.trigger)
+        if desktop_actions:
+            self.source_summary.double_clicked.connect(self.open_record_action.trigger)
         self.body_button.clicked.connect(self._toggle_body)
         self.collapse_button.clicked.connect(self._fold_detail)
         self.answer_top_action.triggered.connect(self._answer_top)
@@ -492,11 +511,13 @@ class CompactSearchWindow(QWidget):
                       if chunk.source.last_active_at and (chunk.context_id or isinstance(chunk.source, BasicSource))
                       else "열람 시각 미확인")
         partial = " · 일부 확보" if chunk.source.content_truncated else ""
+        cited = result.status == "answer"
+        label = f"근거 {index + 1}" if cited else f"검색 후보 {index + 1}"
         self.source_summary.set_source(
-            f"[{index + 1}] {title}",
+            f"[{index + 1}] {title}" if cited else title,
             f"{kind} · {time_label}{partial}",
         )
-        self.source_details.setPlainText(f"근거 {index + 1}\n\n{chunk_metadata(chunk)}")
+        self.source_details.setPlainText(f"{label}\n\n{chunk_metadata(chunk)}")
         self.evidence_text.setPlainText(chunk.text)
         self._highlight_citations()
         self._update_action_state()
@@ -581,7 +602,8 @@ class CompactSearchWindow(QWidget):
         self.evidence_body.setVisible(expanded)
         count = len(self._result.evidence) if self._result is not None else 0
         related = self._result is not None and self._result.status == "insufficient"
-        self.evidence_heading.setText(f"관련 본문 {count}개" if related else f"근거 {count}개")
+        self.evidence_heading.setText(f"검색 후보 {count}개" if related else f"근거 {count}개")
+        self.evidence_picker.setAccessibleName("검색 후보 선택" if related else "근거 선택")
         showing_source = self.source_details_action.isChecked()
         self.body_button.setText("본문 접기" if expanded and not showing_source else "본문 보기")
         self.evidence_reading.setCurrentWidget(self.source_details if showing_source else self.evidence_text)
@@ -591,7 +613,7 @@ class CompactSearchWindow(QWidget):
         # 낮은 작업 영역은 두 본문을 세로로 쌓지 않고 근거를 읽는 동안 답변 영역을 접는다.
         self.answer_section.setVisible(answered and not narrow)
         self.answer_top_action.setText("답변으로" if answered and narrow else "답변 처음으로")
-        self.detail_heading.setText("근거" if answered and narrow else "전체 답변" if answered else "확인할 근거")
+        self.detail_heading.setText("근거" if answered and narrow else "전체 답변" if answered else "인용 없음")
         self.evidence_section.setMaximumHeight(16777215)
         if not expanded:
             self.evidence_section.layout().activate()
@@ -615,11 +637,7 @@ class CompactSearchWindow(QWidget):
         if not self._result or index is None or not 0 <= index < len(self._result.evidence):
             return None
         chunk = self._result.evidence[index]
-        identifier = chunk.context_id
-        if (not identifier or len(identifier) > 19 or not identifier.isascii()
-                or not identifier.isdecimal() or identifier.startswith("0") or int(identifier) >= 2**63):
-            return None
-        return chunk
+        return chunk if valid_record_id(chunk.context_id) else None
 
     def _update_action_state(self) -> None:
         """현재 화면에서 쓸 수 있는 보조 동작만 메뉴에 제공한다."""

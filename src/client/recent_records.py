@@ -26,7 +26,7 @@ from client.material_links import file_action, local_material, open_local_materi
 from client.ordered_tabs import OrderedTabs
 from client.original_file import OriginalFileEditor, SourceOptions
 from client.pending_browser_link import PendingBrowserLink
-from client.record_details import RecordDetailsDialog
+from client.record_details import RecordDetailsDialog, record_summary
 from client.records_client import RecordsClient
 from client.time_values import format_duration, format_timestamp
 from client.web_content_widget import WebContentWidget
@@ -288,7 +288,7 @@ class RecentRecordsWidget(QWidget):
         self.document_content.set_record(record)
         if self.detail_tabs.currentWidget() is not self.web_content:
             self._detail_tab_changed(self.detail_tabs.currentIndex())
-        self.detail.setPlainText(self._summary(record))
+        self.detail.setPlainText(record_summary(record))
 
     def _selected_file(self):
         """버튼 클릭 시에도 현재 행의 경로를 사용한다."""
@@ -324,59 +324,10 @@ class RecentRecordsWidget(QWidget):
         if address and not QDesktopServices.openUrl(QUrl(normalize_http_url(address))):
             self.status.setText("기본 브라우저에서 주소를 열 수 없습니다.")
 
-    @staticmethod
-    def _summary(record):
-        """첫 번째 자료를 맨 위에 두고 같은 위치를 반복하지 않으면서 수집 당시 정보도 표시한다."""
-        lines, seen = [], set()
-
-        def add_location(kind, value, label):
-            key = (kind, PureWindowsPath(value) if kind == "file" else normalize_http_url(value))
-            if key not in seen:
-                seen.add(key)
-                lines.append(f"{label}{value}")
-
-        primary = record.primary_material
-        if primary:
-            add_location(primary.kind, primary.value, "연결 자료 1 · ")
-        if record.original_file_path:
-            add_location("file", record.original_file_path, "원본 파일 · ")
-        if lines:
-            lines.append("")
-        lines.extend((
-            f"프로그램: {record.application} · 프로세스: {record.process_name}",
-            f"시작: {format_timestamp(record.started_at)}",
-            f"마지막 활성: {format_timestamp(record.last_active_at)}",
-            f"활성 시간: {format_duration(record.active_duration_ms)}",
-            f"창 제목: {record.window_title or '(제목 없음)'}",
-        ))
-        if record.browser:
-            page = record.browser
-            name = "Google Chrome" if page.browser == "chrome" else "Microsoft Edge"
-            lines.extend((f"브라우저: {name}", f"페이지 제목: {page.page_title or '(제목 없음)'}"))
-            if page.url:
-                add_location("web", page.url, "URL: ")
-            else:
-                lines.append("URL: 없음 (새 탭·내부 페이지 등)")
-        else:
-            lines.append("브라우저 출처: 없음 / 서버 미제공")
-        if record.document:
-            lines.append(f"문서 유형: {record.document.file_type.upper()}")
-            add_location("file", record.document.file_path, "본문 추출 당시 경로: ")
-        else:
-            lines.append("파일 출처: 없음 / 서버 미제공")
-        return "\n".join(lines)
-
     def _open_details(self, row, _column):
         """더블클릭한 행의 원본 값을 복사해 목록 새로고침과 분리한다."""
         if self.connected and 0 <= row < len(self.records):
-            record = self.records[row]
-            def summary(primary, path):
-                """창을 연 뒤 연결된 자료도 같은 작업의 요약과 목록에 반영한다."""
-                return self._summary(replace(record, primary_material=primary, original_file_path=path))
-
-            dialog = RecordDetailsDialog(self.client.port, record.id, summary, self,
-                                         original_path=record.original_file_path,
-                                         browser=record.browser, document=record.document, primary=record.primary_material)
+            dialog = RecordDetailsDialog.for_record(self.client.port, self.records[row], self)
             dialog.materials_changed.connect(self.refresh)
             dialog.open()
 

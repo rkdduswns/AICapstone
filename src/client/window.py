@@ -335,11 +335,9 @@ class MainWindow(QWidget):
             urls = self.history.material_urls if self.history.material_record_id == key else ()
             return key, name, urls
         if view is self.semantic.table:
-            item = view.item(row, 0)
-            rank = item.data(Qt.ItemDataRole.UserRole) if item else None
-            if type(rank) is not int or not 0 <= rank < len(self.semantic._chunks):
+            chunk = self.semantic.chunk_at(row)
+            if chunk is None:
                 return None
-            chunk = self.semantic._chunks[rank]
             _, kind, address = chunk_source(chunk)
             urls = (address,) if kind == "웹" and address else ()
             return chunk.id, getattr(chunk.source, "process_name", None), urls

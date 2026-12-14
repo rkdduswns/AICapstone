@@ -370,6 +370,32 @@ def test_empty_title_opens_related_body_once_with_applied_filters(app, window, s
     assert not widget.find_body.isVisible()
 
 
+def test_body_to_title_preserves_filters_and_reuses_title_results(app, window, server, monkeypatch):
+    """본문 없는 웹페이지도 같은 날짜·출처의 제목으로 찾고 기존 결과는 다시 요청하지 않는다."""
+    widget = open_search(app, window)
+    body_requests, title_requests = [], []
+    monkeypatch.setattr(widget.semantic.client, "search", body_requests.append)
+    monkeypatch.setattr(widget.client, "search", title_requests.append)
+    widget.results.setCurrentWidget(widget.semantic)
+    widget.keyword.setText("보도자료")
+    widget.source.setCurrentIndex(widget.source.findData("web"))
+    widget.period.setCurrentIndex(2)
+    widget.first_date.setDate(widget.last_date.date().addDays(-1))
+    widget.button.click()
+    assert len(body_requests) == 1 and not title_requests
+    assert widget.find_title.isVisible() and widget.find_title.isEnabled()
+    widget.find_title.click()
+    assert widget.results.currentWidget() is widget.record_results
+    assert len(title_requests) == 1 and not widget.find_title.isVisible()
+    title, body = title_requests[0], body_requests[0]
+    assert title.keyword == body.query and title.source_type == body.source_type == "web"
+    assert (title.active_from, title.active_before) == (body.active_from, body.active_before)
+    widget.client.results_received.emit(SearchResults(title, [], False))
+    widget.results.setCurrentWidget(widget.semantic)
+    widget.find_title.click()
+    assert len(title_requests) == 1
+
+
 def test_bad_date_range_does_not_request(app, window, server):
     """역전된 날짜 입력을 폼에서 안내하고 네트워크로 보내지 않는다."""
     widget = open_search(app, window)

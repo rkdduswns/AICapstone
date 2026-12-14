@@ -15,6 +15,12 @@ RESULT_ORDERS = (
 )
 
 
+def valid_record_id(value: object) -> bool:
+    """웹 출처 번호나 조각 번호를 작업 ID로 해석하지 않고 양의 정수 ID만 허용한다."""
+    return (isinstance(value, str) and 0 < len(value) <= 19 and value.isascii()
+            and value.isdecimal() and not value.startswith("0") and int(value) < 2**63)
+
+
 def ordered_chunks(
     chunks: Sequence[DocumentChunk], order: str,
 ) -> list[tuple[int, DocumentChunk]]:
